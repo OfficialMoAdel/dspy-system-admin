@@ -1,0 +1,14 @@
+[Unit]
+Description=WiFi Network Watchdog (Fast Recovery)
+After=network.target
+Conflicts=sysadmin.service wifi-watchdog.service
+
+[Service]
+Type=simple
+WorkingDirectory=%h/git/dspy_system_admin
+ExecStart=/usr/local/bin/sysadmin watchdog --interface wlP9s9 --interval 3 --failures 3 --cooldown 60 --post-reset-sleep 10
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,140 @@
+"""System log collector for NetworkManager and kernel WiFi driver events."""
+from __future__ import annotations
+
+import logging
+import subprocess
+from typing import Iterable
+
+from .constants import DEFAULT_LOG_LINES, DEFAULT_MAX_LOG_CHARS
+
+log = logging.getLogger(__name__)
+
+DEFAULT_KEYWORDS = (
+    "mt7925",
+    "wlan",
+    "firmware",
+    "fw ",
+    "mcu",
+    "dhcp",
+    "deauth",
+    "disassoc",
+    "auth",
+    "rfkill",
+    "timeout",
+    "link",
+    "carrier",
+)
+
+
+class LogCollector:
+    """Collects and filters recent Linux journalctl and dmesg lines relevant to WiFi."""
+
+    def __init__(
+        self,
+        iface: str,
+        max_lines: int = DEFAULT_LOG_LINES,
+        max_chars: int = DEFAULT_MAX_LOG_CHARS,
+        since: str = "2 min ago",
+    ):
+        self.iface = iface
+        self.max_lines = max(1, int(max_lines))
+        self.max_chars = max(200, int(max_chars))
+        self.since = since
+
+    def _run_cmd(self, cmd: list[str], timeout: int = 5) -> str:
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+            return r.stdout or ""
+        except Exception as e:
+            log.debug("Log command %s unavailable: %s", cmd[0], e)
+            return ""
+
+    def _filter_lines(self, raw_text: str) -> list[str]:
+        iface_lower = self.iface.lower()
+        keywords = (iface_lower,) + DEFAULT_KEYWORDS
+        matched: list[str] = []
+        for line in raw_text.splitlines():
+            clean = line.strip()
+            if not clean:
+                continue
+            low = clean.lower()
+            if any(k in low for k in keywords):
+                matched.append(clean)
+        return matched
+
+    def collect(self) -> str:
+        """Return bounded, filtered log text from journalctl and dmesg."""
+        nm_raw = self._run_cmd(
+            [
+                "journalctl",
+                "-u",
+                "NetworkManager",
+                "--since",
+                self.since,
+                "-n",
+                str(self.max_lines * 2),
+                "--no-pager",
+                "-o",
+                "short",
+            ]
+        )
+        dmesg_raw = self._run_cmd(["dmesg", "-T", "--level=err,warn"])
+
+        nm_lines = self._filter_lines(nm_raw)[-self.max_lines :]
+        dmesg_lines = self._filter_lines(dmesg_raw)[-self.max_lines :]
+
+        sections: list[str] = []
+        if nm_lines:
+            sections.append("[NetworkManager]\n" + "\n".join(nm_lines))
+        if dmesg_lines:
+            sections.append("[dmesg]\n" + "\n".join(dmesg_lines))
+
+        if not sections:
+            return "No recent WiFi or NetworkManager errors in system logs."
+
+        combined = "\n".join(sections)
+        if len(combined) > self.max_chars:
+            return combined[-self.max_chars :]
+        return combined
+
+
+class SimulatedLogCollector(LogCollector):
+    """Cross-platform log simulator for testing Phase 3 scenarios on Windows/macOS."""
+
+    def __init__(
+        self,
+        iface: str,
+        logs_sequence: Iterable[str] | None = None,
+        max_chars: int = DEFAULT_MAX_LOG_CHARS,
+    ):
+        super().__init__(iface=iface, max_chars=max_chars)
+        self._sequence = (
+            list(logs_sequence)
+            if logs_sequence is not None
+            else self._default_sequence(iface)
+        )
+        self._index = 0
+
+    @staticmethod
+    def _default_sequence(iface: str) -> list[str]:
+        return [
+            (
+                "[dmesg]\n"
+                f"mt7925e 0000:09:00.0 {iface}: RX rate control stuck at 6.0 MBit/s while TX nominal"
+            ),
+            (
+                "[NetworkManager]\n"
+                f"NetworkManager: <warn> dhcp4 ({iface}): request timed out; state changed to failed\n"
+                f"NetworkManager: <warn> device ({iface}): Activation: failed for connection 'OfficeWiFi'"
+            ),
+            (
+                "[dmesg]\n"
+                "mt7925e 0000:09:00.0: Message 00020007 (seq 12) timeout\n"
+                "mt7925e 0000:09:00.0: firmware crash detected, MCU command queue hung"
+            ),
+        ]
+
+    def collect(self) -> str:
+        entry = self._sequence[self._index % len(self._sequence)]
+        self._index += 1
+        return entry[: self.max_chars]

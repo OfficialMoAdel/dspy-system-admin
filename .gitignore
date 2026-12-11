@@ -1,0 +1,19 @@
+# Secrets
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+dist/
+build/
+*.egg-info/
+
+# Runtime logs & exports
+audit.jsonl
+test_audit.jsonl
+test_audit_v3.jsonl
+*.log

@@ -1,0 +1,169 @@
+"""Tiered remediation tracker and escalation notifier."""
+from __future__ import annotations
+
+import json
+import logging
+import subprocess
+import time
+import urllib.request
+from dataclasses import dataclass
+
+from .constants import (
+    DEFAULT_ESCALATION_COOLDOWN,
+    DEFAULT_ESCALATION_WEBHOOK,
+    DEFAULT_ESCALATION_WINDOW,
+    DEFAULT_MAX_ESCALATION_ATTEMPTS,
+    REMEDIATION_TIERS,
+)
+
+log = logging.getLogger(__name__)
+
+
+@dataclass
+class AttemptRecord:
+    ts: float
+    action: str
+    executed: bool
+    recovered: bool
+
+
+class RemediationTracker:
+    """Tracks recent remediation attempts within a rolling window and enforces escalation."""
+
+    def __init__(
+        self,
+        window_seconds: float = DEFAULT_ESCALATION_WINDOW,
+        max_attempts: int = DEFAULT_MAX_ESCALATION_ATTEMPTS,
+        escalation_cooldown: float = DEFAULT_ESCALATION_COOLDOWN,
+    ):
+        self.window_seconds = max(1.0, float(window_seconds))
+        self.max_attempts = max(1, int(max_attempts))
+        self.escalation_cooldown = max(1.0, float(escalation_cooldown))
+        self._attempts: list[AttemptRecord] = []
+        self._escalated_until: float = 0.0
+
+    def _prune(self, now: float):
+        cutoff = now - self.window_seconds
+        self._attempts = [a for a in self._attempts if a.ts >= cutoff]
+
+    def record(self, action: str, executed: bool, recovered: bool, now: float | None = None):
+        ts = time.monotonic() if now is None else now
+        self._prune(ts)
+        if recovered:
+            self._attempts.clear()
+            self._escalated_until = 0.0
+            return
+        self._attempts.append(
+            AttemptRecord(ts=ts, action=action, executed=executed, recovered=False)
+        )
+
+    def failed_attempts(self, now: float | None = None) -> list[AttemptRecord]:
+        ts = time.monotonic() if now is None else now
+        self._prune(ts)
+        return [a for a in self._attempts if not a.recovered]
+
+    def is_escalated(self, now: float | None = None) -> bool:
+        ts = time.monotonic() if now is None else now
+        return self._escalated_until > ts
+
+    def escalation_remaining(self, now: float | None = None) -> int:
+        ts = time.monotonic() if now is None else now
+        return max(0, int(self._escalated_until - ts))
+
+    def mark_escalated(self, now: float | None = None):
+        ts = time.monotonic() if now is None else now
+        self._escalated_until = ts + self.escalation_cooldown
+
+    def should_escalate(self, now: float | None = None) -> bool:
+        return len(self.failed_attempts(now)) >= self.max_attempts
+
+    def resolve_action(self, proposed_action: str, now: float | None = None) -> str:
+        """Promote repeated failed actions to the next tier or escalate when attempts are exhausted."""
+        failed = self.failed_attempts(now)
+        if len(failed) >= self.max_attempts:
+            return "escalate"
+
+        if proposed_action in ("none", "escalate"):
+            return proposed_action
+
+        # If the exact same tier action already failed recently, promote to the next safe tier
+        tried = {a.action for a in failed}
+        if proposed_action in tried and proposed_action in REMEDIATION_TIERS:
+            idx = REMEDIATION_TIERS.index(proposed_action)
+            for candidate in REMEDIATION_TIERS[idx + 1 :]:
+                if candidate not in tried:
+                    log.info(
+                        "Escalating action from '%s' to '%s' after prior unrecovered attempt",
+                        proposed_action,
+                        candidate,
+                    )
+                    return candidate
+            return "escalate"
+
+        return proposed_action
+
+    def summary(self, now: float | None = None) -> str:
+        """Human-readable history passed to DecideAction."""
+        failed = self.failed_attempts(now)
+        if not failed:
+            return "None (first attempt in current window)."
+        parts = [
+            f"#{i + 1}: {a.action} (executed={a.executed}, recovered={a.recovered})"
+            for i, a in enumerate(failed)
+        ]
+        return "; ".join(parts)
+
+    def to_audit_list(self, now: float | None = None) -> list[dict]:
+        return [
+            {
+                "action": a.action,
+                "executed": a.executed,
+                "recovered": a.recovered,
+            }
+            for a in self.failed_attempts(now)
+        ]
+
+
+def send_escalation_alert(
+    iface: str,
+    reason: str,
+    webhook_url: str = DEFAULT_ESCALATION_WEBHOOK,
+    dry_run: bool = False,
+) -> bool:
+    """Notify administrator via optional webhook or local desktop notify-send."""
+    title = f"SysAdmin Agent Escalation ({iface})"
+    message = f"Automated WiFi recovery halted for {iface}: {reason}"
+
+    if dry_run:
+        log.warning("DRY RUN ESCALATION ALERT: %s - %s", title, message)
+        return True
+
+    notified = False
+    if webhook_url:
+        try:
+            payload = json.dumps({"title": title, "interface": iface, "message": message}).encode("utf-8")
+            req = urllib.request.Request(
+                webhook_url,
+                data=payload,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                notified = 200 <= resp.status < 300
+        except Exception as e:
+            log.warning("Escalation webhook failed: %s", e)
+
+    try:
+        subprocess.run(
+            ["notify-send", "-u", "critical", title, message],
+            capture_output=True,
+            timeout=5,
+            check=False,
+        )
+        notified = True
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        log.debug("notify-send failed: %s", e)
+
+    return notified

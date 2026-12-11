@@ -1,0 +1,16 @@
+[Unit]
+Description=DSPy System Admin - WiFi Monitor
+After=network-online.target
+Conflicts=wifi-watchdog.service wifi-watchdog-fast.service
+
+[Service]
+Type=simple
+WorkingDirectory=%h/git/dspy_system_admin
+EnvironmentFile=-%h/git/dspy_system_admin/.env
+ExecStart=/usr/local/bin/sysadmin daemon --interface wlP9s9
+Restart=on-failure
+RestartSec=30
+Environment=HOME=%h
+
+[Install]
+WantedBy=default.target

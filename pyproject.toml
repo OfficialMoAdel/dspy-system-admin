@@ -1,0 +1,22 @@
+[tool.poetry]
+name = "dspy-system-admin"
+version = "1.0.0"
+description = "DSPy-based self-healing system admin agent for Linux WiFi recovery"
+authors = ["Tom Doerr"]
+license = "MIT"
+packages = [{ include = "sysadmin" }]
+
+[tool.poetry.dependencies]
+python = ">=3.10,<3.15"
+dspy = ">=3.5.0"
+pydantic = ">=2.0.0"
+
+[tool.poetry.group.dev.dependencies]
+pytest = ">=8.0.0"
+
+[tool.poetry.scripts]
+sysadmin = "sysadmin.cli:main"
+
+[build-system]
+requires = ["poetry-core>=1.9.0"]
+build-backend = "poetry.core.masonry.api"
