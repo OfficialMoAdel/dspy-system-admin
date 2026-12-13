@@ -260,6 +260,11 @@ def cmd_optimize(args):
         skip_eval=args.skip_eval,
         force_save=args.force_save,
         request_delay=args.request_delay,
+        eval_retries=args.eval_retries,
+        reflection_model=args.reflection_model,
+        gepa_budget=args.gepa_budget,
+        gepa_max_metric_calls=args.gepa_max_calls,
+        num_threads=args.num_threads,
     )
     print("\nOptimization complete:")
     print(f"  Target:           {res['target']}")
@@ -281,6 +286,28 @@ def cmd_export_dataset(args):
         only_recovered=not args.include_failed,
     )
     print(f"Exported {count} incidents from {args.audit_path} -> {args.output}")
+
+
+def cmd_export_traces(args):
+    from .teacher_export import export_teacher_traces
+
+    res = export_teacher_traces(
+        model=args.model,
+        output_path=args.output,
+        train_n=args.train_n,
+        audit_path=args.audit_dataset,
+        compiled_model=args.compiled_model or None,
+        env_path=args.env_file,
+        request_delay=args.request_delay,
+        max_retries=args.retries,
+        include_metadata=not args.strip_metadata,
+    )
+    print("\nTeacher traces export complete:")
+    print(f"  Teacher model:    {res['teacher_model']}")
+    print(f"  Passed examples:  {res['passed_examples']} / {res['total_examples']}")
+    print(f"  Rejected / Failed:{res['rejected_examples']} / {res['failed_calls']}")
+    print(f"  Exported records: {res['exported_records']}")
+    print(f"  Output JSONL:     {res['output_path']}")
 
 
 def main():
@@ -333,21 +360,39 @@ def main():
     p.set_defaults(func=cmd_watchdog)
 
     # optimize
-    p = sub.add_parser("optimize", help="Optimize DSPy agent/diagnoser and save compiled JSON")
+    p = sub.add_parser("optimize", help="Optimize DSPy agent/diagnoser (bootstrap/simba/gepa) and save compiled JSON")
     p.add_argument("--model", default=DEFAULT_MODEL)
     p.add_argument("--env-file", default=None)
     p.add_argument("--target", choices=["agent", "diagnoser"], default="agent")
-    p.add_argument("--optimizer", choices=["bootstrap", "simba"], default="bootstrap")
+    p.add_argument("--optimizer", choices=["bootstrap", "simba", "gepa"], default="bootstrap")
     p.add_argument("--train-n", type=int, default=1)
     p.add_argument("--val-n", type=int, default=1)
     p.add_argument("--max-demos", type=int, default=4)
     p.add_argument("--max-rounds", type=int, default=1)
+    p.add_argument("--reflection-model", default=None, help="Optional stronger LM for GEPA reflection")
+    p.add_argument("--gepa-budget", choices=["light", "medium", "heavy"], default="light")
+    p.add_argument("--gepa-max-calls", type=int, default=None, help="Explicit GEPA max_metric_calls cap")
+    p.add_argument("--num-threads", type=int, default=1)
     p.add_argument("--audit-dataset", default=None)
     p.add_argument("--output", default=None)
     p.add_argument("--skip-eval", action="store_true")
     p.add_argument("--force-save", action="store_true")
     p.add_argument("--request-delay", type=float, default=1.0)
+    p.add_argument("--eval-retries", type=int, default=2)
     p.set_defaults(func=cmd_optimize)
+
+    # export-traces
+    p = sub.add_parser("export-traces", help="Export strictly verified Teacher Traces to ChatML JSONL for Colab fine-tuning")
+    p.add_argument("--model", default=DEFAULT_MODEL, help="Teacher LM name (reads LLM_MODEL from .env)")
+    p.add_argument("--env-file", default=None)
+    p.add_argument("--train-n", type=int, default=2, help="Rounds of 6 synthetic scenarios")
+    p.add_argument("--audit-dataset", default=None, help="Optional audit.jsonl path to include real verified incidents")
+    p.add_argument("--compiled-model", default=DEFAULT_COMPILED_AGENT_PATH, help="Optional compiled DSPy artifact for teacher")
+    p.add_argument("--output", default="artifacts/teacher_traces.jsonl")
+    p.add_argument("--request-delay", type=float, default=1.0)
+    p.add_argument("--retries", type=int, default=2)
+    p.add_argument("--strip-metadata", action="store_true", help="Emit strict {messages: [...]} only (for OpenAI SFT)")
+    p.set_defaults(func=cmd_export_traces)
 
     # export-dataset
     p = sub.add_parser("export-dataset", help="Export verified incidents from audit.jsonl to training JSONL")

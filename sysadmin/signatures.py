@@ -76,7 +76,9 @@ class DecideAction(dspy.Signature):
 
     diagnosis_json: str = dspy.InputField(desc="JSON-encoded DiagnosisResult")
     previous_attempts: str = dspy.InputField(desc="Summary of recent remediation attempts and whether they recovered connectivity")
-    allowed_actions: str = dspy.InputField(desc="JSON list of allowed action names")
+    allowed_actions: str = dspy.InputField(
+        desc="JSON list of allowed actions with tier (1=least intrusive to 4=escalate) and description. Always prefer the lowest effective tier first."
+    )
     decision: ActionDecision = dspy.OutputField(
         desc="ActionDecision with exact action name and float confidence (0.0 to 1.0)"
     )

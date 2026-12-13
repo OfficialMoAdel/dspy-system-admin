@@ -62,12 +62,38 @@ class ActionDecider(dspy.Module):
         super().__init__()
         self.predict = dspy.Predict(DecideAction)
 
+    @staticmethod
+    def _format_allowed_actions() -> str:
+        specs = [
+            {
+                "action": name,
+                "tier": spec.get("tier", 1),
+                "desc": spec.get("desc", ""),
+            }
+            for name, spec in ALLOWED_ACTIONS.items()
+        ]
+        specs.extend(
+            [
+                {
+                    "action": "escalate",
+                    "tier": 4,
+                    "desc": "Level 4: Halt automated remediation and alert human admin after repeated failures",
+                },
+                {
+                    "action": "none",
+                    "tier": 0,
+                    "desc": "No remediation action needed",
+                },
+            ]
+        )
+        return json.dumps(specs, ensure_ascii=False)
+
     def forward(
         self,
         diagnosis: DiagnosisResult,
         previous_attempts: str = "None (first attempt in current window).",
     ):
-        actions = json.dumps(list(ALLOWED_ACTIONS.keys()) + ["escalate", "none"])
+        actions = self._format_allowed_actions()
         r = self.predict(
             diagnosis_json=diagnosis.model_dump_json(),
             previous_attempts=previous_attempts,
@@ -121,14 +147,14 @@ class SysAdminAgent(dspy.Module):
         return diag, dec, reason
 
 
-def configure_lm(
+def build_lm(
     model: str | None = None,
     temp: float | None = None,
     max_tokens: int | None = None,
     api_key: str | None = None,
     env_path: str | Path | None = None,
 ):
-    """Configure DSPy with OpenRouter, Gemini, Ollama, or any compatible provider."""
+    """Build a dspy.LM instance without mutating global dspy.settings."""
     if env_path is not None:
         load_env_file(env_path)
 
@@ -175,7 +201,24 @@ def configure_lm(
         if token:
             kwargs["api_key"] = token
 
-    lm = dspy.LM(resolved_model, **kwargs)
+    return dspy.LM(resolved_model, **kwargs), resolved_model
+
+
+def configure_lm(
+    model: str | None = None,
+    temp: float | None = None,
+    max_tokens: int | None = None,
+    api_key: str | None = None,
+    env_path: str | Path | None = None,
+):
+    """Configure DSPy globally with OpenRouter, Gemini, Ollama, or any compatible provider."""
+    lm, resolved_model = build_lm(
+        model=model,
+        temp=temp,
+        max_tokens=max_tokens,
+        api_key=api_key,
+        env_path=env_path,
+    )
     dspy.configure(lm=lm)
     log.info("Configured DSPy LM: %s", resolved_model)
     return lm

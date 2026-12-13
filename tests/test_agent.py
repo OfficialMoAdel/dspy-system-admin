@@ -95,3 +95,18 @@ class TestConfigureLM:
         assert mock_lm.call_args[0][0] == "gemini/gemini-2.5-flash"
         assert mock_lm.call_args[1]["api_key"] == "test-gemini-key"
         mock_configure.assert_called_once()
+
+
+class TestActionDeciderFormatting:
+    def test_allowed_actions_payload_includes_tiers_and_descriptions(self):
+        import json
+        from sysadmin.agent import ActionDecider
+
+        payload = json.loads(ActionDecider._format_allowed_actions())
+        by_name = {item["action"]: item for item in payload}
+        assert by_name["wifi_reset"]["tier"] == 1
+        assert by_name["nmcli_reconnect"]["tier"] == 2
+        assert by_name["driver_reload"]["tier"] == 3
+        assert by_name["escalate"]["tier"] == 4
+        assert by_name["none"]["tier"] == 0
+        assert "Level 1" in by_name["wifi_reset"]["desc"]

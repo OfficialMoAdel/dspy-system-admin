@@ -79,3 +79,63 @@ class TestMetricsAndRegressionGuard:
                     )
         assert res["saved"] is True
         fake_compiled.save.assert_called_once_with(str(out_file))
+
+
+class TestEvaluateModuleRetries:
+    def test_retries_transient_error_and_succeeds(self):
+        from sysadmin.optimize import evaluate_module
+
+        class FakeEx:
+            diagnosis = DiagnosisResult(issue_detected=False, issue_type="none", severity="none")
+            expected_action = "none"
+
+            def inputs(self):
+                return {"x": 1}
+
+        calls = {"n": 0}
+
+        def flaky_module(x):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("503 high demand")
+            return (
+                DiagnosisResult(issue_detected=False, issue_type="none", severity="none"),
+                ActionDecision(action="none", confidence=1.0),
+                "No issue",
+            )
+
+        score = evaluate_module(
+            flaky_module,
+            [FakeEx()],
+            agent_metric,
+            max_retries=2,
+            retry_backoff=0.0,
+        )
+        assert score == 1.0
+        assert calls["n"] == 2
+
+    def test_scores_zero_after_exhausting_retries(self):
+        from sysadmin.optimize import evaluate_module
+
+        class FakeEx:
+            diagnosis = DiagnosisResult(issue_detected=False, issue_type="none", severity="none")
+            expected_action = "none"
+
+            def inputs(self):
+                return {"x": 1}
+
+        calls = {"n": 0}
+
+        def always_fails(x):
+            calls["n"] += 1
+            raise RuntimeError("503 high demand")
+
+        score = evaluate_module(
+            always_fails,
+            [FakeEx()],
+            agent_metric,
+            max_retries=2,
+            retry_backoff=0.0,
+        )
+        assert score == 0.0
+        assert calls["n"] == 3

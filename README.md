@@ -1,0 +1,211 @@
+# DSPy System Admin Agent (`dspy-system-admin`)
+
+A self-healing Linux WiFi system administration agent built with **DSPy 3.5**, **Pydantic v2**, and least-privilege `sudoers` execution. Originally designed to detect and recover from MediaTek **MT7925** WiFi driver issues (`wlP9s9`), it combines a lightweight deterministic gatekeeper with log-aware LLM diagnosis, tiered remediation, closed-loop verification, and automated DSPy optimization.
+
+---
+
+## Key Features
+
+* **Deterministic Gatekeeper:** Polls link metrics via `/sys/class/net/<iface>/operstate` and `iw` with consecutive-failure gating (`--max-failures`) so transient glitches never trigger LLM calls or interface resets.
+* **Log-Aware Diagnosis:** On sustained anomalies, collects bounded, filtered context from `journalctl -u NetworkManager` and `dmesg` to distinguish driver RX stalls (`wifi_rx_degraded`), `auth_or_dhcp_error`, `firmware_hang`, and `interface_down`.
+* **Strict Least-Privilege Security:** Runs as an unprivileged `systemd --user` service. All commands are strictly validated against an explicit whitelist (`ALLOWED_ACTIONS`) and executed via `sudo -n` with `shlex.split` (no `shell=True`).
+* **Tiered Remediation & Escalation:** Progresses safely from least intrusive to most intrusive:
+  1. **Tier 1 (`wifi_reset` / `wifi_up`):** `ip link set <iface> down/up`
+  2. **Tier 2 (`nmcli_reconnect`):** `nmcli device disconnect/connect <iface>`
+  3. **Tier 3 (`driver_reload`):** `modprobe -r mt7925e && modprobe mt7925e`
+  4. **Tier 4 (`escalate`):** Halts automated actions, logs an `escalation` event, and notifies via optional Webhook (`ESCALATION_WEBHOOK_URL`) or `notify-send`.
+* **Closed-Loop Verification & Audit Trail:** Verifies recovery after each action (link metrics + gateway `ping`) and writes UTC ISO-8601 JSONL records (`decision`, `intent`, `action`, `verification`, `escalation`, `error`).
+* **DSPy Optimization Pipeline:** Supports `BootstrapFewShot`, `SIMBA`, and reflective prompt evolution via **`dspy.GEPA`** (with predictor-level textual feedback), exports verified real-world incidents from `audit.jsonl`, includes retry with backoff during evaluation, and enforces a **Regression Guard**.
+* **Colab-Ready Teacher Traces Export:** `sysadmin export-traces` runs a strong cloud teacher LM, filters strictly with `agent_metric`, and exports ChatML JSONL (`messages`) ready for future local LoRA/Unsloth/TRL fine-tuning on Google Colab.
+* **Cross-Platform Simulation (Windows/macOS):** Includes `SimulatedNetworkMonitor`, `SimulatedLogCollector`, and `SimulatedNetworkVerifier` so the entire pipeline and `pytest` suite can be tested without Linux WiFi hardware.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart TD
+    A[NetworkMonitor: operstate + iw] --> B{Consecutive anomalies >= max_failures?}
+    B -- No --> A
+    B -- Yes --> C{Cooldown or Escalation Halt?}
+    C -- Yes --> A
+    C -- No --> D[LogCollector: journalctl + dmesg]
+    D --> E[SysAdminAgent: DSPy Diagnoser + Tiered Decider]
+    E --> F[AuditLogger: decision JSONL]
+    F --> G{action != none & confidence > 0.7?}
+    G -- No --> A
+    G -- Yes --> H[RemediationTracker: enforce tier progression]
+    H -- Escalate --> I[Send Alert + Escalation Halt]
+    H -- Execute --> J[SecureExecutor: whitelisted sudo -n]
+    J --> K[Wait post_reset_sleep]
+    K --> L[NetworkVerifier: fresh metrics + gateway ping]
+    L --> M[AuditLogger: verification JSONL]
+    M --> N[audit_dataset.py -> sysadmin optimize]
+```
+
+---
+
+## Requirements
+
+* **Python:** `>=3.10,<3.15` (tested on Python 3.14)
+* **Core Dependencies:** `dspy>=3.5.0`, `pydantic>=2.0.0`
+* **LLM Provider (choose one):**
+  * Local **Ollama** (`ollama_chat/qwen3:1.7b`) — recommended for real Linux deployments so the agent still works when WiFi is down.
+  * **Google AI Studio** (`gemini/gemma-4-31b-it`, `gemini/gemma-4-26b-a4b-it`, `gemini/gemini-3.5-flash-lite`) — great for development and optimization.
+  * **OpenRouter** (`openrouter/liquid/lfm-3-1.7b:free`, etc.).
+
+---
+
+## Quick Start (Windows / Development Simulation)
+
+1. **Create and activate a virtual environment:**
+   ```powershell
+   py -3.14 -m venv .venv
+   .\.venv\Scripts\Activate.ps1
+   python -m pip install --upgrade pip
+   pip install -e . pytest
+   ```
+
+2. **Configure `.env`:**
+   ```powershell
+   Copy-Item .env.example .env
+   notepad .env
+   ```
+   Set your provider model and key, for example:
+   ```env
+   LLM_MODEL=gemini/gemma-4-31b-it
+   GEMINI_API_KEY=your-api-key-here
+   LLM_TEMPERATURE=0.0
+   LLM_MAX_TOKENS=4096
+   ```
+
+3. **Run the offline test suite (no API calls or `sudo` required):**
+   ```powershell
+   pytest -v
+   ```
+
+4. **Run a full closed-loop simulation in dry-run mode:**
+   ```powershell
+   sysadmin daemon --simulate --dry-run --interval 1 --post-reset-sleep 1 --cooldown 30 --max-cycles 8 --audit-path .	est_audit.jsonl
+   Get-Content .	est_audit.jsonl
+   ```
+
+5. **Export verified incidents & optimize the DSPy agent:**
+   ```powershell
+   sysadmin export-dataset --audit-path .	est_audit.jsonl --output .rtifactsudit_dataset.jsonl
+   sysadmin optimize --target agent --optimizer bootstrap --train-n 1 --val-n 1 --max-demos 4 --audit-dataset .	est_audit.jsonl --request-delay 2 --eval-retries 2 --output .rtifacts\compiled_agent.json
+   ```
+
+6. **Run with the compiled DSPy artifact:**
+   ```powershell
+   sysadmin daemon --simulate --dry-run --compiled-model .rtifacts\compiled_agent.json --interval 1 --max-cycles 8
+   ```
+
+---
+
+
+### Advanced: Reflective Optimization (`dspy.GEPA`) & Colab Teacher Traces
+
+1. **Reflective prompt evolution with `dspy.GEPA` (requires `pip install gepa` on Python `<3.15`):**
+   ```powershell
+   pip install gepa
+   sysadmin optimize --target agent --optimizer gepa --model gemini/gemini-3.5-flash-lite --reflection-model gemini/gemma-4-31b-it --gepa-max-calls 20 --num-threads 1 --output .\artifacts\compiled_agent_gepa.json
+   ```
+
+2. **Export strictly verified Teacher Traces for future Google Colab LoRA/SFT fine-tuning:**
+   ```powershell
+   sysadmin export-traces --model gemini/gemma-4-31b-it --train-n 2 --audit-dataset .\test_audit.jsonl --output .\artifacts\teacher_traces.jsonl
+   ```
+   *(Pass `--strip-metadata` if you want strict `{"messages": [...]}` lines without metadata fields).*
+
+---
+
+## Linux Production Deployment
+
+> **Important:** For real WiFi recovery on Linux, use a **local Ollama model** (e.g., `ollama_chat/qwen3:1.7b`) so diagnosis remains available even when the internet connection drops.
+
+1. **Install the package and pull a local model:**
+   ```bash
+   pip install .
+   ollama pull qwen3:1.7b
+   ```
+
+2. **Configure `.env` for local Ollama:**
+   ```env
+   LLM_MODEL=ollama_chat/qwen3:1.7b
+   OLLAMA_HOST=http://localhost:11434
+   SYSADMIN_COMPILED_AGENT=artifacts/compiled_agent.json
+   ```
+
+3. **Validate and install minimal `sudoers` privileges** (edit username `tom` and interface `wlP9s9` if needed):
+   ```bash
+   sudo visudo -cf deploy/sysadmin.sudoers
+   sudo install -m 440 deploy/sysadmin.sudoers /etc/sudoers.d/sysadmin
+   ```
+
+4. **Dry-run on live hardware before enabling the service:**
+   ```bash
+   sysadmin daemon --interface wlP9s9 --dry-run -v
+   ```
+
+5. **Install and enable the `systemd --user` unit** (units include `Conflicts=` so `sysadmin.service` and `wifi-watchdog*.service` cannot race each other):
+   ```bash
+   mkdir -p ~/.config/systemd/user
+   cp deploy/*.service ~/.config/systemd/user/
+   systemctl --user daemon-reload
+   systemctl --user enable --now sysadmin.service
+   journalctl --user -u sysadmin.service -f
+   ```
+
+---
+
+## CLI Reference
+
+| Command | Description |
+| :--- | :--- |
+| `sysadmin daemon [options]` | Run the self-healing monitor daemon (`--simulate`, `--dry-run`, `--compiled-model`, `--cooldown`, `--max-failures`, `--skip-verify`). |
+| `sysadmin action <name>` | Manually execute a whitelisted action (`wifi_reset`, `nmcli_reconnect`, `driver_reload`, `wifi_down`, `wifi_up`). |
+| `sysadmin list-actions` | Display all whitelisted actions, their tiers, and permitted interfaces. |
+| `sysadmin optimize [options]` | Run DSPy optimization (`--optimizer bootstrap\|simba\|gepa`, `--reflection-model`, `--gepa-budget`, `--gepa-max-calls`, `--audit-dataset`, `--eval-retries`, `--force-save`). |
+| `sysadmin export-traces` | Run a strong teacher LM and export strictly verified ChatML JSONL traces for future Google Colab fine-tuning. |
+| `sysadmin export-dataset` | Extract correlated `decision` + `verification` incidents from `audit.jsonl` into a JSONL dataset. |
+| `sysadmin watchdog [options]` | Run the lightweight ping-only fallback watchdog (no LLM required). |
+
+---
+
+## Project Structure
+
+```text
+.
+├── sysadmin/
+│   ├── agent.py           # DSPy modules (NetworkDiagnoser, ActionDecider, SysAdminAgent) & LM config
+│   ├── audit.py           # UTC JSONL audit logger (decision, intent, action, verification, escalation, error)
+│   ├── audit_dataset.py   # Correlates audit.jsonl into real DSPy training examples
+│   ├── cli.py             # Unified CLI entrypoint (`sysadmin`)
+│   ├── constants.py       # Single source of truth for thresholds, tiers, whitelist, and .env loader
+│   ├── dataset.py         # Fault-first stratified synthetic dataset generator
+│   ├── escalation.py      # Rolling-window tier progression tracker & webhook/desktop alerts
+│   ├── executor.py        # Least-privilege whitelisted `sudo -n` command executor
+│   ├── log_collector.py   # Filtered `journalctl` / `dmesg` collector + Windows simulator
+│   ├── monitor.py         # Linux `operstate` + `iw` monitor + Windows simulator
+│   ├── optimize.py        # DSPy optimization, retry-safe evaluation, and regression guard
+│   ├── signatures.py      # Strict Pydantic v2 & DSPy Signature schemas
+│   ├── teacher_export.py  # Exports strictly verified Teacher Traces to ChatML JSONL for Colab SFT
+│   ├── verifier.py        # Closed-loop post-remediation verifier (metrics + gateway ping)
+│   └── watchdog.py        # Ping-only fallback watchdog
+├── deploy/
+│   ├── sysadmin.sudoers
+│   ├── sysadmin.service
+│   ├── wifi-watchdog.service
+│   └── wifi-watchdog-fast.service
+├── tests/                 # Offline unit test suite (pytest)
+├── .env.example
+├── pyproject.toml
+└── README.md
+```
+
+---
+
+## License
+
+MIT

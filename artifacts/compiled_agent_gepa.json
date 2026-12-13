@@ -1,0 +1,83 @@
+{
+  "diagnoser.predict": {
+    "traces": [],
+    "train": [],
+    "demos": [],
+    "signature": {
+      "instructions": "Analyze WiFi metrics and recent system logs against known driver issues and return a structured DiagnosisResult.\nNote: issue_detected must strictly be boolean true or false (not text).",
+      "fields": [
+        {
+          "prefix": "Interface:",
+          "description": "Network interface name"
+        },
+        {
+          "prefix": "State:",
+          "description": "Operational state: up, down, dormant, or unknown"
+        },
+        {
+          "prefix": "Rx Mbps:",
+          "description": "RX bitrate in Mbit/s"
+        },
+        {
+          "prefix": "Tx Mbps:",
+          "description": "TX bitrate in Mbit/s"
+        },
+        {
+          "prefix": "Signal:",
+          "description": "Signal strength in dBm"
+        },
+        {
+          "prefix": "Recent Logs:",
+          "description": "Filtered recent NetworkManager and kernel dmesg log lines"
+        },
+        {
+          "prefix": "Known Issues:",
+          "description": "Known driver bugs, log signatures, and tiered recovery rules"
+        },
+        {
+          "prefix": "Diagnosis:",
+          "description": "DiagnosisResult with boolean issue_detected (true/false), issue_type, and severity"
+        }
+      ]
+    },
+    "lm": null
+  },
+  "decider.predict": {
+    "traces": [],
+    "train": [],
+    "demos": [],
+    "signature": {
+      "instructions": "Choose the safest and most effective tiered remediation action from the provided `allowed_actions` list based on the `diagnosis_json` and `previous_attempts`. \n\nFollow these specific tiered remediation rules strictly:\n1. If `issue_type` is 'wifi_rx_degraded', use Tier 1 action 'wifi_reset'.\n2. If `issue_type` is 'interface_down', use Tier 1 action 'wifi_up'.\n3. If `issue_type` is 'auth_or_dhcp_error', use Tier 2 action 'nmcli_reconnect'.\n4. If `issue_type` is 'issue_type' is 'firmware_hang', use Tier 3 action 'driver_reload' (specifically for MediaTek mt7925e kernel driver).\n5. If the system is healthy (issue_detected is false), use action 'none'.\n\nIf a previous attempt at a specific tier has failed, escalate to the next appropriate tier for that issue type. If all applicable tiered actions have failed or the situation remains critical after repeated attempts, use Tier 4 action 'escalate' to alert a human administrator.\n\nYour output must be a JSON object containing a 'decision' field (with 'action' and 'confidence' keys) and a 'reasoning' field explaining why the action was chosen based on the the rules above.",
+      "fields": [
+        {
+          "prefix": "Diagnosis Json:",
+          "description": "JSON-encoded DiagnosisResult"
+        },
+        {
+          "prefix": "Previous Attempts:",
+          "description": "Summary of recent remediation attempts and whether they recovered connectivity"
+        },
+        {
+          "prefix": "Allowed Actions:",
+          "description": "JSON list of allowed actions with tier (1=least intrusive to 4=escalate) and description. Always prefer the lowest effective tier first."
+        },
+        {
+          "prefix": "Decision:",
+          "description": "ActionDecision with exact action name and float confidence (0.0 to 1.0)"
+        },
+        {
+          "prefix": "Reasoning:",
+          "description": "Brief explanation for the chosen action"
+        }
+      ]
+    },
+    "lm": null
+  },
+  "metadata": {
+    "dependency_versions": {
+      "python": "3.14",
+      "dspy": "3.5.0",
+      "cloudpickle": "3.1"
+    }
+  }
+}

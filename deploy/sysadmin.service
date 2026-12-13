@@ -1,5 +1,5 @@
 [Unit]
-Description=DSPy System Admin - WiFi Monitor
+Description=DSPy System Admin - Self-Healing WiFi Monitor (v1.0)
 After=network-online.target
 Conflicts=wifi-watchdog.service wifi-watchdog-fast.service
 

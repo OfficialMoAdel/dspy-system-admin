@@ -1,9 +1,17 @@
-# DSPy System Admin - Minimal sudo privileges
+# DSPy System Admin (v1.0) - Minimal tiered sudo privileges
 # Validate first: sudo visudo -cf deploy/sysadmin.sudoers
 # Install:        sudo install -m 440 deploy/sysadmin.sudoers /etc/sudoers.d/sysadmin
 
-Cmnd_Alias SYSADMIN_WIFI = \
+Cmnd_Alias SYSADMIN_WIFI_L1 = \
     /usr/sbin/ip link set wlP9s9 down, \
     /usr/sbin/ip link set wlP9s9 up
 
-tom ALL=(root) NOPASSWD: SYSADMIN_WIFI
+Cmnd_Alias SYSADMIN_WIFI_L2 = \
+    /usr/bin/nmcli device disconnect wlP9s9, \
+    /usr/bin/nmcli device connect wlP9s9
+
+Cmnd_Alias SYSADMIN_WIFI_L3 = \
+    /usr/sbin/modprobe -r mt7925e, \
+    /usr/sbin/modprobe mt7925e
+
+tom ALL=(root) NOPASSWD: SYSADMIN_WIFI_L1, SYSADMIN_WIFI_L2, SYSADMIN_WIFI_L3

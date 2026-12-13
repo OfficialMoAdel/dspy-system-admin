@@ -1,4 +1,4 @@
-"""DSPy optimization, evaluation, regression-safe saving, and real-audit training."""
+"""DSPy optimization (BootstrapFewShot, SIMBA, GEPA), retry-safe evaluation, and regression guard."""
 from __future__ import annotations
 
 import argparse
@@ -8,7 +8,7 @@ from pathlib import Path
 
 import dspy
 
-from .agent import NetworkDiagnoser, SysAdminAgent, configure_lm
+from .agent import NetworkDiagnoser, SysAdminAgent, build_lm, configure_lm
 from .audit_dataset import audit_to_dspy_examples
 from .constants import DEFAULT_MODEL
 from .dataset import build_splits
@@ -84,6 +84,124 @@ def agent_metric(example, pred, trace=None) -> float | bool:
     return round(score, 4)
 
 
+def gepa_diagnoser_feedback_metric(
+    gold,
+    pred,
+    trace=None,
+    pred_name: str | None = None,
+    pred_trace=None,
+):
+    """Rich textual feedback metric for dspy.GEPA on NetworkDiagnoser."""
+    score = float(diagnoser_metric(gold, pred, trace=None))
+    diag = getattr(pred, "diagnosis", pred)
+    exp = gold.diagnosis
+
+    if diag is None:
+        return dspy.Prediction(
+            score=0.0,
+            feedback=(
+                "Output diagnosis was None. Always return a valid DiagnosisResult with boolean "
+                "issue_detected, exact issue_type, and exact severity."
+            ),
+        )
+
+    errors: list[str] = []
+    if diag.issue_detected != exp.issue_detected:
+        errors.append(
+            f"issue_detected was {diag.issue_detected} but expected {exp.issue_detected}. "
+            "Do not flag healthy or idle low-RX/low-TX links as issues when TX/RX ratio is normal and logs are clean."
+        )
+    if diag.issue_type != exp.issue_type:
+        errors.append(
+            f"issue_type was '{diag.issue_type}' but expected '{exp.issue_type}'. "
+            "Check recent_logs carefully: dmesg firmware/MCU timeout => firmware_hang; "
+            "NetworkManager dhcp4/auth failure => auth_or_dhcp_error; RX<=10 with TX>=150 => wifi_rx_degraded; "
+            "state='down' with clean logs => interface_down."
+        )
+    if diag.severity != exp.severity:
+        errors.append(
+            f"severity was '{diag.severity}' but expected '{exp.severity}'. "
+            "wifi_rx_degraded, interface_down, and firmware_hang are 'critical'; auth_or_dhcp_error is 'warning'; healthy is 'none'."
+        )
+
+    feedback = (
+        "Correct diagnosis across all fields."
+        if not errors
+        else "Diagnosis errors: " + " ".join(errors)
+    )
+    return dspy.Prediction(score=score, feedback=feedback)
+
+
+def gepa_agent_feedback_metric(
+    gold,
+    pred,
+    trace=None,
+    pred_name: str | None = None,
+    pred_trace=None,
+):
+    """Rich textual feedback metric for dspy.GEPA on end-to-end SysAdminAgent."""
+    score = float(agent_metric(gold, pred, trace=None))
+    if isinstance(pred, tuple) and len(pred) >= 2:
+        diag, dec = pred[0], pred[1]
+    else:
+        diag = getattr(pred, "diagnosis", None)
+        dec = getattr(pred, "decision", None)
+
+    if diag is None or dec is None:
+        return dspy.Prediction(
+            score=0.0,
+            feedback="Agent returned None for diagnosis or decision. Ensure valid Pydantic outputs for every predictor.",
+        )
+
+    exp_diag = gold.diagnosis
+    exp_action = gold.expected_action
+    diag_errors: list[str] = []
+    action_errors: list[str] = []
+
+    if diag.issue_detected != exp_diag.issue_detected:
+        diag_errors.append(
+            f"issue_detected={diag.issue_detected} (expected {exp_diag.issue_detected})."
+        )
+    if diag.issue_type != exp_diag.issue_type:
+        diag_errors.append(
+            f"issue_type='{diag.issue_type}' (expected '{exp_diag.issue_type}'; inspect recent_logs and TX/RX ratio)."
+        )
+    if diag.severity != exp_diag.severity:
+        diag_errors.append(
+            f"severity='{diag.severity}' (expected '{exp_diag.severity}')."
+        )
+    if dec.action != exp_action:
+        action_errors.append(
+            f"Selected action '{dec.action}' instead of '{exp_action}'. "
+            "Follow tiered rules strictly: wifi_rx_degraded -> Tier 1 'wifi_reset'; "
+            "interface_down -> Tier 1 'wifi_up'; auth_or_dhcp_error -> Tier 2 'nmcli_reconnect'; "
+            "firmware_hang -> Tier 3 'driver_reload'; healthy -> 'none'."
+        )
+
+    # Tailor predictor-level feedback when GEPA passes pred_name
+    if pred_name and "diagnoser" in pred_name:
+        fb = (
+            "Diagnoser output matched expected diagnosis."
+            if not diag_errors
+            else "Diagnoser mismatch: " + " ".join(diag_errors)
+        )
+    elif pred_name and "decider" in pred_name:
+        fb = (
+            "ActionDecider chose the right tiered remediation action."
+            if not action_errors
+            else "ActionDecider mismatch: " + " ".join(action_errors)
+        )
+    else:
+        all_errors = diag_errors + action_errors
+        fb = (
+            "Perfect end-to-end diagnosis and tiered action."
+            if not all_errors
+            else " ".join(all_errors)
+        )
+
+    return dspy.Prediction(score=score, feedback=fb)
+
+
 metric = diagnoser_metric
 
 
@@ -92,21 +210,47 @@ def evaluate_module(
     dataset: list,
     metric_fn,
     request_delay: float = 0.0,
+    max_retries: int = 2,
+    retry_backoff: float = 5.0,
 ) -> float:
-    """Evaluate a module sequentially to respect API rate limits."""
+    """Evaluate a module sequentially with retry + exponential backoff for transient API errors."""
     if not dataset:
         return 0.0
 
+    attempts_allowed = max(1, int(max_retries) + 1)
     scores: list[float] = []
+
     for idx, ex in enumerate(dataset):
         if idx > 0 and request_delay > 0:
             time.sleep(request_delay)
-        try:
-            pred = module(**ex.inputs())
-            score = float(metric_fn(ex, pred, trace=None))
-        except Exception as e:
-            log.warning("Evaluation sample %d failed: %s", idx + 1, e)
-            score = 0.0
+
+        score = 0.0
+        for attempt in range(attempts_allowed):
+            try:
+                pred = module(**ex.inputs())
+                score = float(metric_fn(ex, pred, trace=None))
+                break
+            except Exception as e:
+                if attempt < attempts_allowed - 1:
+                    wait = retry_backoff * (2 ** attempt)
+                    log.warning(
+                        "Evaluation sample %d failed (attempt %d/%d): %s — retrying in %.1fs",
+                        idx + 1,
+                        attempt + 1,
+                        attempts_allowed,
+                        e,
+                        wait,
+                    )
+                    if wait > 0:
+                        time.sleep(wait)
+                else:
+                    log.warning(
+                        "Evaluation sample %d failed after %d attempts: %s",
+                        idx + 1,
+                        attempts_allowed,
+                        e,
+                    )
+                    score = 0.0
         scores.append(score)
 
     return round(sum(scores) / len(scores), 4)
@@ -126,9 +270,14 @@ def run_optimization(
     skip_eval: bool = False,
     force_save: bool = False,
     request_delay: float = 0.0,
+    eval_retries: int = 2,
+    reflection_model: str | None = None,
+    gepa_budget: str = "light",
+    gepa_max_metric_calls: int | None = None,
+    num_threads: int = 1,
 ) -> dict:
-    """Configure LM, evaluate baseline, optimize, guard against regressions, and save artifact."""
-    configure_lm(model=model, env_path=env_path)
+    """Configure LM, evaluate baseline, optimize (bootstrap/simba/gepa), guard regressions, and save."""
+    base_lm = configure_lm(model=model, env_path=env_path)
 
     trainset, valset = build_splits(target=target, train_n=train_n, val_n=val_n)
 
@@ -145,10 +294,12 @@ def run_optimization(
     if target == "agent":
         module: dspy.Module = SysAdminAgent()
         metric_fn = agent_metric
+        gepa_metric_fn = gepa_agent_feedback_metric
         default_out = DEFAULT_AGENT_ARTIFACT
     elif target == "diagnoser":
         module = NetworkDiagnoser()
         metric_fn = diagnoser_metric
+        gepa_metric_fn = gepa_diagnoser_feedback_metric
         default_out = DEFAULT_DIAGNOSER_ARTIFACT
     else:
         raise ValueError(f"Unsupported target: {target}. Choose 'agent' or 'diagnoser'.")
@@ -157,7 +308,7 @@ def run_optimization(
     if not skip_eval:
         log.info("Evaluating uncompiled %s on %d validation examples...", target, len(valset))
         baseline_score = evaluate_module(
-            module, valset, metric_fn, request_delay=request_delay
+            module, valset, metric_fn, request_delay=request_delay, max_retries=eval_retries
         )
         log.info("Baseline validation score: %.2f%%", baseline_score * 100)
 
@@ -168,28 +319,62 @@ def run_optimization(
             max_labeled_demos=max_demos,
             max_rounds=max_rounds,
         )
+        log.info("Compiling %s using bootstrap on %d training examples...", target, len(trainset))
+        optimized = optimizer.compile(module, trainset=trainset)
     elif optimizer_name == "simba":
         optimizer = dspy.SIMBA(
             metric=metric_fn,
             max_demos=max_demos,
             max_steps=max(2, max_rounds),
         )
-    else:
-        raise ValueError(f"Unsupported optimizer: {optimizer_name}. Choose 'bootstrap' or 'simba'.")
+        log.info("Compiling %s using simba on %d training examples...", target, len(trainset))
+        optimized = optimizer.compile(module, trainset=trainset)
+    elif optimizer_name == "gepa":
+        if reflection_model:
+            refl_lm, refl_name = build_lm(
+                model=reflection_model, temp=1.0, env_path=env_path
+            )
+            log.info("Using dedicated GEPA reflection LM: %s", refl_name)
+        else:
+            refl_lm = base_lm
+            log.info("Using primary LM as GEPA reflection LM")
 
-    log.info(
-        "Compiling %s using %s on %d training examples...",
-        target,
-        optimizer_name,
-        len(trainset),
-    )
-    optimized = optimizer.compile(module, trainset=trainset)
+        gepa_kwargs: dict = {
+            "metric": gepa_metric_fn,
+            "reflection_lm": refl_lm,
+            "num_threads": max(1, int(num_threads)),
+        }
+        # DSPy enforces setting ONLY one of max_metric_calls or auto
+        if gepa_max_metric_calls is not None and gepa_max_metric_calls > 0:
+            gepa_kwargs["max_metric_calls"] = int(gepa_max_metric_calls)
+        else:
+            gepa_kwargs["auto"] = gepa_budget
+
+        try:
+            optimizer = dspy.GEPA(**gepa_kwargs)
+        except ImportError as e:
+            raise ImportError(
+                "dspy.GEPA requires the 'gepa' package (supported on Python < 3.15). "
+                "Install it with: pip install gepa"
+            ) from e
+
+        log.info(
+            "Compiling %s using GEPA on %d train / %d val examples...",
+            target,
+            len(trainset),
+            len(valset),
+        )
+        optimized = optimizer.compile(module, trainset=trainset, valset=valset)
+    else:
+        raise ValueError(
+            f"Unsupported optimizer: {optimizer_name}. Choose 'bootstrap', 'simba', or 'gepa'."
+        )
 
     optimized_score = None
     if not skip_eval:
         log.info("Evaluating compiled %s on %d validation examples...", target, len(valset))
         optimized_score = evaluate_module(
-            optimized, valset, metric_fn, request_delay=request_delay
+            optimized, valset, metric_fn, request_delay=request_delay, max_retries=eval_retries
         )
         log.info("Optimized validation score: %.2f%%", optimized_score * 100)
 
@@ -263,16 +448,21 @@ def main():
     ap.add_argument("--model", default=DEFAULT_MODEL)
     ap.add_argument("--env-file", default=None)
     ap.add_argument("--target", choices=["agent", "diagnoser"], default="agent")
-    ap.add_argument("--optimizer", choices=["bootstrap", "simba"], default="bootstrap")
-    ap.add_argument("--train-n", type=int, default=1, help="Rounds of 6 synthetic training scenarios")
-    ap.add_argument("--val-n", type=int, default=1, help="Rounds of 6 synthetic validation scenarios")
+    ap.add_argument("--optimizer", choices=["bootstrap", "simba", "gepa"], default="bootstrap")
+    ap.add_argument("--train-n", type=int, default=1)
+    ap.add_argument("--val-n", type=int, default=1)
     ap.add_argument("--max-demos", type=int, default=4)
     ap.add_argument("--max-rounds", type=int, default=1)
-    ap.add_argument("--audit-dataset", default=None, help="Optional audit.jsonl path to mix real incidents into training")
+    ap.add_argument("--reflection-model", default=None, help="Optional stronger LM for GEPA reflection")
+    ap.add_argument("--gepa-budget", choices=["light", "medium", "heavy"], default="light")
+    ap.add_argument("--gepa-max-calls", type=int, default=None, help="Explicit GEPA max_metric_calls cap (overrides --gepa-budget)")
+    ap.add_argument("--num-threads", type=int, default=1)
+    ap.add_argument("--audit-dataset", default=None)
     ap.add_argument("--output", default=None)
     ap.add_argument("--skip-eval", action="store_true")
-    ap.add_argument("--force-save", action="store_true", help="Save even if optimized score < baseline score")
+    ap.add_argument("--force-save", action="store_true")
     ap.add_argument("--request-delay", type=float, default=1.0)
+    ap.add_argument("--eval-retries", type=int, default=2)
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args()
 
@@ -293,6 +483,11 @@ def main():
         skip_eval=args.skip_eval,
         force_save=args.force_save,
         request_delay=args.request_delay,
+        eval_retries=args.eval_retries,
+        reflection_model=args.reflection_model,
+        gepa_budget=args.gepa_budget,
+        gepa_max_metric_calls=args.gepa_max_calls,
+        num_threads=args.num_threads,
     )
 
     print("\nOptimization complete:")
