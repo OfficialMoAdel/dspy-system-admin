@@ -4,8 +4,8 @@ from __future__ import annotations
 import logging
 import platform
 import subprocess
+from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import Iterable
 
 from .constants import DEFAULT_GATEWAY
 from .monitor import Metrics, NetworkMonitor

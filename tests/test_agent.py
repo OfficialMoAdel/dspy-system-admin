@@ -100,6 +100,7 @@ class TestConfigureLM:
 class TestActionDeciderFormatting:
     def test_allowed_actions_payload_includes_tiers_and_descriptions(self):
         import json
+
         from sysadmin.agent import ActionDecider
 
         payload = json.loads(ActionDecider._format_allowed_actions())

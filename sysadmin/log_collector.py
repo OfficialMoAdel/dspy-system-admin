@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import logging
 import subprocess
-from typing import Iterable
+from collections.abc import Iterable
 
 from .constants import DEFAULT_LOG_LINES, DEFAULT_MAX_LOG_CHARS
 
@@ -43,7 +43,7 @@ class LogCollector:
 
     def _run_cmd(self, cmd: list[str], timeout: int = 5) -> str:
         try:
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+            r = subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=timeout)
             return r.stdout or ""
         except Exception as e:
             log.debug("Log command %s unavailable: %s", cmd[0], e)
@@ -51,7 +51,7 @@ class LogCollector:
 
     def _filter_lines(self, raw_text: str) -> list[str]:
         iface_lower = self.iface.lower()
-        keywords = (iface_lower,) + DEFAULT_KEYWORDS
+        keywords = (iface_lower, *DEFAULT_KEYWORDS)
         matched: list[str] = []
         for line in raw_text.splitlines():
             clean = line.strip()

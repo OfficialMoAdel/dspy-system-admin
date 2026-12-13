@@ -167,6 +167,6 @@ class TestTeacherTracesExport:
                     )
 
         assert res["exported_records"] == 1
-        lines = [json.loads(l) for l in out_path.read_text(encoding="utf-8").splitlines()]
+        lines = [json.loads(line) for line in out_path.read_text(encoding="utf-8").splitlines()]
         assert len(lines) == 1
         assert list(lines[0].keys()) == ["messages"]

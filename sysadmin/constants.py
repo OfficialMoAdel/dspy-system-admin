@@ -65,6 +65,13 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+def _env_list(name: str, default: list[str]) -> list[str]:
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return list(default)
+    return [item.strip() for item in raw.split(",") if item.strip()]
+
+
 LOADED_ENV_PATH = load_env_file()
 
 # LLM defaults
@@ -96,12 +103,30 @@ DEFAULT_MAX_ESCALATION_ATTEMPTS = 3
 DEFAULT_ESCALATION_COOLDOWN = 1800.0
 DEFAULT_ESCALATION_WEBHOOK = os.getenv("ESCALATION_WEBHOOK_URL", "")
 
+# Systemd (hybrid: monitor all, auto-remediate whitelist only) & Disk plugin defaults
+DEFAULT_ALLOWED_SERVICES = _env_list(
+    "SYSADMIN_ALLOWED_SERVICES",
+    ["nginx.service", "postgresql.service", "docker.service"],
+)
+DEFAULT_IGNORED_SERVICES = _env_list("SYSADMIN_IGNORED_SERVICES", [])
+DEFAULT_DISK_MOUNTS = _env_list("SYSADMIN_DISK_MOUNTS", ["/"])
+DEFAULT_DISK_SPACE_THRESHOLD = _env_float("SYSADMIN_DISK_SPACE_THRESHOLD", 85.0)
+DEFAULT_DISK_INODE_THRESHOLD = _env_float("SYSADMIN_DISK_INODE_THRESHOLD", 85.0)
+
 # Tiered remediation order (safest -> most intrusive)
 REMEDIATION_TIERS = ["wifi_reset", "nmcli_reconnect", "driver_reload"]
+REMEDIATION_TIERS_BY_DOMAIN = {
+    "wifi": list(REMEDIATION_TIERS),
+    "systemd": ["service_restart", "service_reload"],
+    "disk": ["journal_vacuum", "apt_clean"],
+}
 
 ALLOWED_ACTIONS = {
+    # --- WiFi Domain ---
     "wifi_reset": {
+        "domain": "wifi",
         "tier": 1,
+        "param_key": "iface",
         "desc": "Level 1: Reset WiFi interface (ip link down then up)",
         "cmds": [
             "/usr/sbin/ip link set {iface} down",
@@ -110,7 +135,9 @@ ALLOWED_ACTIONS = {
         "ifaces": ["wlP9s9"],
     },
     "nmcli_reconnect": {
+        "domain": "wifi",
         "tier": 2,
+        "param_key": "iface",
         "desc": "Level 2: Reconnect WiFi & renew DHCP via NetworkManager",
         "cmds": [
             "/usr/bin/nmcli device disconnect {iface}",
@@ -119,7 +146,9 @@ ALLOWED_ACTIONS = {
         "ifaces": ["wlP9s9"],
     },
     "driver_reload": {
+        "domain": "wifi",
         "tier": 3,
+        "param_key": "iface",
         "desc": "Level 3: Reload MediaTek mt7925e kernel driver for firmware hang",
         "cmds": [
             "/usr/sbin/modprobe -r mt7925e",
@@ -128,16 +157,54 @@ ALLOWED_ACTIONS = {
         "ifaces": ["wlP9s9"],
     },
     "wifi_down": {
+        "domain": "wifi",
         "tier": 1,
+        "param_key": "iface",
         "desc": "Bring WiFi interface down",
         "cmds": ["/usr/sbin/ip link set {iface} down"],
         "ifaces": ["wlP9s9"],
     },
     "wifi_up": {
+        "domain": "wifi",
         "tier": 1,
+        "param_key": "iface",
         "desc": "Bring WiFi interface up",
         "cmds": ["/usr/sbin/ip link set {iface} up"],
         "ifaces": ["wlP9s9"],
+    },
+    # --- Systemd Domain (Hybrid: explicit whitelist only) ---
+    "service_restart": {
+        "domain": "systemd",
+        "tier": 1,
+        "param_key": "service",
+        "desc": "Level 1: Restart a whitelisted systemd service",
+        "cmds": ["/usr/bin/systemctl restart {service}"],
+        "allowed_targets": list(DEFAULT_ALLOWED_SERVICES),
+    },
+    "service_reload": {
+        "domain": "systemd",
+        "tier": 2,
+        "param_key": "service",
+        "desc": "Level 2: Reload configuration of a whitelisted systemd service",
+        "cmds": ["/usr/bin/systemctl reload {service}"],
+        "allowed_targets": list(DEFAULT_ALLOWED_SERVICES),
+    },
+    # --- Disk Domain (Safe bounded cleanup only) ---
+    "journal_vacuum": {
+        "domain": "disk",
+        "tier": 1,
+        "param_key": "mount",
+        "desc": "Level 1: Vacuum systemd journal logs down to 500M",
+        "cmds": ["/usr/bin/journalctl --vacuum-size=500M"],
+        "allowed_targets": ["/"],
+    },
+    "apt_clean": {
+        "domain": "disk",
+        "tier": 2,
+        "param_key": "mount",
+        "desc": "Level 2: Clean cached apt package archives (/var/cache/apt/archives)",
+        "cmds": ["/usr/bin/apt-get clean"],
+        "allowed_targets": ["/"],
     },
 }
 
@@ -149,6 +216,21 @@ KNOWN_WIFI_ISSUES = """MediaTek MT7925 WiFi issues & tiered recovery:
 5. Escalation: If previous remediation attempts failed to restore connectivity, escalate to the next tier or choose escalate after repeated failures.
 """
 
+KNOWN_SYSTEMD_ISSUES = """Linux systemd service issues & hybrid remediation policy:
+1. service_crash (critical): Service exited unexpectedly (SEGV, SIGKILL, transient exit-code) with no config syntax errors. Fix: service_restart (Level 1) ONLY if auto_remediate_allowed is true; otherwise escalate.
+2. service_config_error (critical): Logs show configuration syntax error, bad option, or failed config test. NEVER restart blindly; choose escalate so a human fixes the config.
+3. service_oom (critical): Logs show Out-Of-Memory (OOM-killer) termination. Prefer escalate (or service_restart once if whitelisted and first attempt).
+4. service_dependency_error (warning/critical): Upstream dependency (DB/socket/port conflict) unavailable. Choose escalate if port is already in use or dependency is down.
+5. Hybrid security rule: If metrics show auto_remediate_allowed=false, ALWAYS diagnose the root cause accurately and choose escalate.
+"""
+
+KNOWN_DISK_ISSUES = """Linux disk space & inode issues and safe bounded remediation:
+1. disk_journal_bloat (warning/critical): /var/log/journal or journalctl --disk-usage consumes gigabytes of space on '/'. Fix: journal_vacuum (Level 1).
+2. disk_cache_bloat (warning/critical): /var/cache/apt/archives consumes significant space on '/'. Fix: apt_clean (Level 2).
+3. disk_inode_exhaustion (critical): inode_pct >= threshold (e.g. millions of tiny files in spool/tmp). Choose escalate for safe human inspection.
+4. disk_data_growth (critical): Disk usage is driven by databases (/var/lib/postgresql, /var/lib/docker) or user data. NEVER delete data; choose escalate immediately.
+"""
+
 
 def get_allowed_interfaces() -> set[str]:
     """Return all network interfaces permitted across ALLOWED_ACTIONS."""
@@ -156,3 +238,12 @@ def get_allowed_interfaces() -> set[str]:
     for spec in ALLOWED_ACTIONS.values():
         ifaces.update(spec.get("ifaces", []))
     return ifaces
+
+
+def get_allowed_actions_for_domain(domain: str) -> dict[str, dict]:
+    """Return subset of ALLOWED_ACTIONS belonging to a specific domain."""
+    return {
+        name: spec
+        for name, spec in ALLOWED_ACTIONS.items()
+        if spec.get("domain", "wifi") == domain
+    }

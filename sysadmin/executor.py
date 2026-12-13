@@ -1,15 +1,19 @@
-"""Secure executor for whitelisted tiered sudo commands."""
+"""Secure executor for whitelisted tiered sudo commands across domains."""
 from __future__ import annotations
 
 import logging
+import re
 import shlex
 import subprocess
 import time
+from collections.abc import Iterable
 
 from .audit import AuditLogger
 from .constants import ALLOWED_ACTIONS, CMD_STEP_DELAY
 
 log = logging.getLogger(__name__)
+
+_SAFE_SERVICE_RE = re.compile(r"^[A-Za-z0-9@_.:-]+\.service$")
 
 
 class SecureExecutor:
@@ -18,31 +22,68 @@ class SecureExecutor:
         audit: AuditLogger,
         dry_run: bool = False,
         step_delay: float = CMD_STEP_DELAY,
+        allowed_services: Iterable[str] | None = None,
     ):
         self.audit = audit
         self.dry_run = dry_run
         self.step_delay = max(0.0, float(step_delay))
+        self.allowed_services: set[str] | None = (
+            {s.strip() for s in allowed_services if s and s.strip()}
+            if allowed_services is not None
+            else None
+        )
 
-    def _build_cmds(self, action: str, iface: str) -> list[list[str]] | None:
+    def _validate_target(self, action: str, spec: dict, target: str) -> tuple[str, bool]:
+        param_key = spec.get("param_key", "iface")
+        if param_key == "iface":
+            ok = target in spec.get("ifaces", [])
+            return param_key, ok
+
+        if param_key == "service":
+            if not _SAFE_SERVICE_RE.match(target):
+                return param_key, False
+            allowed = (
+                self.allowed_services
+                if self.allowed_services is not None
+                else set(spec.get("allowed_targets", []))
+            )
+            return param_key, target in allowed
+
+        if param_key == "mount":
+            allowed = set(spec.get("allowed_targets", []))
+            return param_key, target in allowed
+
+        return param_key, False
+
+    def _build_cmds_for_target(self, action: str, target: str) -> tuple[str, list[list[str]]] | None:
         if action not in ALLOWED_ACTIONS:
             log.warning("Action '%s' not in whitelist", action)
             return None
         spec = ALLOWED_ACTIONS[action]
-        if iface not in spec["ifaces"]:
-            log.warning("Interface '%s' not allowed for action '%s'", iface, action)
+        param_key, ok = self._validate_target(action, spec, target)
+        if not ok:
+            log.warning("Target '%s' (%s) not allowed for action '%s'", target, param_key, action)
             return None
         result: list[list[str]] = []
         for c in spec["cmds"]:
-            result.append(["/usr/bin/sudo", "-n"] + shlex.split(c.format(iface=iface)))
-        return result
+            formatted = c.format(**{param_key: target})
+            result.append(["/usr/bin/sudo", "-n", *shlex.split(formatted)])
+        return param_key, result
 
-    def execute(self, action: str, iface: str, reason: str = "") -> bool:
-        cmds = self._build_cmds(action, iface)
-        if cmds is None:
+    def _build_cmds(self, action: str, iface: str) -> list[list[str]] | None:
+        """Backward-compatible helper for WiFi interface actions."""
+        built = self._build_cmds_for_target(action, iface)
+        return built[1] if built is not None else None
+
+    def execute_for_target(self, action: str, target: str, reason: str = "") -> bool:
+        """Execute a whitelisted action for any domain target (iface, systemd unit, or mount)."""
+        built = self._build_cmds_for_target(action, target)
+        if built is None:
             self.audit.log_action(action, False, -1, "not allowed")
             return False
 
-        self.audit.log_intent(action, {"iface": iface}, cmds, reason)
+        param_key, cmds = built
+        self.audit.log_intent(action, {param_key: target}, cmds, reason)
 
         if self.dry_run:
             for cmd in cmds:
@@ -54,7 +95,7 @@ class SecureExecutor:
             if idx > 0 and self.step_delay > 0:
                 time.sleep(self.step_delay)
             try:
-                r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+                r = subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=30)
                 if r.returncode != 0:
                     stderr = (r.stderr or "").strip()
                     log.error(
@@ -79,3 +120,7 @@ class SecureExecutor:
 
         self.audit.log_action(action, True, 0, reason)
         return True
+
+    def execute(self, action: str, iface: str, reason: str = "") -> bool:
+        """Backward-compatible WiFi execution wrapper."""
+        return self.execute_for_target(action, iface, reason)

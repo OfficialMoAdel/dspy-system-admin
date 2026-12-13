@@ -1,17 +1,18 @@
-# DSPy System Admin (v1.0) - Minimal tiered sudo privileges
+# DSPy System Admin (v1.2) - Minimal tiered least-privilege sudoers
 # Validate first: sudo visudo -cf deploy/sysadmin.sudoers
 # Install:        sudo install -m 440 deploy/sysadmin.sudoers /etc/sudoers.d/sysadmin
 
-Cmnd_Alias SYSADMIN_WIFI_L1 = \
-    /usr/sbin/ip link set wlP9s9 down, \
-    /usr/sbin/ip link set wlP9s9 up
+# --- WiFi Domain (MT7925) ---
+Cmnd_Alias SYSADMIN_WIFI_L1 =     /usr/sbin/ip link set wlP9s9 down,     /usr/sbin/ip link set wlP9s9 up
 
-Cmnd_Alias SYSADMIN_WIFI_L2 = \
-    /usr/bin/nmcli device disconnect wlP9s9, \
-    /usr/bin/nmcli device connect wlP9s9
+Cmnd_Alias SYSADMIN_WIFI_L2 =     /usr/bin/nmcli device disconnect wlP9s9,     /usr/bin/nmcli device connect wlP9s9
 
-Cmnd_Alias SYSADMIN_WIFI_L3 = \
-    /usr/sbin/modprobe -r mt7925e, \
-    /usr/sbin/modprobe mt7925e
+Cmnd_Alias SYSADMIN_WIFI_L3 =     /usr/sbin/modprobe -r mt7925e,     /usr/sbin/modprobe mt7925e
 
-tom ALL=(root) NOPASSWD: SYSADMIN_WIFI_L1, SYSADMIN_WIFI_L2, SYSADMIN_WIFI_L3
+# --- Systemd Domain (Hybrid: explicit service whitelist ONLY - NEVER use wildcards) ---
+Cmnd_Alias SYSADMIN_SYSTEMD =     /usr/bin/systemctl restart nginx.service,     /usr/bin/systemctl reload nginx.service,     /usr/bin/systemctl restart postgresql.service,     /usr/bin/systemctl reload postgresql.service,     /usr/bin/systemctl restart docker.service,     /usr/bin/systemctl reload docker.service
+
+# --- Disk Domain (Safe bounded cleanup ONLY - NEVER grant rm) ---
+Cmnd_Alias SYSADMIN_DISK =     /usr/bin/journalctl --vacuum-size=500M,     /usr/bin/apt-get clean
+
+sysadmin-agent ALL=(root) NOPASSWD: SYSADMIN_WIFI_L1, SYSADMIN_WIFI_L2, SYSADMIN_WIFI_L3, SYSADMIN_SYSTEMD, SYSADMIN_DISK

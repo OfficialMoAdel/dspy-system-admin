@@ -7,19 +7,39 @@ import dspy
 from pydantic import BaseModel, Field, field_validator
 
 IssueType = Literal[
+    # WiFi
     "wifi_rx_degraded",
     "interface_down",
     "auth_or_dhcp_error",
     "firmware_hang",
+    # Systemd
+    "service_crash",
+    "service_config_error",
+    "service_oom",
+    "service_dependency_error",
+    # Disk
+    "disk_journal_bloat",
+    "disk_cache_bloat",
+    "disk_inode_exhaustion",
+    "disk_data_growth",
+    # Healthy
     "none",
 ]
 SeverityLevel = Literal["critical", "warning", "none"]
 AllowedActionName = Literal[
+    # WiFi
     "wifi_reset",
     "nmcli_reconnect",
     "driver_reload",
     "wifi_down",
     "wifi_up",
+    # Systemd
+    "service_restart",
+    "service_reload",
+    # Disk
+    "journal_vacuum",
+    "apt_clean",
+    # Control
     "escalate",
     "none",
 ]
@@ -27,10 +47,10 @@ AllowedActionName = Literal[
 
 class DiagnosisResult(BaseModel):
     issue_detected: bool = Field(
-        description="Boolean ONLY: true if a network issue is detected, false if healthy. Never put an explanation here."
+        description="Boolean ONLY: true if a system issue is detected, false if healthy. Never put an explanation here."
     )
     issue_type: IssueType = Field(
-        description="Exact issue category: wifi_rx_degraded, interface_down, auth_or_dhcp_error, firmware_hang, or none."
+        description="Exact issue category for the domain (e.g., wifi_rx_degraded, service_crash, disk_journal_bloat) or none."
     )
     severity: SeverityLevel = Field(
         description="Exact severity level: critical, warning, or none."
@@ -39,7 +59,7 @@ class DiagnosisResult(BaseModel):
 
 class ActionDecision(BaseModel):
     action: AllowedActionName = Field(
-        description="Exact action from allowed_actions: wifi_reset, nmcli_reconnect, driver_reload, wifi_down, wifi_up, escalate, or none."
+        description="Exact action from allowed_actions, escalate, or none."
     )
     confidence: float = Field(
         description="Numeric confidence score between 0.0 and 1.0."
@@ -71,11 +91,25 @@ class DiagnoseNetwork(dspy.Signature):
     )
 
 
+class DiagnoseIncident(dspy.Signature):
+    """Analyze Linux system metrics and logs for any domain (systemd, disk, wifi) against known_issues and return a structured DiagnosisResult.
+    Note: issue_detected must strictly be boolean true or false (not text)."""
+
+    domain: str = dspy.InputField(desc="System domain: wifi, systemd, or disk")
+    target: str = dspy.InputField(desc="Target resource (e.g. nginx.service, /, wlP9s9)")
+    metrics_json: str = dspy.InputField(desc="JSON-encoded current metrics and policy flags for the target")
+    recent_logs: str = dspy.InputField(desc="Bounded recent journalctl, dmesg, or disk usage logs")
+    known_issues: str = dspy.InputField(desc="Domain-specific issue signatures and safe remediation rules")
+    diagnosis: DiagnosisResult = dspy.OutputField(
+        desc="DiagnosisResult with boolean issue_detected (true/false), exact issue_type, and severity"
+    )
+
+
 class DecideAction(dspy.Signature):
     """Choose the safest effective tiered remediation action from allowed_actions based on diagnosis_json and previous_attempts."""
 
     diagnosis_json: str = dspy.InputField(desc="JSON-encoded DiagnosisResult")
-    previous_attempts: str = dspy.InputField(desc="Summary of recent remediation attempts and whether they recovered connectivity")
+    previous_attempts: str = dspy.InputField(desc="Summary of recent remediation attempts and policy notes")
     allowed_actions: str = dspy.InputField(
         desc="JSON list of allowed actions with tier (1=least intrusive to 4=escalate) and description. Always prefer the lowest effective tier first."
     )
