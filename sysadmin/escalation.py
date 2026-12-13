@@ -35,10 +35,12 @@ class RemediationTracker:
         window_seconds: float = DEFAULT_ESCALATION_WINDOW,
         max_attempts: int = DEFAULT_MAX_ESCALATION_ATTEMPTS,
         escalation_cooldown: float = DEFAULT_ESCALATION_COOLDOWN,
+        tiers: list[str] | None = None,
     ):
         self.window_seconds = max(1.0, float(window_seconds))
         self.max_attempts = max(1, int(max_attempts))
         self.escalation_cooldown = max(1.0, float(escalation_cooldown))
+        self.tiers = list(tiers) if tiers is not None else list(REMEDIATION_TIERS)
         self._attempts: list[AttemptRecord] = []
         self._escalated_until: float = 0.0
 
@@ -86,11 +88,10 @@ class RemediationTracker:
         if proposed_action in ("none", "escalate"):
             return proposed_action
 
-        # If the exact same tier action already failed recently, promote to the next safe tier
         tried = {a.action for a in failed}
-        if proposed_action in tried and proposed_action in REMEDIATION_TIERS:
-            idx = REMEDIATION_TIERS.index(proposed_action)
-            for candidate in REMEDIATION_TIERS[idx + 1 :]:
+        if proposed_action in tried and proposed_action in self.tiers:
+            idx = self.tiers.index(proposed_action)
+            for candidate in self.tiers[idx + 1 :]:
                 if candidate not in tried:
                     log.info(
                         "Escalating action from '%s' to '%s' after prior unrecovered attempt",
@@ -129,10 +130,11 @@ def send_escalation_alert(
     reason: str,
     webhook_url: str = DEFAULT_ESCALATION_WEBHOOK,
     dry_run: bool = False,
+    domain: str = "wifi",
 ) -> bool:
     """Notify administrator via optional webhook or local desktop notify-send."""
-    title = f"SysAdmin Agent Escalation ({iface})"
-    message = f"Automated WiFi recovery halted for {iface}: {reason}"
+    title = f"SysAdmin Agent Escalation ({domain}: {iface})"
+    message = f"Automated {domain} recovery halted for {iface}: {reason}"
 
     if dry_run:
         log.warning("DRY RUN ESCALATION ALERT: %s - %s", title, message)
@@ -141,7 +143,9 @@ def send_escalation_alert(
     notified = False
     if webhook_url:
         try:
-            payload = json.dumps({"title": title, "interface": iface, "message": message}).encode("utf-8")
+            payload = json.dumps(
+                {"title": title, "domain": domain, "target": iface, "interface": iface, "message": message}
+            ).encode("utf-8")
             req = urllib.request.Request(
                 webhook_url,
                 data=payload,

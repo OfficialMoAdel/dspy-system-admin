@@ -59,5 +59,5 @@ class TestAuditDatasetPipeline:
         out_jsonl = tmp_path / "exported.jsonl"
         count = export_audit_dataset(audit_path, out_jsonl)
         assert count == 2
-        lines = [json.loads(l) for l in out_jsonl.read_text(encoding="utf-8").splitlines()]
+        lines = [json.loads(line) for line in out_jsonl.read_text(encoding="utf-8").splitlines()]
         assert len(lines) == 2

@@ -1,0 +1,244 @@
+"""Multi-domain closed-loop orchestrator for WiFi, systemd (hybrid), and disk plugins."""
+from __future__ import annotations
+
+import logging
+import time
+
+from .agent import DomainSysAdminAgent, SysAdminAgent
+from .audit import AuditLogger
+from .constants import (
+    CONFIDENCE_THRESHOLD,
+    DEFAULT_COOLDOWN,
+    DEFAULT_ESCALATION_COOLDOWN,
+    DEFAULT_ESCALATION_WEBHOOK,
+    DEFAULT_ESCALATION_WINDOW,
+    DEFAULT_MAX_ESCALATION_ATTEMPTS,
+    DEFAULT_POLL_INTERVAL,
+    DEFAULT_POST_RESET_SLEEP,
+)
+from .escalation import RemediationTracker, send_escalation_alert
+from .executor import SecureExecutor
+from .plugins.base import DomainPlugin, IncidentEvent
+
+log = logging.getLogger(__name__)
+
+ESCALATE_ONLY_ISSUE_TYPES: frozenset[str] = frozenset(
+    {
+        "disk_data_growth",
+        "disk_inode_exhaustion",
+        "service_config_error",
+    }
+)
+
+
+class MultiDomainOrchestrator:
+    """Polls multiple DomainPlugins and executes closed-loop, least-privilege remediation."""
+
+    def __init__(
+        self,
+        plugins: list[DomainPlugin],
+        executor: SecureExecutor,
+        audit: AuditLogger,
+        wifi_agent: SysAdminAgent | None = None,
+        domain_agent: DomainSysAdminAgent | None = None,
+        interval: float = DEFAULT_POLL_INTERVAL,
+        cooldown: float = DEFAULT_COOLDOWN,
+        post_reset_sleep: float = DEFAULT_POST_RESET_SLEEP,
+        escalation_window: float = DEFAULT_ESCALATION_WINDOW,
+        max_escalation_attempts: int = DEFAULT_MAX_ESCALATION_ATTEMPTS,
+        escalation_cooldown: float = DEFAULT_ESCALATION_COOLDOWN,
+        webhook_url: str = DEFAULT_ESCALATION_WEBHOOK,
+        skip_verify: bool = False,
+        dry_run: bool = False,
+    ):
+        self.plugins = {p.name: p for p in plugins}
+        self.executor = executor
+        self.audit = audit
+        self.wifi_agent = wifi_agent
+        self.domain_agent = domain_agent
+        self.interval = max(0.0, float(interval))
+        self.cooldown = max(0.0, float(cooldown))
+        self.post_reset_sleep = max(0.0, float(post_reset_sleep))
+        self.escalation_window = escalation_window
+        self.max_escalation_attempts = max_escalation_attempts
+        self.escalation_cooldown = escalation_cooldown
+        self.webhook_url = webhook_url
+        self.skip_verify = skip_verify
+        self.dry_run = dry_run
+        self._trackers: dict[tuple[str, str], RemediationTracker] = {}
+        self._last_action_ts: dict[tuple[str, str], float] = {}
+        self._running = False
+
+    def _get_tracker(self, domain: str, target: str) -> RemediationTracker:
+        key = (domain, target)
+        if key not in self._trackers:
+            plugin = self.plugins[domain]
+            self._trackers[key] = RemediationTracker(
+                window_seconds=self.escalation_window,
+                max_attempts=self.max_escalation_attempts,
+                escalation_cooldown=self.escalation_cooldown,
+                tiers=list(plugin.remediation_tiers),
+            )
+        return self._trackers[key]
+
+    def handle_event(self, event: IncidentEvent) -> None:
+        plugin = self.plugins[event.domain]
+        key = (event.domain, event.target)
+        tracker = self._get_tracker(event.domain, event.target)
+        now = time.monotonic()
+
+        if tracker.is_escalated(now):
+            log.warning(
+                "Escalation halt active for %s:%s (%ds remaining)",
+                event.domain, event.target, tracker.escalation_remaining(now),
+            )
+            return
+
+        last_ts = self._last_action_ts.get(key, 0.0)
+        if last_ts > 0.0 and (now - last_ts) < self.cooldown:
+            remaining = int(self.cooldown - (now - last_ts))
+            log.info("Cooldown active for %s:%s (%ds remaining)", event.domain, event.target, remaining)
+            return
+
+        prev_summary = tracker.summary(now)
+        if event.policy_note:
+            prev_summary = f"{prev_summary} | POLICY: {event.policy_note}"
+
+        try:
+            if event.domain == "wifi" and self.wifi_agent is not None:
+                m = event.metrics
+                diag, dec, reason = self.wifi_agent(
+                    m["interface"], m["state"], m["rx_mbps"], m["tx_mbps"], m["signal"],
+                    recent_logs=event.recent_logs, previous_attempts=prev_summary,
+                )
+            else:
+                if self.domain_agent is None:
+                    raise RuntimeError("DomainSysAdminAgent is not configured")
+                diag, dec, reason = self.domain_agent(
+                    domain=event.domain, target=event.target, metrics=event.metrics,
+                    recent_logs=event.recent_logs, known_issues=plugin.known_issues,
+                    previous_attempts=prev_summary, auto_remediate_allowed=event.auto_remediate_allowed,
+                )
+        except Exception as e:
+            log.exception("Agent failed during %s:%s diagnosis", event.domain, event.target)
+            self.audit.log_error(f"agent:{event.domain}", str(e))
+            return
+
+        self.audit.log_decision(
+            diag.model_dump(), dec.model_dump(), reason,
+            metrics=event.metrics, recent_logs=event.recent_logs,
+            previous_attempts=prev_summary, domain=event.domain, target=event.target,
+        )
+
+        force_escalate_by_issue = diag.issue_type in ESCALATE_ONLY_ISSUE_TYPES
+
+        if dec.action == "none" or (
+            event.auto_remediate_allowed
+            and not force_escalate_by_issue
+            and dec.confidence <= CONFIDENCE_THRESHOLD
+        ):
+            log.info("No action executed for %s:%s (action=%s, confidence=%.2f)", event.domain, event.target, dec.action, dec.confidence)
+            plugin.reset_target(event.target)
+            return
+
+        if not event.auto_remediate_allowed or force_escalate_by_issue:
+            policy_tag = (
+                "[Hybrid Policy - Monitor Only]"
+                if not event.auto_remediate_allowed
+                else f"[Issue Policy - {diag.issue_type}]"
+            )
+            esc_reason = f"{policy_tag} {event.domain}:{event.target} ({diag.issue_type}/{diag.severity}): {reason}"
+            log.warning("Escalating %s:%s: %s", event.domain, event.target, esc_reason)
+            notified = send_escalation_alert(
+                iface=event.target, reason=esc_reason, webhook_url=self.webhook_url,
+                dry_run=self.dry_run, domain=event.domain,
+            )
+            self.audit.log_escalation(
+                iface=event.target, reason=esc_reason, attempts=tracker.to_audit_list(now),
+                notified=notified, domain=event.domain,
+            )
+            tracker.mark_escalated(now)
+            plugin.reset_target(event.target)
+            return
+
+        resolved_action = tracker.resolve_action(dec.action, now)
+        if resolved_action == "escalate":
+            log.error("Escalating %s:%s: %s", event.domain, event.target, reason)
+            notified = send_escalation_alert(
+                iface=event.target, reason=reason, webhook_url=self.webhook_url,
+                dry_run=self.dry_run, domain=event.domain,
+            )
+            self.audit.log_escalation(
+                iface=event.target, reason=reason, attempts=tracker.to_audit_list(now),
+                notified=notified, domain=event.domain,
+            )
+            tracker.mark_escalated(now)
+            plugin.reset_target(event.target)
+            return
+
+        log.info("Executing %s action '%s' on '%s' (confidence=%.2f)", event.domain, resolved_action, event.target, dec.confidence)
+        executed = self.executor.execute_for_target(resolved_action, event.target, reason)
+        self._last_action_ts[key] = time.monotonic()
+        plugin.reset_target(event.target)
+
+        if executed and self.post_reset_sleep > 0:
+            time.sleep(self.post_reset_sleep)
+
+        if self.skip_verify:
+            tracker.record(resolved_action, executed=executed, recovered=executed)
+            return
+
+        ver = plugin.verify(event.target) if executed else None
+        recovered = bool(ver.recovered) if ver is not None else False
+        attempt_num = len(tracker.failed_attempts()) + 1
+        tracker.record(resolved_action, executed=executed, recovered=recovered)
+
+        if ver is not None:
+            if event.domain == "wifi" and {"state", "rx_mbps", "tx_mbps", "signal", "ping_ok"} <= set(ver.details):
+                self.audit.log_verification(
+                    action=resolved_action, recovered=ver.recovered,
+                    state=ver.details["state"], rx_mbps=ver.details["rx_mbps"],
+                    tx_mbps=ver.details["tx_mbps"], signal=ver.details["signal"],
+                    ping_ok=ver.details["ping_ok"], attempt=attempt_num,
+                )
+            else:
+                self.audit.log_plugin_verification(
+                    domain=event.domain, target=event.target, action=resolved_action,
+                    recovered=ver.recovered, details=ver.details, attempt=attempt_num,
+                )
+
+        if tracker.should_escalate():
+            esc_reason = f"Exhausted {self.max_escalation_attempts} unrecovered remediation attempts for {event.domain}:{event.target}"
+            notified = send_escalation_alert(
+                iface=event.target, reason=esc_reason, webhook_url=self.webhook_url,
+                dry_run=self.dry_run, domain=event.domain,
+            )
+            self.audit.log_escalation(
+                iface=event.target, reason=esc_reason, attempts=tracker.to_audit_list(),
+                notified=notified, domain=event.domain,
+            )
+            tracker.mark_escalated()
+
+    def run_once(self) -> int:
+        handled = 0
+        for plugin in self.plugins.values():
+            for event in plugin.poll():
+                self.handle_event(event)
+                handled += 1
+        return handled
+
+    def run_loop(self, max_cycles: int = 0) -> None:
+        self._running = True
+        cycles = 0
+        log.info("Starting multi-domain monitor for plugins=%s (interval=%.1fs)", list(self.plugins.keys()), self.interval)
+        while self._running:
+            self.run_once()
+            cycles += 1
+            if max_cycles > 0 and cycles >= max_cycles:
+                log.info("Reached max_cycles=%d, stopping multi-domain monitor", max_cycles)
+                break
+            if self.interval > 0:
+                time.sleep(self.interval)
+
+    def stop(self) -> None:
+        self._running = False

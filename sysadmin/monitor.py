@@ -5,9 +5,9 @@ import logging
 import re
 import subprocess
 import time
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Iterable
 
 from .constants import (
     DEFAULT_MAX_FAILURES,
@@ -65,6 +65,7 @@ class NetworkMonitor:
         try:
             r = subprocess.run(
                 ["iw", "dev", self.iface, "link"],
+                check=False,
                 capture_output=True,
                 text=True,
                 timeout=5,

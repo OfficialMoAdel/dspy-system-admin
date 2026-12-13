@@ -124,38 +124,105 @@ flowchart TD
 
 > **Important:** For real WiFi recovery on Linux, use a **local Ollama model** (e.g., `ollama_chat/qwen3:1.7b`) so diagnosis remains available even when the internet connection drops.
 
-1. **Install the package and pull a local model:**
-   ```bash
-   pip install .
-   ollama pull qwen3:1.7b
-   ```
+Run the agent under a dedicated non-login system user (`sysadmin-agent`) with least-privilege `sudoers` rules.
 
-2. **Configure `.env` for local Ollama:**
-   ```env
-   LLM_MODEL=ollama_chat/qwen3:1.7b
-   OLLAMA_HOST=http://localhost:11434
-   SYSADMIN_COMPILED_AGENT=artifacts/compiled_agent.json
-   ```
+### 1. Create the Dedicated Service User
 
-3. **Validate and install minimal `sudoers` privileges** (edit username `tom` and interface `wlP9s9` if needed):
-   ```bash
-   sudo visudo -cf deploy/sysadmin.sudoers
-   sudo install -m 440 deploy/sysadmin.sudoers /etc/sudoers.d/sysadmin
-   ```
+```bash
+sudo useradd --system --home-dir /opt/dspy-system-admin --shell /usr/sbin/nologin sysadmin-agent
+# Grant read-only systemd journal access without sudo
+sudo usermod -aG systemd-journal sysadmin-agent
+```
 
-4. **Dry-run on live hardware before enabling the service:**
-   ```bash
-   sysadmin daemon --interface wlP9s9 --dry-run -v
-   ```
+### 2. Install the Application and Virtual Environment
 
-5. **Install and enable the `systemd --user` unit** (units include `Conflicts=` so `sysadmin.service` and `wifi-watchdog*.service` cannot race each other):
-   ```bash
-   mkdir -p ~/.config/systemd/user
-   cp deploy/*.service ~/.config/systemd/user/
-   systemctl --user daemon-reload
-   systemctl --user enable --now sysadmin.service
-   journalctl --user -u sysadmin.service -f
-   ```
+```bash
+sudo mkdir -p /opt/dspy-system-admin/artifacts
+sudo cp -r . /opt/dspy-system-admin/
+sudo chown -R sysadmin-agent:sysadmin-agent /opt/dspy-system-admin
+
+sudo -u sysadmin-agent python3 -m venv /opt/dspy-system-admin/.venv
+sudo -u sysadmin-agent /opt/dspy-system-admin/.venv/bin/pip install -e /opt/dspy-system-admin
+
+# Pull local Ollama model (recommended for offline WiFi recovery)
+ollama pull qwen3:1.7b
+```
+
+Configure `/opt/dspy-system-admin/.env` from `.env.example` and lock file permissions:
+
+```bash
+sudo cp /opt/dspy-system-admin/.env.example /opt/dspy-system-admin/.env
+sudo chown sysadmin-agent:sysadmin-agent /opt/dspy-system-admin/.env
+sudo chmod 600 /opt/dspy-system-admin/.env
+```
+
+Example `.env` for Linux production:
+
+```env
+LLM_MODEL=ollama_chat/qwen3:1.7b
+OLLAMA_HOST=http://localhost:11434
+SYSADMIN_COMPILED_AGENT=artifacts/compiled_agent.json
+
+DEFAULT_GATEWAY=192.168.8.1
+SYSADMIN_ALLOWED_SERVICES=nginx.service,postgresql.service,docker.service
+SYSADMIN_IGNORED_SERVICES=
+SYSADMIN_DISK_MOUNTS=/
+SYSADMIN_DISK_SPACE_THRESHOLD=85
+SYSADMIN_DISK_INODE_THRESHOLD=85
+```
+
+### 3. Validate and Install Least-Privilege `sudoers`
+
+Confirm binary paths on your distro (`which ip nmcli modprobe systemctl journalctl apt-get`), verify that `SYSADMIN_SYSTEMD` matches `SYSADMIN_ALLOWED_SERVICES`, then validate and install:
+
+```bash
+sudo visudo -cf /opt/dspy-system-admin/deploy/sysadmin.sudoers
+sudo install -m 440 /opt/dspy-system-admin/deploy/sysadmin.sudoers /etc/sudoers.d/sysadmin
+
+# Confirm only explicitly whitelisted commands are allowed
+sudo -u sysadmin-agent sudo -l
+```
+
+### 4. Smoke-Test in Dry-Run Mode
+
+```bash
+sudo -u sysadmin-agent /opt/dspy-system-admin/.venv/bin/sysadmin list-actions
+sudo -u sysadmin-agent /opt/dspy-system-admin/.venv/bin/sysadmin daemon   --domains wifi,systemd,disk   --dry-run   --max-cycles 2   --env-file /opt/dspy-system-admin/.env   --audit-path /opt/dspy-system-admin/artifacts/audit.jsonl
+```
+
+### 5. Run as a `systemd` Service
+
+Create `/etc/systemd/system/sysadmin-agent.service`:
+
+```ini
+[Unit]
+Description=DSPy Multi-Domain System Admin Agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=sysadmin-agent
+Group=sysadmin-agent
+WorkingDirectory=/opt/dspy-system-admin
+ExecStart=/opt/dspy-system-admin/.venv/bin/sysadmin daemon   --domains wifi,systemd,disk   --env-file /opt/dspy-system-admin/.env   --audit-path /opt/dspy-system-admin/artifacts/audit.jsonl
+Restart=on-failure
+RestartSec=10
+# Do NOT set NoNewPrivileges=yes, because sudo -n requires privilege elevation for whitelisted commands.
+PrivateTmp=yes
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Enable and start the service:
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now sysadmin-agent.service
+sudo journalctl -u sysadmin-agent.service -f
+```
 
 ---
 

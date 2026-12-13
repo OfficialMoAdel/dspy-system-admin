@@ -16,11 +16,13 @@ from .constants import (
     DEFAULT_OPENROUTER_BASE,
     DEFAULT_TEMPERATURE,
     KNOWN_WIFI_ISSUES,
+    get_allowed_actions_for_domain,
     load_env_file,
 )
 from .signatures import (
     ActionDecision,
     DecideAction,
+    DiagnoseIncident,
     DiagnoseNetwork,
     DiagnosisResult,
 )
@@ -57,27 +59,64 @@ class NetworkDiagnoser(dspy.Module):
         return r.diagnosis
 
 
+class IncidentDiagnoser(dspy.Module):
+    """Domain-agnostic DSPy diagnoser for systemd, disk, and other plugins."""
+
+    def __init__(self):
+        super().__init__()
+        self.predict = dspy.Predict(DiagnoseIncident)
+
+    def forward(
+        self,
+        domain: str,
+        target: str,
+        metrics: dict,
+        recent_logs: str,
+        known_issues: str,
+    ):
+        r = self.predict(
+            domain=domain,
+            target=target,
+            metrics_json=json.dumps(metrics, ensure_ascii=False),
+            recent_logs=recent_logs,
+            known_issues=known_issues,
+        )
+        if r.diagnosis is None:
+            log.error("DSPy incident diagnoser returned None. Raw: %s", r)
+        return r.diagnosis
+
+
 class ActionDecider(dspy.Module):
     def __init__(self):
         super().__init__()
         self.predict = dspy.Predict(DecideAction)
 
     @staticmethod
-    def _format_allowed_actions() -> str:
-        specs = [
-            {
-                "action": name,
-                "tier": spec.get("tier", 1),
-                "desc": spec.get("desc", ""),
-            }
-            for name, spec in ALLOWED_ACTIONS.items()
-        ]
+    def _format_allowed_actions(
+        domain: str | None = "wifi",
+        auto_remediate_allowed: bool = True,
+    ) -> str:
+        specs: list[dict] = []
+        if auto_remediate_allowed:
+            action_map = (
+                get_allowed_actions_for_domain(domain)
+                if domain is not None
+                else ALLOWED_ACTIONS
+            )
+            for name, spec in action_map.items():
+                specs.append(
+                    {
+                        "action": name,
+                        "tier": spec.get("tier", 1),
+                        "desc": spec.get("desc", ""),
+                    }
+                )
         specs.extend(
             [
                 {
                     "action": "escalate",
                     "tier": 4,
-                    "desc": "Level 4: Halt automated remediation and alert human admin after repeated failures",
+                    "desc": "Level 4: Halt automated remediation and alert human admin",
                 },
                 {
                     "action": "none",
@@ -92,8 +131,13 @@ class ActionDecider(dspy.Module):
         self,
         diagnosis: DiagnosisResult,
         previous_attempts: str = "None (first attempt in current window).",
+        domain: str | None = "wifi",
+        auto_remediate_allowed: bool = True,
     ):
-        actions = self._format_allowed_actions()
+        actions = self._format_allowed_actions(
+            domain=domain,
+            auto_remediate_allowed=auto_remediate_allowed,
+        )
         r = self.predict(
             diagnosis_json=diagnosis.model_dump_json(),
             previous_attempts=previous_attempts,
@@ -142,6 +186,47 @@ class SysAdminAgent(dspy.Module):
             none_decision = ActionDecision(action="none", confidence=1.0)
             return diag, none_decision, "No issue"
         dec, reason = self.decider(diag, previous_attempts=previous_attempts)
+        if dec is None:
+            raise RuntimeError("LLM returned None decision")
+        return diag, dec, reason
+
+
+class DomainSysAdminAgent(dspy.Module):
+    """Multi-domain DSPy agent for systemd, disk, and other plugins."""
+
+    def __init__(self):
+        super().__init__()
+        self.diagnoser = IncidentDiagnoser()
+        self.decider = ActionDecider()
+
+    def forward(
+        self,
+        domain: str,
+        target: str,
+        metrics: dict,
+        recent_logs: str,
+        known_issues: str,
+        previous_attempts: str = "None (first attempt in current window).",
+        auto_remediate_allowed: bool = True,
+    ):
+        diag = self.diagnoser(
+            domain=domain,
+            target=target,
+            metrics=metrics,
+            recent_logs=recent_logs,
+            known_issues=known_issues,
+        )
+        if diag is None:
+            raise RuntimeError("LLM returned None diagnosis")
+        if not diag.issue_detected:
+            none_decision = ActionDecision(action="none", confidence=1.0)
+            return diag, none_decision, "No issue"
+        dec, reason = self.decider(
+            diag,
+            previous_attempts=previous_attempts,
+            domain=domain,
+            auto_remediate_allowed=auto_remediate_allowed,
+        )
         if dec is None:
             raise RuntimeError("LLM returned None decision")
         return diag, dec, reason

@@ -46,5 +46,5 @@ class TestLinkInfoAndFailures:
     def test_simulator_stops_at_max_cycles(self):
         sim = SimulatedNetworkMonitor("wlP9s9", interval=0.0, max_failures=3)
         hits = []
-        sim.run_loop(lambda m: hits.append(m), max_cycles=8)
+        sim.run_loop(hits.append, max_cycles=8)
         assert len(hits) == 2

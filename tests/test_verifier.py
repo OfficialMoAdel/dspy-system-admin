@@ -2,7 +2,11 @@
 from unittest.mock import MagicMock, patch
 
 from sysadmin.monitor import Metrics, NetworkMonitor
-from sysadmin.verifier import NetworkVerifier, SimulatedNetworkVerifier, VerificationResult
+from sysadmin.verifier import (
+    NetworkVerifier,
+    SimulatedNetworkVerifier,
+    VerificationResult,
+)
 
 
 class TestNetworkVerifier:

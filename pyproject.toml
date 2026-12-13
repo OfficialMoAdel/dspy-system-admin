@@ -13,6 +13,7 @@ pydantic = ">=2.0.0"
 
 [tool.poetry.group.dev.dependencies]
 pytest = ">=8.0.0"
+ruff = ">=0.6.0"
 
 [tool.poetry.scripts]
 sysadmin = "sysadmin.cli:main"
@@ -20,3 +21,14 @@ sysadmin = "sysadmin.cli:main"
 [build-system]
 requires = ["poetry-core>=1.9.0"]
 build-backend = "poetry.core.masonry.api"
+
+[tool.ruff]
+target-version = "py310"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF", "PLW", "TRY"]
+ignore = ["E501", "TRY003", "TRY300", "TRY301", "TRY400"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*.py" = ["SIM117"]

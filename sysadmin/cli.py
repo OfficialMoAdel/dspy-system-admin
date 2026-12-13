@@ -9,12 +9,17 @@ import time
 from .constants import (
     ALLOWED_ACTIONS,
     CONFIDENCE_THRESHOLD,
+    DEFAULT_ALLOWED_SERVICES,
     DEFAULT_COMPILED_AGENT_PATH,
     DEFAULT_COOLDOWN,
+    DEFAULT_DISK_INODE_THRESHOLD,
+    DEFAULT_DISK_MOUNTS,
+    DEFAULT_DISK_SPACE_THRESHOLD,
     DEFAULT_ESCALATION_COOLDOWN,
     DEFAULT_ESCALATION_WEBHOOK,
     DEFAULT_ESCALATION_WINDOW,
     DEFAULT_GATEWAY,
+    DEFAULT_IGNORED_SERVICES,
     DEFAULT_INTERFACE,
     DEFAULT_MAX_ESCALATION_ATTEMPTS,
     DEFAULT_MAX_FAILURES,
@@ -27,7 +32,78 @@ from .constants import (
 log = logging.getLogger(__name__)
 
 
+VALID_DOMAINS = ("wifi", "systemd", "disk")
+
+
+def _parse_csv(raw: str | None, default: list[str]) -> list[str]:
+    if raw is None:
+        return list(default)
+    return [item.strip() for item in raw.split(",") if item.strip()]
+
+
+def _run_multi_domain_daemon(args, domains: list[str]):
+    from .agent import DomainSysAdminAgent, SysAdminAgent, configure_lm
+    from .audit import AuditLogger
+    from .executor import SecureExecutor
+    from .orchestrator import MultiDomainOrchestrator
+    from .plugins import DiskPlugin, SystemdPlugin, WiFiPlugin, normalize_unit_name
+
+    if "wifi" in domains:
+        allowed_ifaces = get_allowed_interfaces()
+        if args.interface not in allowed_ifaces:
+            log.error("Interface '%s' is not in ALLOWED_ACTIONS whitelist (%s)", args.interface, sorted(allowed_ifaces))
+            sys.exit(2)
+
+    try:
+        configure_lm(model=args.model, env_path=args.env_file)
+    except Exception as e:
+        log.error("Failed to configure LLM: %s", e)
+        sys.exit(1)
+
+    allowed_services = [normalize_unit_name(s) for s in _parse_csv(args.allowed_services, DEFAULT_ALLOWED_SERVICES)]
+    ignored_services = [normalize_unit_name(s) for s in _parse_csv(args.ignored_services, DEFAULT_IGNORED_SERVICES)]
+    disk_mounts = _parse_csv(args.disk_mounts, DEFAULT_DISK_MOUNTS)
+
+    audit = AuditLogger(args.audit_path) if args.audit_path else AuditLogger()
+    executor = SecureExecutor(audit, dry_run=args.dry_run, allowed_services=allowed_services)
+
+    plugins = []
+    wifi_agent = None
+    domain_agent = None
+    if "wifi" in domains:
+        plugins.append(WiFiPlugin(iface=args.interface, gateway=args.gateway, max_failures=args.max_failures, simulate=args.simulate))
+        wifi_agent = SysAdminAgent(compiled_path=args.compiled_model or None)
+    if "systemd" in domains:
+        plugins.append(SystemdPlugin(allowed_services=allowed_services, ignored_units=ignored_services, max_failures=args.max_failures, simulate=args.simulate))
+        domain_agent = domain_agent or DomainSysAdminAgent()
+    if "disk" in domains:
+        plugins.append(DiskPlugin(mounts=disk_mounts, space_threshold=args.disk_threshold, inode_threshold=args.inode_threshold, max_failures=args.max_failures, simulate=args.simulate))
+        domain_agent = domain_agent or DomainSysAdminAgent()
+
+    orch = MultiDomainOrchestrator(
+        plugins=plugins, executor=executor, audit=audit, wifi_agent=wifi_agent, domain_agent=domain_agent,
+        interval=args.interval, cooldown=args.cooldown, post_reset_sleep=args.post_reset_sleep,
+        escalation_window=args.escalation_window, max_escalation_attempts=args.max_escalation_attempts,
+        escalation_cooldown=args.escalation_cooldown, webhook_url=args.webhook_url,
+        skip_verify=args.skip_verify, dry_run=args.dry_run,
+    )
+    try:
+        orch.run_loop(max_cycles=args.max_cycles)
+    except KeyboardInterrupt:
+        log.info("Shutting down multi-domain monitor...")
+        orch.stop()
+
+
 def cmd_daemon(args):
+    raw_domains = getattr(args, "domains", None)
+    if raw_domains:
+        domains = _parse_csv(raw_domains, ["wifi"])
+        invalid = [d for d in domains if d not in VALID_DOMAINS]
+        if invalid:
+            log.error("Unsupported domain(s): %s. Valid: %s", invalid, VALID_DOMAINS)
+            sys.exit(2)
+        if domains != ["wifi"]:
+            return _run_multi_domain_daemon(args, domains)
     from .agent import SysAdminAgent, configure_lm
     from .audit import AuditLogger
     from .escalation import RemediationTracker, send_escalation_alert
@@ -112,7 +188,7 @@ def cmd_daemon(args):
                 previous_attempts=prev_summary,
             )
         except Exception as e:
-            log.exception("Agent failed during diagnosis/decision: %s", e)
+            log.exception("Agent failed during diagnosis/decision")
             audit.log_error("agent", str(e))
             return
 
@@ -216,18 +292,35 @@ def cmd_daemon(args):
 def cmd_action(args):
     from .audit import AuditLogger
     from .executor import SecureExecutor
+    from .plugins import normalize_unit_name
 
+    spec = ALLOWED_ACTIONS[args.name]
+    param_key = spec.get("param_key", "iface")
+    target = getattr(args, "target", None)
+    if not target:
+        if param_key == "iface":
+            target = args.interface
+        elif param_key == "mount":
+            target = "/"
+        else:
+            log.error("--target is required for action '%s' (e.g. --target nginx.service)", args.name)
+            sys.exit(2)
+    if param_key == "service":
+        target = normalize_unit_name(target)
+    allowed_services = [normalize_unit_name(s) for s in _parse_csv(getattr(args, "allowed_services", None), DEFAULT_ALLOWED_SERVICES)]
     audit = AuditLogger(args.audit_path) if args.audit_path else AuditLogger()
-    executor = SecureExecutor(audit, dry_run=args.dry_run)
-    ok = executor.execute(args.name, args.interface, "manual")
+    executor = SecureExecutor(audit, dry_run=args.dry_run, allowed_services=allowed_services)
+    ok = executor.execute_for_target(args.name, target, "manual")
     sys.exit(0 if ok else 1)
 
 
 def cmd_list_actions(args):
     print("Allowed actions:")
     for name, spec in ALLOWED_ACTIONS.items():
-        print(f"  {name} (Tier {spec.get('tier', 1)}): {spec['desc']}")
-        print(f"    interfaces: {spec['ifaces']}")
+        domain = spec.get("domain", "wifi")
+        targets = spec.get("ifaces") or spec.get("allowed_targets") or []
+        print(f"  [{domain}] {name} (Tier {spec.get('tier', 1)}): {spec['desc']}")
+        print(f"    targets: {targets}")
 
 
 def cmd_watchdog(args):
@@ -316,7 +409,13 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     # daemon
-    p = sub.add_parser("daemon", help="Run DSPy self-healing monitor daemon")
+    p = sub.add_parser("daemon", help="Run DSPy self-healing monitor daemon (wifi, systemd, disk)")
+    p.add_argument("--domains", default="wifi", help="Comma-separated plugins to enable: wifi,systemd,disk")
+    p.add_argument("--allowed-services", default=None, help="Comma-separated systemd services allowed for auto-remediation")
+    p.add_argument("--ignored-services", default=None, help="Comma-separated systemd units to ignore")
+    p.add_argument("--disk-mounts", default=None, help="Comma-separated disk mounts to monitor")
+    p.add_argument("--disk-threshold", type=float, default=DEFAULT_DISK_SPACE_THRESHOLD)
+    p.add_argument("--inode-threshold", type=float, default=DEFAULT_DISK_INODE_THRESHOLD)
     p.add_argument("--interface", default=DEFAULT_INTERFACE)
     p.add_argument("--gateway", default=DEFAULT_GATEWAY)
     p.add_argument("--interval", type=float, default=DEFAULT_POLL_INTERVAL)
@@ -341,6 +440,8 @@ def main():
     p = sub.add_parser("action", help="Run specific whitelisted action")
     p.add_argument("name", choices=list(ALLOWED_ACTIONS.keys()))
     p.add_argument("--interface", default=DEFAULT_INTERFACE)
+    p.add_argument("--target", default=None, help="Target service/mount/interface for the action")
+    p.add_argument("--allowed-services", default=None)
     p.add_argument("--audit-path", default=None)
     p.add_argument("--dry-run", action="store_true")
     p.set_defaults(func=cmd_action)

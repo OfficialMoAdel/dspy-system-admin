@@ -2,9 +2,9 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+from collections.abc import Sequence
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Sequence
 
 DEFAULT_PATH = "~/.local/share/sysadmin/audit.jsonl"
 MAX_STDERR_LEN = 500
@@ -17,7 +17,7 @@ class AuditLogger:
         self.path.parent.mkdir(parents=True, exist_ok=True)
 
     def _write(self, record: dict):
-        record["ts"] = datetime.now(timezone.utc).isoformat()
+        record["ts"] = datetime.now(UTC).isoformat()
         with self.path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(record, ensure_ascii=False) + "\n")
 
@@ -29,10 +29,11 @@ class AuditLogger:
         reason: str,
     ):
         """Log intended command(s) prior to execution."""
-        if cmds and isinstance(cmds[0], str):
-            cmd_strings = [" ".join(cmds)]  # type: ignore[arg-type]
-        else:
-            cmd_strings = [" ".join(c) for c in cmds]  # type: ignore[arg-type]
+        cmd_strings = (
+            [" ".join(cmds)]  # type: ignore[arg-type]
+            if cmds and isinstance(cmds[0], str)
+            else [" ".join(c) for c in cmds]  # type: ignore[arg-type]
+        )
 
         self._write(
             {
@@ -73,6 +74,8 @@ class AuditLogger:
         metrics: dict | None = None,
         recent_logs: str = "",
         previous_attempts: str = "",
+        domain: str | None = None,
+        target: str | None = None,
     ):
         record = {
             "event": "decision",
@@ -80,6 +83,10 @@ class AuditLogger:
             "decision": decision,
             "reason": reason,
         }
+        if domain is not None:
+            record["domain"] = domain
+        if target is not None:
+            record["target"] = target
         if metrics is not None:
             record["metrics"] = metrics
         if recent_logs:
@@ -99,7 +106,7 @@ class AuditLogger:
         ping_ok: bool,
         attempt: int = 1,
     ):
-        """Log closed-loop post-action verification outcome."""
+        """Log closed-loop post-action verification outcome for WiFi."""
         self._write(
             {
                 "event": "verification",
@@ -114,23 +121,48 @@ class AuditLogger:
             }
         )
 
+    def log_plugin_verification(
+        self,
+        domain: str,
+        target: str,
+        action: str,
+        recovered: bool,
+        details: dict,
+        attempt: int = 1,
+    ):
+        """Log closed-loop post-action verification outcome for any domain plugin."""
+        self._write(
+            {
+                "event": "verification",
+                "domain": domain,
+                "target": target,
+                "action": action,
+                "recovered": recovered,
+                "details": details,
+                "attempt": attempt,
+            }
+        )
+
     def log_escalation(
         self,
         iface: str,
         reason: str,
         attempts: list[dict],
         notified: bool,
+        domain: str | None = None,
     ):
         """Log escalation event when automated remediation is halted."""
-        self._write(
-            {
-                "event": "escalation",
-                "interface": iface,
-                "reason": reason[:MAX_STDERR_LEN],
-                "attempts": attempts,
-                "notified": notified,
-            }
-        )
+        record = {
+            "event": "escalation",
+            "interface": iface,
+            "target": iface,
+            "reason": reason[:MAX_STDERR_LEN],
+            "attempts": attempts,
+            "notified": notified,
+        }
+        if domain is not None:
+            record["domain"] = domain
+        self._write(record)
 
     def log_error(self, stage: str, error: str):
         """Log runtime errors without crashing the daemon."""
