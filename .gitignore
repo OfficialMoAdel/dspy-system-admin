@@ -7,6 +7,7 @@ __pycache__/
 *$py.class
 .pytest_cache/
 .venv/
+.ruff_cache
 venv/
 dist/
 build/
