@@ -38,6 +38,7 @@ AllowedActionName = Literal[
     "service_reload",
     # Disk
     "journal_vacuum",
+    "pkg_cache_clean",
     "apt_clean",
     # Control
     "escalate",

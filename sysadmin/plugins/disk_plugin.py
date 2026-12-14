@@ -15,6 +15,7 @@ from ..constants import (
     KNOWN_DISK_ISSUES,
     REMEDIATION_TIERS_BY_DOMAIN,
 )
+from ..distro import detect_package_manager
 from .base import DomainPlugin, IncidentEvent, PluginVerification
 
 log = logging.getLogger(__name__)
@@ -36,14 +37,14 @@ def parse_df_percent(df_output: str) -> float | None:
 class DiskPlugin(DomainPlugin):
     """Domain plugin for Linux disk space and inode monitoring.
 
-    Only permits safe, bounded remediation actions (`journal_vacuum`, `apt_clean`)
+    Only permits safe, bounded remediation actions (`journal_vacuum`, `pkg_cache_clean`)
     and escalates when usage is caused by databases or user data (never `rm -rf`).
     """
 
     name = "disk"
     known_issues = KNOWN_DISK_ISSUES
     remediation_tiers: ClassVar[tuple[str, ...]] = tuple(REMEDIATION_TIERS_BY_DOMAIN["disk"])
-    allowed_action_names: ClassVar[tuple[str, ...]] = ("journal_vacuum", "apt_clean")
+    allowed_action_names: ClassVar[tuple[str, ...]] = ("journal_vacuum", "pkg_cache_clean")
 
     def __init__(
         self,
@@ -54,6 +55,7 @@ class DiskPlugin(DomainPlugin):
         max_log_chars: int = DEFAULT_MAX_LOG_CHARS,
         simulate: bool = False,
         simulated_samples: list[dict] | None = None,
+        pkg_manager: str | None = None,
     ):
         self.mounts = [
             m.strip()
@@ -65,6 +67,7 @@ class DiskPlugin(DomainPlugin):
         self.max_failures = max(1, int(max_failures))
         self.max_log_chars = max(200, int(max_log_chars))
         self.simulate = simulate
+        self.pkg_manager = detect_package_manager(override=pkg_manager)
         self._failure_counts: dict[str, int] = {}
         self._sim_samples = (
             list(simulated_samples)
@@ -130,7 +133,7 @@ class DiskPlugin(DomainPlugin):
         if rc_j == 0 and out_j.strip():
             sections.append("[journalctl --disk-usage]\n" + out_j.strip())
 
-        _, out_d = self._run_cmd(["du", "-sh", "/var/log/journal", "/var/cache/apt/archives"])
+        _, out_d = self._run_cmd(["du", "-sh", "/var/log/journal", self.pkg_manager.cache_dir])
         if out_d.strip():
             sections.append("[du]\n" + out_d.strip())
 

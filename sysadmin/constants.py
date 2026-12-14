@@ -4,6 +4,8 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+from .distro import detect_package_manager, get_pkg_clean_command, resolve_binary
+
 
 def load_env_file(env_path: str | Path | None = None) -> Path | None:
     """Load environment variables from a .env file without overriding existing env vars."""
@@ -115,10 +117,12 @@ DEFAULT_DISK_INODE_THRESHOLD = _env_float("SYSADMIN_DISK_INODE_THRESHOLD", 85.0)
 
 # Tiered remediation order (safest -> most intrusive)
 REMEDIATION_TIERS = ["wifi_reset", "nmcli_reconnect", "driver_reload"]
+DETECTED_PKG_MANAGER = detect_package_manager()
+
 REMEDIATION_TIERS_BY_DOMAIN = {
     "wifi": list(REMEDIATION_TIERS),
     "systemd": ["service_restart", "service_reload"],
-    "disk": ["journal_vacuum", "apt_clean"],
+    "disk": ["journal_vacuum", "pkg_cache_clean"],
 }
 
 ALLOWED_ACTIONS = {
@@ -129,8 +133,8 @@ ALLOWED_ACTIONS = {
         "param_key": "iface",
         "desc": "Level 1: Reset WiFi interface (ip link down then up)",
         "cmds": [
-            "/usr/sbin/ip link set {iface} down",
-            "/usr/sbin/ip link set {iface} up",
+            f"{resolve_binary('ip', '/usr/sbin/ip')} link set {{iface}} down",
+            f"{resolve_binary('ip', '/usr/sbin/ip')} link set {{iface}} up",
         ],
         "ifaces": ["wlP9s9"],
     },
@@ -140,8 +144,8 @@ ALLOWED_ACTIONS = {
         "param_key": "iface",
         "desc": "Level 2: Reconnect WiFi & renew DHCP via NetworkManager",
         "cmds": [
-            "/usr/bin/nmcli device disconnect {iface}",
-            "/usr/bin/nmcli device connect {iface}",
+            f"{resolve_binary('nmcli', '/usr/bin/nmcli')} device disconnect {{iface}}",
+            f"{resolve_binary('nmcli', '/usr/bin/nmcli')} device connect {{iface}}",
         ],
         "ifaces": ["wlP9s9"],
     },
@@ -151,8 +155,8 @@ ALLOWED_ACTIONS = {
         "param_key": "iface",
         "desc": "Level 3: Reload MediaTek mt7925e kernel driver for firmware hang",
         "cmds": [
-            "/usr/sbin/modprobe -r mt7925e",
-            "/usr/sbin/modprobe mt7925e",
+            f"{resolve_binary('modprobe', '/usr/sbin/modprobe')} -r mt7925e",
+            f"{resolve_binary('modprobe', '/usr/sbin/modprobe')} mt7925e",
         ],
         "ifaces": ["wlP9s9"],
     },
@@ -161,7 +165,7 @@ ALLOWED_ACTIONS = {
         "tier": 1,
         "param_key": "iface",
         "desc": "Bring WiFi interface down",
-        "cmds": ["/usr/sbin/ip link set {iface} down"],
+        "cmds": [f"{resolve_binary('ip', '/usr/sbin/ip')} link set {{iface}} down"],
         "ifaces": ["wlP9s9"],
     },
     "wifi_up": {
@@ -169,7 +173,7 @@ ALLOWED_ACTIONS = {
         "tier": 1,
         "param_key": "iface",
         "desc": "Bring WiFi interface up",
-        "cmds": ["/usr/sbin/ip link set {iface} up"],
+        "cmds": [f"{resolve_binary('ip', '/usr/sbin/ip')} link set {{iface}} up"],
         "ifaces": ["wlP9s9"],
     },
     # --- Systemd Domain (Hybrid: explicit whitelist only) ---
@@ -178,7 +182,7 @@ ALLOWED_ACTIONS = {
         "tier": 1,
         "param_key": "service",
         "desc": "Level 1: Restart a whitelisted systemd service",
-        "cmds": ["/usr/bin/systemctl restart {service}"],
+        "cmds": [f"{resolve_binary('systemctl', '/usr/bin/systemctl')} restart {{service}}"],
         "allowed_targets": list(DEFAULT_ALLOWED_SERVICES),
     },
     "service_reload": {
@@ -186,7 +190,7 @@ ALLOWED_ACTIONS = {
         "tier": 2,
         "param_key": "service",
         "desc": "Level 2: Reload configuration of a whitelisted systemd service",
-        "cmds": ["/usr/bin/systemctl reload {service}"],
+        "cmds": [f"{resolve_binary('systemctl', '/usr/bin/systemctl')} reload {{service}}"],
         "allowed_targets": list(DEFAULT_ALLOWED_SERVICES),
     },
     # --- Disk Domain (Safe bounded cleanup only) ---
@@ -195,15 +199,26 @@ ALLOWED_ACTIONS = {
         "tier": 1,
         "param_key": "mount",
         "desc": "Level 1: Vacuum systemd journal logs down to 500M",
-        "cmds": ["/usr/bin/journalctl --vacuum-size=500M"],
+        "cmds": [f"{resolve_binary('journalctl', '/usr/bin/journalctl')} --vacuum-size=500M"],
+        "allowed_targets": ["/"],
+    },
+    "pkg_cache_clean": {
+        "domain": "disk",
+        "tier": 2,
+        "param_key": "mount",
+        "desc": (
+            f"Level 2: Clean cached package archives ({DETECTED_PKG_MANAGER.cache_dir}) "
+            f"using {DETECTED_PKG_MANAGER.label}"
+        ),
+        "cmds": [get_pkg_clean_command(profile=DETECTED_PKG_MANAGER)],
         "allowed_targets": ["/"],
     },
     "apt_clean": {
         "domain": "disk",
         "tier": 2,
         "param_key": "mount",
-        "desc": "Level 2: Clean cached apt package archives (/var/cache/apt/archives)",
-        "cmds": ["/usr/bin/apt-get clean"],
+        "desc": "Level 2 (legacy alias): Clean cached apt package archives (/var/cache/apt/archives)",
+        "cmds": [f"{resolve_binary('apt-get', '/usr/bin/apt-get')} clean"],
         "allowed_targets": ["/"],
     },
 }
@@ -226,7 +241,7 @@ KNOWN_SYSTEMD_ISSUES = """Linux systemd service issues & hybrid remediation poli
 
 KNOWN_DISK_ISSUES = """Linux disk space & inode issues and safe bounded remediation:
 1. disk_journal_bloat (warning/critical): /var/log/journal or journalctl --disk-usage consumes gigabytes of space on '/'. Fix: journal_vacuum (Level 1).
-2. disk_cache_bloat (warning/critical): /var/cache/apt/archives consumes significant space on '/'. Fix: apt_clean (Level 2).
+2. disk_cache_bloat (warning/critical): Package manager cache (/var/cache/apt/archives, /var/cache/dnf, /var/cache/yum, /var/cache/zypp, /var/cache/pacman/pkg) consumes significant space on '/'. Fix: pkg_cache_clean (Level 2).
 3. disk_inode_exhaustion (critical): inode_pct >= threshold (e.g. millions of tiny files in spool/tmp). Choose escalate for safe human inspection.
 4. disk_data_growth (critical): Disk usage is driven by databases (/var/lib/postgresql, /var/lib/docker) or user data. NEVER delete data; choose escalate immediately.
 """

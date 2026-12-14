@@ -171,17 +171,25 @@ SYSADMIN_DISK_SPACE_THRESHOLD=85
 SYSADMIN_DISK_INODE_THRESHOLD=85
 ```
 
-### 3. Validate and Install Least-Privilege `sudoers`
+### 3. Generate, Validate, and Install Least-Privilege `sudoers` (Multi-Distro)
 
-Confirm binary paths on your distro (`which ip nmcli modprobe systemctl journalctl apt-get`), verify that `SYSADMIN_SYSTEMD` matches `SYSADMIN_ALLOWED_SERVICES`, then validate and install:
+Use `sysadmin generate-sudoers` to automatically detect absolute binary paths and the host package manager (`apt`, `dnf`, `yum`, `zypper`, or `pacman`) and keep `SYSADMIN_SYSTEMD` aligned with your allowed services:
 
 ```bash
+sudo -u sysadmin-agent /opt/dspy-system-admin/.venv/bin/sysadmin generate-sudoers   --user sysadmin-agent   --domains wifi,systemd,disk   --allowed-services nginx.service,postgresql.service,docker.service   --output /opt/dspy-system-admin/deploy/sysadmin.sudoers
+
 sudo visudo -cf /opt/dspy-system-admin/deploy/sysadmin.sudoers
 sudo install -m 440 /opt/dspy-system-admin/deploy/sysadmin.sudoers /etc/sudoers.d/sysadmin
 
 # Confirm only explicitly whitelisted commands are allowed
 sudo -u sysadmin-agent sudo -l
 ```
+
+> **RHEL / CentOS Stream / Rocky / AlmaLinux / Fedora (SELinux):** If SELinux is in `Enforcing` mode, label the virtualenv binaries so `systemd` can execute them from `/opt`:
+> ```bash
+> sudo semanage fcontext -a -t bin_t "/opt/dspy-system-admin/.venv/bin(/.*)?"
+> sudo restorecon -Rv /opt/dspy-system-admin/.venv/bin
+> ```
 
 ### 4. Smoke-Test in Dry-Run Mode
 

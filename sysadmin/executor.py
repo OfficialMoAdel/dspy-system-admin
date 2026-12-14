@@ -10,6 +10,7 @@ from collections.abc import Iterable
 
 from .audit import AuditLogger
 from .constants import ALLOWED_ACTIONS, CMD_STEP_DELAY
+from .distro import get_pkg_clean_command
 
 log = logging.getLogger(__name__)
 
@@ -23,6 +24,7 @@ class SecureExecutor:
         dry_run: bool = False,
         step_delay: float = CMD_STEP_DELAY,
         allowed_services: Iterable[str] | None = None,
+        pkg_manager: str | None = None,
     ):
         self.audit = audit
         self.dry_run = dry_run
@@ -32,6 +34,7 @@ class SecureExecutor:
             if allowed_services is not None
             else None
         )
+        self.pkg_manager = pkg_manager
 
     def _validate_target(self, action: str, spec: dict, target: str) -> tuple[str, bool]:
         param_key = spec.get("param_key", "iface")
@@ -64,8 +67,13 @@ class SecureExecutor:
         if not ok:
             log.warning("Target '%s' (%s) not allowed for action '%s'", target, param_key, action)
             return None
+        raw_cmds = (
+            [get_pkg_clean_command(override=self.pkg_manager)]
+            if action == "pkg_cache_clean" and self.pkg_manager
+            else spec["cmds"]
+        )
         result: list[list[str]] = []
-        for c in spec["cmds"]:
+        for c in raw_cmds:
             formatted = c.format(**{param_key: target})
             result.append(["/usr/bin/sudo", "-n", *shlex.split(formatted)])
         return param_key, result

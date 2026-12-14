@@ -323,6 +323,39 @@ def cmd_list_actions(args):
         print(f"    targets: {targets}")
 
 
+def cmd_generate_sudoers(args):
+    from pathlib import Path
+
+    from .distro import generate_sudoers
+    from .plugins import normalize_unit_name
+
+    domains = _parse_csv(args.domains, list(VALID_DOMAINS))
+    invalid = [d for d in domains if d not in VALID_DOMAINS]
+    if invalid:
+        log.error("Unsupported domain(s): %s. Valid: %s", invalid, VALID_DOMAINS)
+        sys.exit(2)
+
+    allowed_services = [
+        normalize_unit_name(s)
+        for s in _parse_csv(args.allowed_services, DEFAULT_ALLOWED_SERVICES)
+    ]
+    content = generate_sudoers(
+        user=args.user,
+        iface=args.interface,
+        allowed_services=allowed_services,
+        domains=domains,
+        pkg_manager=args.pkg_manager,
+    )
+    if args.output:
+        out_path = Path(args.output)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(content, encoding="utf-8", newline="\n")
+        print(f"Generated sudoers written to {out_path}")
+        print(f"Validate on Linux: sudo visudo -cf {out_path}")
+    else:
+        print(content, end="")
+
+
 def cmd_watchdog(args):
     from .watchdog import run as run_watchdog
 
@@ -449,6 +482,24 @@ def main():
     # list-actions
     p = sub.add_parser("list-actions", help="List allowed tiered actions")
     p.set_defaults(func=cmd_list_actions)
+
+    # generate-sudoers
+    p = sub.add_parser(
+        "generate-sudoers",
+        help="Generate distro-aware least-privilege sudoers file with absolute binary paths",
+    )
+    p.add_argument("--user", default="sysadmin-agent", help="Linux service user (default: sysadmin-agent)")
+    p.add_argument("--interface", default=DEFAULT_INTERFACE, help="Allowed WiFi interface")
+    p.add_argument("--allowed-services", default=None, help="Comma-separated systemd services whitelist")
+    p.add_argument("--domains", default="wifi,systemd,disk", help="Comma-separated domains to include")
+    p.add_argument(
+        "--pkg-manager",
+        choices=["apt", "dnf", "yum", "zypper", "pacman"],
+        default=None,
+        help="Override distro package manager (auto-detected by default)",
+    )
+    p.add_argument("--output", default=None, help="Write sudoers to file instead of stdout")
+    p.set_defaults(func=cmd_generate_sudoers)
 
     # watchdog
     p = sub.add_parser("watchdog", help="Run fallback ping-based WiFi watchdog")
