@@ -92,13 +92,13 @@ flowchart TD
 
 5. **Export verified incidents & optimize the DSPy agent:**
    ```powershell
-   sysadmin export-dataset --audit-path .	est_audit.jsonl --output .rtifactsudit_dataset.jsonl
-   sysadmin optimize --target agent --optimizer bootstrap --train-n 1 --val-n 1 --max-demos 4 --audit-dataset .	est_audit.jsonl --request-delay 2 --eval-retries 2 --output .rtifacts\compiled_agent.json
+   sysadmin export-dataset --audit-path .	est_audit.jsonl --output .\artifacts\audit_dataset.jsonl
+   sysadmin optimize --target agent --optimizer bootstrap --train-n 1 --val-n 1 --max-demos 4 --audit-dataset .	est_audit.jsonl --request-delay 2 --eval-retries 2 --output .\artifacts\compiled_agent.json
    ```
 
 6. **Run with the compiled DSPy artifact:**
    ```powershell
-   sysadmin daemon --simulate --dry-run --compiled-model .rtifacts\compiled_agent.json --interval 1 --max-cycles 8
+   sysadmin daemon --simulate --dry-run --compiled-model .\artifacts\compiled_agent.json --interval 1 --max-cycles 8
    ```
 
 ---
@@ -161,7 +161,8 @@ Example `.env` for Linux production:
 ```env
 LLM_MODEL=ollama_chat/qwen3:1.7b
 OLLAMA_HOST=http://localhost:11434
-SYSADMIN_COMPILED_AGENT=artifacts/compiled_agent.json
+# Optional: enable only after generating a fresh compiled artifact with `sysadmin optimize`
+# SYSADMIN_COMPILED_AGENT=artifacts/compiled_agent.json
 
 DEFAULT_GATEWAY=192.168.8.1
 SYSADMIN_ALLOWED_SERVICES=nginx.service,postgresql.service,docker.service

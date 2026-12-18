@@ -1,16 +1,20 @@
 [Unit]
-Description=DSPy System Admin - Self-Healing WiFi Monitor (v1.0)
+Description=DSPy Multi-Domain System Admin Agent (v1.2)
 After=network-online.target
+Wants=network-online.target
 Conflicts=wifi-watchdog.service wifi-watchdog-fast.service
 
 [Service]
 Type=simple
-WorkingDirectory=%h/git/dspy_system_admin
-EnvironmentFile=-%h/git/dspy_system_admin/.env
-ExecStart=/usr/local/bin/sysadmin daemon --interface wlP9s9
+User=sysadmin-agent
+Group=sysadmin-agent
+WorkingDirectory=/opt/dspy-system-admin
+ExecStart=/opt/dspy-system-admin/.venv/bin/sysadmin daemon --domains wifi,systemd,disk --env-file /opt/dspy-system-admin/.env --audit-path /opt/dspy-system-admin/artifacts/audit.jsonl
 Restart=on-failure
-RestartSec=30
-Environment=HOME=%h
+RestartSec=10
+# Do NOT set NoNewPrivileges=yes, because sudo -n requires privilege elevation for whitelisted commands.
+PrivateTmp=yes
+ProtectHome=yes
 
 [Install]
-WantedBy=default.target
+WantedBy=multi-user.target

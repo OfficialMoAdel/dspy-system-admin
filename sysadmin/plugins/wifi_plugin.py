@@ -26,7 +26,6 @@ class WiFiPlugin(DomainPlugin):
         "wifi_reset",
         "nmcli_reconnect",
         "driver_reload",
-        "wifi_down",
         "wifi_up",
     )
 

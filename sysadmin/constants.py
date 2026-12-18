@@ -7,33 +7,33 @@ from pathlib import Path
 from .distro import detect_package_manager, get_pkg_clean_command, resolve_binary
 
 
-def load_env_file(env_path: str | Path | None = None) -> Path | None:
-    """Load environment variables from a .env file without overriding existing env vars."""
-    candidates: list[Path] = []
+def parse_env_file(env_path: str | Path | None = None) -> tuple[Path | None, dict[str, str]]:
+    """Parse a .env file into a dict without mutating os.environ.
+
+    When `env_path` is explicitly provided, only that file is checked and
+    FileNotFoundError is raised if it does not exist. When `env_path` is None,
+    falls back to `./.env` then the package root `.env`.
+    """
     if env_path is not None:
-        candidates.append(Path(env_path).expanduser())
+        target = Path(env_path).expanduser()
+        if not target.is_file():
+            raise FileNotFoundError(f"Env file not found: {target}")
     else:
-        candidates.append(Path.cwd() / ".env")
-        candidates.append(Path(__file__).resolve().parent.parent / ".env")
+        candidates = [
+            Path.cwd() / ".env",
+            Path(__file__).resolve().parent.parent / ".env",
+        ]
+        target = next((p for p in candidates if p.is_file()), None)
+        if target is None:
+            return None, {}
 
-    target = next((p for p in candidates if p.is_file()), None)
-    if target is None:
-        return None
-
-    try:
-        from dotenv import load_dotenv  # type: ignore
-
-        load_dotenv(dotenv_path=target, override=False)
-        return target
-    except ImportError:
-        pass
-
+    values: dict[str, str] = {}
     for raw_line in target.read_text(encoding="utf-8").splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
         if line.startswith("export "):
-            line = line[len("export "):].strip()
+            line = line[len("export ") :].strip()
         if "=" not in line:
             continue
         key, value = line.split("=", 1)
@@ -42,52 +42,36 @@ def load_env_file(env_path: str | Path | None = None) -> Path | None:
         if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
             value = value[1:-1]
         if key:
-            os.environ.setdefault(key, value)
+            values[key] = value
+    return target, values
 
+
+def load_env_file(env_path: str | Path | None = None, *, override: bool = False) -> Path | None:
+    """Load environment variables from a .env file into os.environ (opt-in, never called at import time)."""
+    target, values = parse_env_file(env_path)
+    if target is None:
+        return None
+    for key, value in values.items():
+        if override:
+            os.environ[key] = value
+        else:
+            os.environ.setdefault(key, value)
     return target
 
 
-def _env_float(name: str, default: float) -> float:
-    raw = os.getenv(name)
-    if raw is None or raw.strip() == "":
-        return default
-    try:
-        return float(raw)
-    except ValueError:
-        return default
-
-
-def _env_int(name: str, default: int) -> int:
-    raw = os.getenv(name)
-    if raw is None or raw.strip() == "":
-        return default
-    try:
-        return int(raw)
-    except ValueError:
-        return default
-
-
-def _env_list(name: str, default: list[str]) -> list[str]:
-    raw = os.getenv(name)
-    if raw is None or raw.strip() == "":
-        return list(default)
-    return [item.strip() for item in raw.split(",") if item.strip()]
-
-
-LOADED_ENV_PATH = load_env_file()
-
-# LLM defaults
+# Static defaults (resolved with CLI > OS env > --env-file > defaults via AppConfig.load)
 DEFAULT_OLLAMA_MODEL = "ollama_chat/qwen3:1.7b"
-DEFAULT_MODEL = os.getenv("LLM_MODEL", DEFAULT_OLLAMA_MODEL)
-DEFAULT_OPENROUTER_BASE = os.getenv("OPENROUTER_API_BASE", "https://openrouter.ai/api/v1")
-DEFAULT_OLLAMA_HOST = os.getenv("OLLAMA_HOST", "http://localhost:11434")
-DEFAULT_TEMPERATURE = _env_float("LLM_TEMPERATURE", 0.0)
-DEFAULT_MAX_TOKENS = _env_int("LLM_MAX_TOKENS", 4096)
-DEFAULT_COMPILED_AGENT_PATH = os.getenv("SYSADMIN_COMPILED_AGENT", "")
+DEFAULT_MODEL = DEFAULT_OLLAMA_MODEL
+DEFAULT_OPENROUTER_BASE = "https://openrouter.ai/api/v1"
+DEFAULT_OLLAMA_HOST = "http://localhost:11434"
+DEFAULT_TEMPERATURE = 0.0
+DEFAULT_MAX_TOKENS = 4096
+DEFAULT_COMPILED_AGENT_PATH = ""
 
 # Monitor, verification & escalation defaults
 DEFAULT_INTERFACE = "wlP9s9"
-DEFAULT_GATEWAY = os.getenv("DEFAULT_GATEWAY", "192.168.8.1")
+DEFAULT_WIFI_DRIVER = "mt7925e"
+DEFAULT_GATEWAY = "192.168.8.1"
 DEFAULT_POLL_INTERVAL = 10.0
 DEFAULT_COOLDOWN = 300.0
 DEFAULT_MAX_FAILURES = 3
@@ -103,17 +87,14 @@ DEFAULT_MAX_LOG_CHARS = 2000
 DEFAULT_ESCALATION_WINDOW = 1800.0
 DEFAULT_MAX_ESCALATION_ATTEMPTS = 3
 DEFAULT_ESCALATION_COOLDOWN = 1800.0
-DEFAULT_ESCALATION_WEBHOOK = os.getenv("ESCALATION_WEBHOOK_URL", "")
+DEFAULT_ESCALATION_WEBHOOK = ""
 
 # Systemd (hybrid: monitor all, auto-remediate whitelist only) & Disk plugin defaults
-DEFAULT_ALLOWED_SERVICES = _env_list(
-    "SYSADMIN_ALLOWED_SERVICES",
-    ["nginx.service", "postgresql.service", "docker.service"],
-)
-DEFAULT_IGNORED_SERVICES = _env_list("SYSADMIN_IGNORED_SERVICES", [])
-DEFAULT_DISK_MOUNTS = _env_list("SYSADMIN_DISK_MOUNTS", ["/"])
-DEFAULT_DISK_SPACE_THRESHOLD = _env_float("SYSADMIN_DISK_SPACE_THRESHOLD", 85.0)
-DEFAULT_DISK_INODE_THRESHOLD = _env_float("SYSADMIN_DISK_INODE_THRESHOLD", 85.0)
+DEFAULT_ALLOWED_SERVICES = ["nginx.service", "postgresql.service", "docker.service"]
+DEFAULT_IGNORED_SERVICES: list[str] = []
+DEFAULT_DISK_MOUNTS = ["/"]
+DEFAULT_DISK_SPACE_THRESHOLD = 85.0
+DEFAULT_DISK_INODE_THRESHOLD = 85.0
 
 # Tiered remediation order (safest -> most intrusive)
 REMEDIATION_TIERS = ["wifi_reset", "nmcli_reconnect", "driver_reload"]
@@ -131,50 +112,58 @@ ALLOWED_ACTIONS = {
         "domain": "wifi",
         "tier": 1,
         "param_key": "iface",
+        "auto_remediate": True,
+        "paired": True,
         "desc": "Level 1: Reset WiFi interface (ip link down then up)",
         "cmds": [
             f"{resolve_binary('ip', '/usr/sbin/ip')} link set {{iface}} down",
             f"{resolve_binary('ip', '/usr/sbin/ip')} link set {{iface}} up",
         ],
-        "ifaces": ["wlP9s9"],
+        "ifaces": [DEFAULT_INTERFACE],
     },
     "nmcli_reconnect": {
         "domain": "wifi",
         "tier": 2,
         "param_key": "iface",
+        "auto_remediate": True,
+        "paired": True,
         "desc": "Level 2: Reconnect WiFi & renew DHCP via NetworkManager",
         "cmds": [
             f"{resolve_binary('nmcli', '/usr/bin/nmcli')} device disconnect {{iface}}",
             f"{resolve_binary('nmcli', '/usr/bin/nmcli')} device connect {{iface}}",
         ],
-        "ifaces": ["wlP9s9"],
+        "ifaces": [DEFAULT_INTERFACE],
     },
     "driver_reload": {
         "domain": "wifi",
         "tier": 3,
         "param_key": "iface",
-        "desc": "Level 3: Reload MediaTek mt7925e kernel driver for firmware hang",
+        "auto_remediate": True,
+        "paired": True,
+        "desc": "Level 3: Reload WiFi kernel driver for firmware hang",
         "cmds": [
-            f"{resolve_binary('modprobe', '/usr/sbin/modprobe')} -r mt7925e",
-            f"{resolve_binary('modprobe', '/usr/sbin/modprobe')} mt7925e",
+            f"{resolve_binary('modprobe', '/usr/sbin/modprobe')} -r {{driver}}",
+            f"{resolve_binary('modprobe', '/usr/sbin/modprobe')} {{driver}}",
         ],
-        "ifaces": ["wlP9s9"],
+        "ifaces": [DEFAULT_INTERFACE],
     },
     "wifi_down": {
         "domain": "wifi",
         "tier": 1,
         "param_key": "iface",
-        "desc": "Bring WiFi interface down",
+        "auto_remediate": False,
+        "desc": "Manual CLI only: Bring WiFi interface down",
         "cmds": [f"{resolve_binary('ip', '/usr/sbin/ip')} link set {{iface}} down"],
-        "ifaces": ["wlP9s9"],
+        "ifaces": [DEFAULT_INTERFACE],
     },
     "wifi_up": {
         "domain": "wifi",
         "tier": 1,
         "param_key": "iface",
+        "auto_remediate": True,
         "desc": "Bring WiFi interface up",
         "cmds": [f"{resolve_binary('ip', '/usr/sbin/ip')} link set {{iface}} up"],
-        "ifaces": ["wlP9s9"],
+        "ifaces": [DEFAULT_INTERFACE],
     },
     # --- Systemd Domain (Hybrid: explicit whitelist only) ---
     "service_restart": {
@@ -217,7 +206,8 @@ ALLOWED_ACTIONS = {
         "domain": "disk",
         "tier": 2,
         "param_key": "mount",
-        "desc": "Level 2 (legacy alias): Clean cached apt package archives (/var/cache/apt/archives)",
+        "auto_remediate": False,
+        "desc": "Level 2 (legacy manual alias): Clean cached apt package archives (/var/cache/apt/archives)",
         "cmds": [f"{resolve_binary('apt-get', '/usr/bin/apt-get')} clean"],
         "allowed_targets": ["/"],
     },
@@ -255,10 +245,22 @@ def get_allowed_interfaces() -> set[str]:
     return ifaces
 
 
-def get_allowed_actions_for_domain(domain: str) -> dict[str, dict]:
+def get_allowed_actions_for_domain(domain: str, *, automated_only: bool = False) -> dict[str, dict]:
     """Return subset of ALLOWED_ACTIONS belonging to a specific domain."""
     return {
         name: spec
         for name, spec in ALLOWED_ACTIONS.items()
         if spec.get("domain", "wifi") == domain
+        and (not automated_only or spec.get("auto_remediate", True))
+    }
+
+
+def get_automated_actions(domain: str | None = None) -> dict[str, dict]:
+    """Return actions permitted for automated LLM remediation (excluding manual/legacy-only actions)."""
+    if domain is not None:
+        return get_allowed_actions_for_domain(domain, automated_only=True)
+    return {
+        name: spec
+        for name, spec in ALLOWED_ACTIONS.items()
+        if spec.get("auto_remediate", True)
     }

@@ -7,14 +7,46 @@ import shlex
 import subprocess
 import time
 from collections.abc import Iterable
+from dataclasses import dataclass
 
 from .audit import AuditLogger
-from .constants import ALLOWED_ACTIONS, CMD_STEP_DELAY
+from .constants import ALLOWED_ACTIONS, CMD_STEP_DELAY, DEFAULT_WIFI_DRIVER
 from .distro import get_pkg_clean_command
 
 log = logging.getLogger(__name__)
 
 _SAFE_SERVICE_RE = re.compile(r"^[A-Za-z0-9@_.:-]+\.service$")
+_SAFE_IFACE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,15}$")
+_SAFE_DRIVER_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+_SUDO_PERMISSION_MARKERS = (
+    "a password is required",
+    "not allowed to execute",
+    "not in the sudoers file",
+    "permission denied",
+)
+
+
+@dataclass
+class ExecutionResult:
+    """Structured outcome of the most recent executor invocation."""
+
+    action: str
+    success: bool
+    rc: int
+    domain: str | None = None
+    target: str | None = None
+    failed_step: int | None = None
+    permission_denied: bool = False
+    recovered_step1: bool = False
+    stderr: str = ""
+
+
+def _is_sudo_permission_error(rc: int, stderr: str) -> bool:
+    if rc == 0:
+        return False
+    low = (stderr or "").lower()
+    return any(marker in low for marker in _SUDO_PERMISSION_MARKERS)
 
 
 class SecureExecutor:
@@ -24,7 +56,11 @@ class SecureExecutor:
         dry_run: bool = False,
         step_delay: float = CMD_STEP_DELAY,
         allowed_services: Iterable[str] | None = None,
+        allowed_interfaces: Iterable[str] | None = None,
+        wifi_driver: str = DEFAULT_WIFI_DRIVER,
         pkg_manager: str | None = None,
+        automated: bool = False,
+        recovery_retries: int = 1,
     ):
         self.audit = audit
         self.dry_run = dry_run
@@ -34,13 +70,31 @@ class SecureExecutor:
             if allowed_services is not None
             else None
         )
+        self.allowed_interfaces: set[str] | None = (
+            {i.strip() for i in allowed_interfaces if i and i.strip()}
+            if allowed_interfaces is not None
+            else None
+        )
+        clean_driver = (wifi_driver or DEFAULT_WIFI_DRIVER).strip()
+        if not _SAFE_DRIVER_RE.match(clean_driver):
+            raise ValueError(f"Invalid wifi_driver '{wifi_driver}'")
+        self.wifi_driver = clean_driver
         self.pkg_manager = pkg_manager
+        self.automated = automated
+        self.recovery_retries = max(0, int(recovery_retries))
+        self.last_result: ExecutionResult | None = None
 
     def _validate_target(self, action: str, spec: dict, target: str) -> tuple[str, bool]:
         param_key = spec.get("param_key", "iface")
         if param_key == "iface":
-            ok = target in spec.get("ifaces", [])
-            return param_key, ok
+            if not _SAFE_IFACE_RE.match(target):
+                return param_key, False
+            allowed = (
+                self.allowed_interfaces
+                if self.allowed_interfaces is not None
+                else set(spec.get("ifaces", []))
+            )
+            return param_key, target in allowed
 
         if param_key == "service":
             if not _SAFE_SERVICE_RE.match(target):
@@ -58,23 +112,36 @@ class SecureExecutor:
 
         return param_key, False
 
-    def _build_cmds_for_target(self, action: str, target: str) -> tuple[str, list[list[str]]] | None:
+    def _build_cmds_for_target(
+        self,
+        action: str,
+        target: str,
+        *,
+        automated: bool | None = None,
+    ) -> tuple[str, list[list[str]]] | None:
         if action not in ALLOWED_ACTIONS:
             log.warning("Action '%s' not in whitelist", action)
             return None
         spec = ALLOWED_ACTIONS[action]
+        is_automated = self.automated if automated is None else automated
+        if is_automated and not spec.get("auto_remediate", True):
+            log.warning("Action '%s' is manual/legacy-only and blocked in automated mode", action)
+            return None
+
         param_key, ok = self._validate_target(action, spec, target)
         if not ok:
             log.warning("Target '%s' (%s) not allowed for action '%s'", target, param_key, action)
             return None
+
         raw_cmds = (
             [get_pkg_clean_command(override=self.pkg_manager)]
             if action == "pkg_cache_clean" and self.pkg_manager
             else spec["cmds"]
         )
+        fmt_vars = {param_key: target, "driver": self.wifi_driver}
         result: list[list[str]] = []
         for c in raw_cmds:
-            formatted = c.format(**{param_key: target})
+            formatted = c.format(**fmt_vars)
             result.append(["/usr/bin/sudo", "-n", *shlex.split(formatted)])
         return param_key, result
 
@@ -83,11 +150,41 @@ class SecureExecutor:
         built = self._build_cmds_for_target(action, iface)
         return built[1] if built is not None else None
 
-    def execute_for_target(self, action: str, target: str, reason: str = "") -> bool:
+    def _run_single_cmd(self, cmd: list[str]) -> tuple[bool, int, str]:
+        try:
+            r = subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=30)
+            if r.returncode == 0:
+                return True, 0, ""
+            return False, r.returncode, (r.stderr or "").strip()
+        except subprocess.TimeoutExpired as e:
+            return False, -1, f"Command timed out after {e.timeout}s"
+        except Exception as e:
+            return False, -1, str(e)
+
+    def execute_for_target(
+        self,
+        action: str,
+        target: str,
+        reason: str = "",
+        *,
+        automated: bool | None = None,
+    ) -> bool:
         """Execute a whitelisted action for any domain target (iface, systemd unit, or mount)."""
-        built = self._build_cmds_for_target(action, target)
+        spec = ALLOWED_ACTIONS.get(action, {})
+        domain = spec.get("domain")
+        built = self._build_cmds_for_target(action, target, automated=automated)
         if built is None:
-            self.audit.log_action(action, False, -1, "not allowed")
+            self.last_result = ExecutionResult(
+                action=action,
+                success=False,
+                rc=-1,
+                domain=domain,
+                target=target,
+                stderr="not allowed",
+            )
+            self.audit.log_action(
+                action, False, -1, "not allowed", domain=domain, target=target
+            )
             return False
 
         param_key, cmds = built
@@ -96,37 +193,80 @@ class SecureExecutor:
         if self.dry_run:
             for cmd in cmds:
                 log.info("DRY RUN: %s", " ".join(cmd))
-            self.audit.log_action(action, True, 0, "dry run")
+            self.last_result = ExecutionResult(
+                action=action, success=True, rc=0, domain=domain, target=target
+            )
+            self.audit.log_action(
+                action, True, 0, "dry run", domain=domain, target=target
+            )
             return True
+
+        is_paired = bool(spec.get("paired", False)) and len(cmds) > 1
+        recovered_step1 = False
 
         for idx, cmd in enumerate(cmds):
             if idx > 0 and self.step_delay > 0:
                 time.sleep(self.step_delay)
-            try:
-                r = subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=30)
-                if r.returncode != 0:
-                    stderr = (r.stderr or "").strip()
-                    log.error(
-                        "Command failed (rc=%d): %s | stderr=%s",
-                        r.returncode,
-                        " ".join(cmd),
-                        stderr,
-                    )
-                    self.audit.log_action(
-                        action, False, r.returncode, reason, stderr=stderr
-                    )
-                    return False
-            except subprocess.TimeoutExpired as e:
-                err = f"Command timed out after {e.timeout}s"
-                log.error("%s: %s", err, " ".join(cmd))
-                self.audit.log_action(action, False, -1, err, stderr=err)
-                return False
-            except Exception as e:
-                log.error("Execution failed: %s", e)
-                self.audit.log_action(action, False, -1, str(e), stderr=str(e))
+
+            ok, rc, stderr = self._run_single_cmd(cmd)
+            if not ok and is_paired and idx > 0 and self.recovery_retries > 0:
+                log.warning(
+                    "Paired recovery step %d failed for %s (%s); retrying up to %d time(s) to avoid leaving target degraded",
+                    idx,
+                    action,
+                    stderr or f"rc={rc}",
+                    self.recovery_retries,
+                )
+                for _attempt in range(self.recovery_retries):
+                    if self.step_delay > 0:
+                        time.sleep(self.step_delay)
+                    ok, rc, stderr = self._run_single_cmd(cmd)
+                    if ok:
+                        recovered_step1 = True
+                        log.info("Paired recovery step %d succeeded on retry for %s", idx, action)
+                        break
+
+            if not ok:
+                perm_denied = idx == 0 and _is_sudo_permission_error(rc, stderr)
+                log.error(
+                    "Command failed at step %d (rc=%d): %s | stderr=%s",
+                    idx,
+                    rc,
+                    " ".join(cmd),
+                    stderr,
+                )
+                self.last_result = ExecutionResult(
+                    action=action,
+                    success=False,
+                    rc=rc,
+                    domain=domain,
+                    target=target,
+                    failed_step=idx,
+                    permission_denied=perm_denied,
+                    stderr=stderr,
+                )
+                audit_reason = stderr if rc == -1 and stderr else reason
+                self.audit.log_action(
+                    action,
+                    False,
+                    rc,
+                    audit_reason,
+                    stderr=stderr,
+                    domain=domain,
+                    target=target,
+                    failed_step=idx,
+                )
                 return False
 
-        self.audit.log_action(action, True, 0, reason)
+        self.last_result = ExecutionResult(
+            action=action,
+            success=True,
+            rc=0,
+            domain=domain,
+            target=target,
+            recovered_step1=recovered_step1,
+        )
+        self.audit.log_action(action, True, 0, reason, domain=domain, target=target)
         return True
 
     def execute(self, action: str, iface: str, reason: str = "") -> bool:

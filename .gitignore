@@ -20,4 +20,7 @@ test_audit_v3.jsonl
 *.log
 
 test_audit*.jsonl
-artifacts/*_audit.jsonl
+artifacts/*.json
+artifacts/*.jsonl
+PLAN.md
+PLAN.md

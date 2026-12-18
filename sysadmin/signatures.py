@@ -27,19 +27,17 @@ IssueType = Literal[
 ]
 SeverityLevel = Literal["critical", "warning", "none"]
 AllowedActionName = Literal[
-    # WiFi
+    # WiFi (automated only; wifi_down is manual CLI only)
     "wifi_reset",
     "nmcli_reconnect",
     "driver_reload",
-    "wifi_down",
     "wifi_up",
     # Systemd
     "service_restart",
     "service_reload",
-    # Disk
+    # Disk (automated only; apt_clean is legacy manual CLI alias)
     "journal_vacuum",
     "pkg_cache_clean",
-    "apt_clean",
     # Control
     "escalate",
     "none",

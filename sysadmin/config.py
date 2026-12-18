@@ -1,0 +1,243 @@
+"""Post-CLI application configuration with explicit precedence: CLI > OS env > --env-file > defaults."""
+from __future__ import annotations
+
+import os
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+from pydantic import BaseModel, Field
+
+from .constants import (
+    DEFAULT_ALLOWED_SERVICES,
+    DEFAULT_COOLDOWN,
+    DEFAULT_DISK_INODE_THRESHOLD,
+    DEFAULT_DISK_MOUNTS,
+    DEFAULT_DISK_SPACE_THRESHOLD,
+    DEFAULT_ESCALATION_COOLDOWN,
+    DEFAULT_ESCALATION_WINDOW,
+    DEFAULT_GATEWAY,
+    DEFAULT_IGNORED_SERVICES,
+    DEFAULT_INTERFACE,
+    DEFAULT_MAX_ESCALATION_ATTEMPTS,
+    DEFAULT_MAX_FAILURES,
+    DEFAULT_MAX_TOKENS,
+    DEFAULT_OLLAMA_HOST,
+    DEFAULT_OLLAMA_MODEL,
+    DEFAULT_OPENROUTER_BASE,
+    DEFAULT_POLL_INTERVAL,
+    DEFAULT_POST_RESET_SLEEP,
+    DEFAULT_TEMPERATURE,
+    DEFAULT_WIFI_DRIVER,
+    parse_env_file,
+)
+
+
+def _parse_float(raw: str | float | None, default: float) -> float:
+    if raw is None or (isinstance(raw, str) and raw.strip() == ""):
+        return default
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return default
+
+
+def _parse_int(raw: str | int | None, default: int) -> int:
+    if raw is None or (isinstance(raw, str) and raw.strip() == ""):
+        return default
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return default
+
+
+def _parse_csv_list(raw: str | list[str] | tuple[str, ...] | None, default: list[str]) -> list[str]:
+    if raw is None:
+        return list(default)
+    if isinstance(raw, (list, tuple)):
+        return [str(item).strip() for item in raw if str(item).strip()]
+    if raw.strip() == "":
+        return []
+    return [item.strip() for item in raw.split(",") if item.strip()]
+
+
+class AppConfig(BaseModel):
+    """Runtime configuration resolved after CLI parsing with zero import-time side effects."""
+
+    # LLM configuration
+    llm_model: str = DEFAULT_OLLAMA_MODEL
+    llm_temperature: float = DEFAULT_TEMPERATURE
+    llm_max_tokens: int = DEFAULT_MAX_TOKENS
+    llm_api_key: str = ""
+    openrouter_api_key: str = ""
+    openrouter_api_base: str = DEFAULT_OPENROUTER_BASE
+    gemini_api_key: str = ""
+    ollama_host: str = DEFAULT_OLLAMA_HOST
+    compiled_agent_path: str = ""
+
+    # Domains & targets
+    domains: list[str] = Field(default_factory=lambda: ["wifi"])
+    wifi_interface: str = DEFAULT_INTERFACE
+    allowed_interfaces: list[str] = Field(default_factory=lambda: [DEFAULT_INTERFACE])
+    wifi_driver: str = DEFAULT_WIFI_DRIVER
+    gateway: str = DEFAULT_GATEWAY
+    allowed_services: list[str] = Field(default_factory=lambda: list(DEFAULT_ALLOWED_SERVICES))
+    ignored_services: list[str] = Field(default_factory=lambda: list(DEFAULT_IGNORED_SERVICES))
+    disk_mounts: list[str] = Field(default_factory=lambda: list(DEFAULT_DISK_MOUNTS))
+    disk_space_threshold: float = DEFAULT_DISK_SPACE_THRESHOLD
+    disk_inode_threshold: float = DEFAULT_DISK_INODE_THRESHOLD
+    pkg_manager: str | None = None
+
+    # Runtime, verification & escalation
+    poll_interval: float = DEFAULT_POLL_INTERVAL
+    cooldown: float = DEFAULT_COOLDOWN
+    max_failures: int = DEFAULT_MAX_FAILURES
+    post_reset_sleep: float = DEFAULT_POST_RESET_SLEEP
+    escalation_window: float = DEFAULT_ESCALATION_WINDOW
+    max_escalation_attempts: int = DEFAULT_MAX_ESCALATION_ATTEMPTS
+    escalation_cooldown: float = DEFAULT_ESCALATION_COOLDOWN
+    escalation_webhook_url: str = ""
+    audit_path: str | None = None
+    env_file_path: str | None = None
+
+    @classmethod
+    def load(
+        cls,
+        env_path: str | Path | None = None,
+        cli_overrides: Mapping[str, Any] | None = None,
+        environ: Mapping[str, str] | None = None,
+    ) -> AppConfig:
+        """Load AppConfig with precedence: CLI overrides > explicit OS env > --env-file > defaults.
+
+        When `env_path` is provided explicitly, only that file is parsed (never CWD `.env`).
+        """
+        resolved_env_path, file_env = parse_env_file(env_path)
+        os_env: Mapping[str, str] = os.environ if environ is None else environ
+        cli = dict(cli_overrides or {})
+
+        def get_env(key: str, default: str | None = None) -> str | None:
+            if key in os_env and os_env[key] != "":
+                return os_env[key]
+            if key in file_env and file_env[key] != "":
+                return file_env[key]
+            return default
+
+        def get_env_raw(key: str) -> str | None:
+            if key in os_env:
+                return os_env[key]
+            if key in file_env:
+                return file_env[key]
+            return None
+
+        def pick_str(cli_key: str, env_key: str, default: str) -> str:
+            val = cli.get(cli_key)
+            if val is not None:
+                return str(val).strip()
+            env_val = get_env(env_key)
+            if env_val is not None:
+                return env_val.strip()
+            return default
+
+        def pick_opt_str(cli_key: str, env_key: str) -> str | None:
+            val = cli.get(cli_key)
+            if val is not None:
+                s = str(val).strip()
+                return s or None
+            env_val = get_env(env_key)
+            if env_val is not None:
+                s = env_val.strip()
+                return s or None
+            return None
+
+        def pick_float(cli_key: str, env_key: str, default: float) -> float:
+            val = cli.get(cli_key)
+            if val is not None:
+                return _parse_float(val, default)
+            return _parse_float(get_env(env_key), default)
+
+        def pick_int(cli_key: str, env_key: str, default: int) -> int:
+            val = cli.get(cli_key)
+            if val is not None:
+                return _parse_int(val, default)
+            return _parse_int(get_env(env_key), default)
+
+        def pick_list(cli_key: str, env_key: str, default: list[str]) -> list[str]:
+            val = cli.get(cli_key)
+            if val is not None:
+                return _parse_csv_list(val, default)
+            raw_env = get_env_raw(env_key)
+            if raw_env is not None:
+                return _parse_csv_list(raw_env, default)
+            return list(default)
+
+        domains_raw = cli.get("domains")
+        if domains_raw is not None:
+            domains = _parse_csv_list(domains_raw, [])
+        else:
+            env_domains = get_env_raw("SYSADMIN_DOMAINS")
+            domains = _parse_csv_list(env_domains, ["wifi"]) if env_domains is not None else ["wifi"]
+
+        wifi_interface = pick_str("interface", "SYSADMIN_WIFI_INTERFACE", DEFAULT_INTERFACE)
+        allowed_interfaces_cli = cli.get("allowed_interfaces")
+        allowed_interfaces_env = get_env_raw("SYSADMIN_ALLOWED_INTERFACES") or get_env_raw(
+            "SYSADMIN_WIFI_INTERFACES"
+        )
+        if allowed_interfaces_cli is not None:
+            allowed_interfaces = _parse_csv_list(allowed_interfaces_cli, [DEFAULT_INTERFACE])
+        elif allowed_interfaces_env is not None:
+            allowed_interfaces = _parse_csv_list(allowed_interfaces_env, [DEFAULT_INTERFACE])
+        else:
+            allowed_interfaces = [DEFAULT_INTERFACE]
+
+        return cls(
+            llm_model=pick_str("model", "LLM_MODEL", DEFAULT_OLLAMA_MODEL),
+            llm_temperature=pick_float("temperature", "LLM_TEMPERATURE", DEFAULT_TEMPERATURE),
+            llm_max_tokens=pick_int("max_tokens", "LLM_MAX_TOKENS", DEFAULT_MAX_TOKENS),
+            llm_api_key=pick_str("api_key", "LLM_API_KEY", ""),
+            openrouter_api_key=pick_str("openrouter_api_key", "OPENROUTER_API_KEY", ""),
+            openrouter_api_base=pick_str(
+                "openrouter_api_base", "OPENROUTER_API_BASE", DEFAULT_OPENROUTER_BASE
+            ),
+            gemini_api_key=pick_str("gemini_api_key", "GEMINI_API_KEY", ""),
+            ollama_host=pick_str("ollama_host", "OLLAMA_HOST", DEFAULT_OLLAMA_HOST),
+            compiled_agent_path=pick_str("compiled_model", "SYSADMIN_COMPILED_AGENT", ""),
+            domains=domains,
+            wifi_interface=wifi_interface,
+            allowed_interfaces=allowed_interfaces,
+            wifi_driver=pick_str("wifi_driver", "SYSADMIN_WIFI_DRIVER", DEFAULT_WIFI_DRIVER),
+            gateway=pick_str("gateway", "DEFAULT_GATEWAY", DEFAULT_GATEWAY),
+            allowed_services=pick_list(
+                "allowed_services", "SYSADMIN_ALLOWED_SERVICES", list(DEFAULT_ALLOWED_SERVICES)
+            ),
+            ignored_services=pick_list(
+                "ignored_services", "SYSADMIN_IGNORED_SERVICES", list(DEFAULT_IGNORED_SERVICES)
+            ),
+            disk_mounts=pick_list("disk_mounts", "SYSADMIN_DISK_MOUNTS", list(DEFAULT_DISK_MOUNTS)),
+            disk_space_threshold=pick_float(
+                "disk_threshold", "SYSADMIN_DISK_SPACE_THRESHOLD", DEFAULT_DISK_SPACE_THRESHOLD
+            ),
+            disk_inode_threshold=pick_float(
+                "inode_threshold", "SYSADMIN_DISK_INODE_THRESHOLD", DEFAULT_DISK_INODE_THRESHOLD
+            ),
+            pkg_manager=pick_opt_str("pkg_manager", "SYSADMIN_PKG_MANAGER"),
+            poll_interval=pick_float("interval", "SYSADMIN_POLL_INTERVAL", DEFAULT_POLL_INTERVAL),
+            cooldown=pick_float("cooldown", "SYSADMIN_COOLDOWN", DEFAULT_COOLDOWN),
+            max_failures=pick_int("max_failures", "SYSADMIN_MAX_FAILURES", DEFAULT_MAX_FAILURES),
+            post_reset_sleep=pick_float(
+                "post_reset_sleep", "SYSADMIN_POST_RESET_SLEEP", DEFAULT_POST_RESET_SLEEP
+            ),
+            escalation_window=pick_float(
+                "escalation_window", "SYSADMIN_ESCALATION_WINDOW", DEFAULT_ESCALATION_WINDOW
+            ),
+            max_escalation_attempts=pick_int(
+                "max_escalation_attempts",
+                "SYSADMIN_MAX_ESCALATION_ATTEMPTS",
+                DEFAULT_MAX_ESCALATION_ATTEMPTS,
+            ),
+            escalation_cooldown=pick_float(
+                "escalation_cooldown", "SYSADMIN_ESCALATION_COOLDOWN", DEFAULT_ESCALATION_COOLDOWN
+            ),
+            escalation_webhook_url=pick_str("webhook_url", "ESCALATION_WEBHOOK_URL", ""),
+            audit_path=pick_opt_str("audit_path", "SYSADMIN_AUDIT_PATH"),
+            env_file_path=str(resolved_env_path) if resolved_env_path is not None else None,
+        )

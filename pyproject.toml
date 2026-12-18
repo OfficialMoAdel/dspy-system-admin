@@ -1,7 +1,7 @@
 [tool.poetry]
 name = "dspy-system-admin"
-version = "1.1.0"
-description = "DSPy-based self-healing system admin agent for Linux WiFi recovery"
+version = "1.2.0"
+description = "DSPy-based least-privilege self-healing Linux system administration agent (WiFi, systemd, disk)"
 authors = ["Tom Doerr"]
 license = "MIT"
 packages = [{ include = "sysadmin" }]

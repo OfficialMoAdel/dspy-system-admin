@@ -4,7 +4,7 @@ from __future__ import annotations
 import logging
 import re
 import subprocess
-import time
+import threading
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
@@ -53,6 +53,7 @@ class NetworkMonitor:
         self.max_failures = max(1, int(max_failures))
         self._consecutive_failures = 0
         self._running = False
+        self._stop_event = threading.Event()
 
     def _get_state(self) -> str:
         p = Path(f"/sys/class/net/{self.iface}/operstate")
@@ -124,6 +125,7 @@ class NetworkMonitor:
         max_cycles: int = 0,
     ):
         self._running = True
+        self._stop_event.clear()
         cycles = 0
         log.info(
             "Starting monitor for %s (interval=%.1fs, max_failures=%d)",
@@ -131,7 +133,7 @@ class NetworkMonitor:
             self.interval,
             self.max_failures,
         )
-        while self._running:
+        while self._running and not self._stop_event.is_set():
             m = self.collect()
             if self.check_sample(m):
                 on_anomaly(m)
@@ -140,10 +142,11 @@ class NetworkMonitor:
                 log.info("Reached max_cycles=%d, stopping monitor", max_cycles)
                 break
             if self._running and self.interval > 0:
-                time.sleep(self.interval)
+                self._stop_event.wait(timeout=self.interval)
 
     def stop(self):
         self._running = False
+        self._stop_event.set()
 
 
 class SimulatedNetworkMonitor(NetworkMonitor):

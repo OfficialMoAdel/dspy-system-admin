@@ -5,19 +5,19 @@ import json
 import logging
 import os
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import dspy
 
 from .constants import (
-    ALLOWED_ACTIONS,
     DEFAULT_MAX_TOKENS,
     DEFAULT_MODEL,
     DEFAULT_OLLAMA_HOST,
     DEFAULT_OPENROUTER_BASE,
     DEFAULT_TEMPERATURE,
     KNOWN_WIFI_ISSUES,
-    get_allowed_actions_for_domain,
-    load_env_file,
+    get_automated_actions,
+    parse_env_file,
 )
 from .signatures import (
     ActionDecision,
@@ -26,6 +26,9 @@ from .signatures import (
     DiagnoseNetwork,
     DiagnosisResult,
 )
+
+if TYPE_CHECKING:
+    from .config import AppConfig
 
 log = logging.getLogger(__name__)
 
@@ -98,11 +101,7 @@ class ActionDecider(dspy.Module):
     ) -> str:
         specs: list[dict] = []
         if auto_remediate_allowed:
-            action_map = (
-                get_allowed_actions_for_domain(domain)
-                if domain is not None
-                else ALLOWED_ACTIONS
-            )
+            action_map = get_automated_actions(domain)
             for name, spec in action_map.items():
                 specs.append(
                     {
@@ -238,14 +237,48 @@ def build_lm(
     max_tokens: int | None = None,
     api_key: str | None = None,
     env_path: str | Path | None = None,
+    config: AppConfig | None = None,
 ):
-    """Build a dspy.LM instance without mutating global dspy.settings."""
-    if env_path is not None:
-        load_env_file(env_path)
+    """Build a dspy.LM instance without mutating global dspy.settings or os.environ.
 
-    resolved_model = (model or os.getenv("LLM_MODEL") or DEFAULT_MODEL).strip()
-    resolved_temp = DEFAULT_TEMPERATURE if temp is None else temp
-    resolved_max_tokens = DEFAULT_MAX_TOKENS if max_tokens is None else max_tokens
+    Precedence: explicit function arg > AppConfig (if provided) > OS env > explicit env_path > static defaults.
+    """
+    file_env: dict[str, str] = {}
+    if env_path is not None:
+        _, file_env = parse_env_file(env_path)
+
+    def _env_get(key: str, default: str = "") -> str:
+        val = os.getenv(key)
+        if val is not None and val.strip() != "":
+            return val.strip()
+        fval = file_env.get(key)
+        if fval is not None and fval.strip() != "":
+            return fval.strip()
+        return default
+
+    if config is not None:
+        resolved_model = (model or config.llm_model or DEFAULT_MODEL).strip()
+        resolved_temp = config.llm_temperature if temp is None else temp
+        resolved_max_tokens = config.llm_max_tokens if max_tokens is None else max_tokens
+    else:
+        resolved_model = (model or _env_get("LLM_MODEL") or DEFAULT_MODEL).strip()
+        if temp is not None:
+            resolved_temp = temp
+        else:
+            raw_temp = _env_get("LLM_TEMPERATURE")
+            try:
+                resolved_temp = float(raw_temp) if raw_temp else DEFAULT_TEMPERATURE
+            except ValueError:
+                resolved_temp = DEFAULT_TEMPERATURE
+
+        if max_tokens is not None:
+            resolved_max_tokens = max_tokens
+        else:
+            raw_mt = _env_get("LLM_MAX_TOKENS")
+            try:
+                resolved_max_tokens = int(raw_mt) if raw_mt else DEFAULT_MAX_TOKENS
+            except ValueError:
+                resolved_max_tokens = DEFAULT_MAX_TOKENS
 
     if "/" not in resolved_model:
         resolved_model = f"ollama_chat/{resolved_model}"
@@ -258,31 +291,46 @@ def build_lm(
     if resolved_model.startswith("openrouter/"):
         token = (
             api_key
-            or os.getenv("OPENROUTER_API_KEY")
-            or os.getenv("LLM_API_KEY")
+            or (config.openrouter_api_key if config is not None else "")
+            or (config.llm_api_key if config is not None else "")
+            or _env_get("OPENROUTER_API_KEY")
+            or _env_get("LLM_API_KEY")
             or ""
         ).strip()
-        if not token or token == "sk-or-v1-REPLACE_WITH_YOUR_TOKEN":
+        if not token or "REPLACE_WITH_YOUR" in token:
             raise ValueError(
                 "OPENROUTER_API_KEY is missing or still set to placeholder. "
                 "Set OPENROUTER_API_KEY in your .env file."
             )
         kwargs["api_key"] = token
-        kwargs["api_base"] = os.getenv("OPENROUTER_API_BASE", DEFAULT_OPENROUTER_BASE)
+        kwargs["api_base"] = (
+            (config.openrouter_api_base if config is not None else "")
+            or _env_get("OPENROUTER_API_BASE", DEFAULT_OPENROUTER_BASE)
+        )
     elif resolved_model.startswith("gemini/"):
         token = (
             api_key
-            or os.getenv("GEMINI_API_KEY")
-            or os.getenv("LLM_API_KEY")
+            or (config.gemini_api_key if config is not None else "")
+            or (config.llm_api_key if config is not None else "")
+            or _env_get("GEMINI_API_KEY")
+            or _env_get("LLM_API_KEY")
             or ""
         ).strip()
         if not token:
             raise ValueError("GEMINI_API_KEY is missing. Set GEMINI_API_KEY in your .env file.")
         kwargs["api_key"] = token
     elif resolved_model.startswith(("ollama/", "ollama_chat/")):
-        kwargs["api_base"] = os.getenv("OLLAMA_HOST", DEFAULT_OLLAMA_HOST)
+        kwargs["api_base"] = (
+            (config.ollama_host if config is not None else "")
+            or _env_get("OLLAMA_HOST", DEFAULT_OLLAMA_HOST)
+        )
     else:
-        token = (api_key or os.getenv("LLM_API_KEY") or "").strip()
+        token = (
+            api_key
+            or (config.llm_api_key if config is not None else "")
+            or _env_get("LLM_API_KEY")
+            or ""
+        ).strip()
         if token:
             kwargs["api_key"] = token
 
@@ -295,6 +343,7 @@ def configure_lm(
     max_tokens: int | None = None,
     api_key: str | None = None,
     env_path: str | Path | None = None,
+    config: AppConfig | None = None,
 ):
     """Configure DSPy globally with OpenRouter, Gemini, Ollama, or any compatible provider."""
     lm, resolved_model = build_lm(
@@ -303,6 +352,7 @@ def configure_lm(
         max_tokens=max_tokens,
         api_key=api_key,
         env_path=env_path,
+        config=config,
     )
     dspy.configure(lm=lm)
     log.info("Configured DSPy LM: %s", resolved_model)

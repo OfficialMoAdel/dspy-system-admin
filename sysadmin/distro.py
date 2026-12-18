@@ -2,10 +2,16 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
+
+_SAFE_USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+_SAFE_IFACE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,15}$")
+_SAFE_DRIVER_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_SAFE_SERVICE_RE = re.compile(r"^[A-Za-z0-9@_.:-]+\.service$")
 
 
 @dataclass(frozen=True)
@@ -180,15 +186,43 @@ def generate_sudoers(
     allowed_services: Iterable[str] | None = None,
     domains: Iterable[str] = ("wifi", "systemd", "disk"),
     pkg_manager: str | None = None,
+    wifi_driver: str = "mt7925e",
     which_fn: Callable[[str], str | None] | None = None,
 ) -> str:
     """Generate a least-privilege sudoers file with distro-accurate absolute binary paths."""
     clean_user = user.strip()
-    if not clean_user:
-        raise ValueError("sudoers user must not be empty")
+    if not clean_user or not _SAFE_USER_RE.match(clean_user):
+        raise ValueError(
+            f"Invalid sudoers user '{user}': must match ^[a-z_][a-z0-9_-]{{0,31}}$ with no spaces or metacharacters."
+        )
 
     domain_set = {d.strip().lower() for d in domains if d and d.strip()}
-    services = [s.strip() for s in (allowed_services or []) if s and s.strip()]
+    if not domain_set:
+        raise ValueError("At least one domain must be specified.")
+
+    clean_iface = iface.strip()
+    clean_driver = wifi_driver.strip()
+    if "wifi" in domain_set:
+        if not clean_iface or not _SAFE_IFACE_RE.match(clean_iface):
+            raise ValueError(
+                f"Invalid WiFi interface '{iface}': must match ^[A-Za-z0-9_.:-]{{1,15}}$."
+            )
+        if not clean_driver or not _SAFE_DRIVER_RE.match(clean_driver):
+            raise ValueError(
+                f"Invalid WiFi kernel driver '{wifi_driver}': must match ^[A-Za-z0-9_-]{{1,64}}$."
+            )
+
+    raw_services = [s.strip() for s in (allowed_services or []) if s and s.strip()]
+    validated_services: list[str] = []
+    if "systemd" in domain_set:
+        for svc in raw_services:
+            unit = svc if svc.endswith(".service") else f"{svc}.service"
+            if not _SAFE_SERVICE_RE.match(unit):
+                raise ValueError(
+                    f"Invalid systemd service '{svc}': wildcards, spaces, and shell/sudoers metacharacters are forbidden."
+                )
+            validated_services.append(unit)
+
     pm = detect_package_manager(override=pkg_manager, which_fn=which_fn)
 
     ip_bin = resolve_binary("ip", "/usr/sbin/ip", which_fn=which_fn)
@@ -209,21 +243,20 @@ def generate_sudoers(
     if "wifi" in domain_set:
         lines.extend(
             [
-                "# --- WiFi Domain (MT7925) ---",
-                f"Cmnd_Alias SYSADMIN_WIFI_L1 = {ip_bin} link set {iface} down, {ip_bin} link set {iface} up",
+                f"# --- WiFi Domain ({clean_driver}) ---",
+                f"Cmnd_Alias SYSADMIN_WIFI_L1 = {ip_bin} link set {clean_iface} down, {ip_bin} link set {clean_iface} up",
                 "",
-                f"Cmnd_Alias SYSADMIN_WIFI_L2 = {nmcli_bin} device disconnect {iface}, {nmcli_bin} device connect {iface}",
+                f"Cmnd_Alias SYSADMIN_WIFI_L2 = {nmcli_bin} device disconnect {clean_iface}, {nmcli_bin} device connect {clean_iface}",
                 "",
-                f"Cmnd_Alias SYSADMIN_WIFI_L3 = {modprobe_bin} -r mt7925e, {modprobe_bin} mt7925e",
+                f"Cmnd_Alias SYSADMIN_WIFI_L3 = {modprobe_bin} -r {clean_driver}, {modprobe_bin} {clean_driver}",
                 "",
             ]
         )
         aliases.extend(["SYSADMIN_WIFI_L1", "SYSADMIN_WIFI_L2", "SYSADMIN_WIFI_L3"])
 
-    if "systemd" in domain_set and services:
+    if "systemd" in domain_set and validated_services:
         svc_cmds: list[str] = []
-        for svc in services:
-            unit = svc if svc.endswith(".service") else f"{svc}.service"
+        for unit in validated_services:
             svc_cmds.append(f"{systemctl_bin} restart {unit}")
             svc_cmds.append(f"{systemctl_bin} reload {unit}")
         lines.extend(

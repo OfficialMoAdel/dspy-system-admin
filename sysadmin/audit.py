@@ -1,10 +1,15 @@
 """JSONL audit logger for security compliance and closed-loop telemetry."""
 from __future__ import annotations
 
+import contextlib
 import json
+import logging
+import os
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
+
+log = logging.getLogger(__name__)
 
 DEFAULT_PATH = "~/.local/share/sysadmin/audit.jsonl"
 MAX_STDERR_LEN = 500
@@ -14,12 +19,42 @@ MAX_LOG_SNIPPET_LEN = 1200
 class AuditLogger:
     def __init__(self, path: str = DEFAULT_PATH):
         self.path = Path(path).expanduser()
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            log.warning("Unable to create audit directory %s: %s", self.path.parent, e)
 
-    def _write(self, record: dict):
-        record["ts"] = datetime.now(UTC).isoformat()
-        with self.path.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+    def _write(self, record: dict) -> bool:
+        """Append a JSONL record without mutating `record` or crashing on ENOSPC/OSError."""
+        payload = dict(record)
+        payload["ts"] = datetime.now(UTC).isoformat()
+        line = json.dumps(payload, ensure_ascii=False) + "\n"
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            if os.name != "nt":
+                fd = os.open(
+                    str(self.path),
+                    os.O_WRONLY | os.O_CREAT | os.O_APPEND,
+                    0o600,
+                )
+                try:
+                    with os.fdopen(fd, "a", encoding="utf-8") as f:
+                        f.write(line)
+                finally:
+                    with contextlib.suppress(OSError):
+                        os.chmod(self.path, 0o600)
+            else:
+                with self.path.open("a", encoding="utf-8") as f:
+                    f.write(line)
+            return True
+        except OSError as e:
+            log.warning(
+                "Audit write failed for %s (%s); fallback event=%s",
+                self.path,
+                e,
+                payload.get("event"),
+            )
+            return False
 
     def log_intent(
         self,
@@ -53,15 +88,24 @@ class AuditLogger:
         rc: int,
         reason: str,
         stderr: str = "",
+        domain: str | None = None,
+        target: str | None = None,
+        failed_step: int | None = None,
     ):
-        """Log execution result including truncated stderr on failure."""
-        record = {
+        """Log execution result including truncated stderr and optional domain/target/step metadata."""
+        record: dict = {
             "event": "action",
             "action": action,
             "success": success,
             "rc": rc,
             "reason": reason,
         }
+        if domain is not None:
+            record["domain"] = domain
+        if target is not None:
+            record["target"] = target
+        if failed_step is not None:
+            record["failed_step"] = failed_step
         if stderr:
             record["stderr"] = stderr[:MAX_STDERR_LEN]
         self._write(record)
@@ -150,9 +194,11 @@ class AuditLogger:
         attempts: list[dict],
         notified: bool,
         domain: str | None = None,
+        webhook_notified: bool | None = None,
+        desktop_notified: bool | None = None,
     ):
         """Log escalation event when automated remediation is halted."""
-        record = {
+        record: dict = {
             "event": "escalation",
             "interface": iface,
             "target": iface,
@@ -162,6 +208,10 @@ class AuditLogger:
         }
         if domain is not None:
             record["domain"] = domain
+        if webhook_notified is not None:
+            record["webhook_notified"] = webhook_notified
+        if desktop_notified is not None:
+            record["desktop_notified"] = desktop_notified
         self._write(record)
 
     def log_error(self, stage: str, error: str):
