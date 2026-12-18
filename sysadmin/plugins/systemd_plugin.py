@@ -1,4 +1,4 @@
-"""Hybrid systemd domain plugin: monitors ALL failed units, auto-remediates ONLY whitelisted services."""
+"""Hybrid systemd domain plugin: monitors ALL failed & crash-looping units, auto-remediates ONLY whitelisted services."""
 from __future__ import annotations
 
 import logging
@@ -15,15 +15,29 @@ from ..constants import (
     KNOWN_SYSTEMD_ISSUES,
     REMEDIATION_TIERS_BY_DOMAIN,
 )
-from .base import DomainPlugin, IncidentEvent, PluginVerification
+from .base import DomainPlugin, HealthCandidate, IncidentEvent, PluginVerification
 
 log = logging.getLogger(__name__)
 
+KNOWN_UNIT_SUFFIXES: tuple[str, ...] = (
+    ".service",
+    ".socket",
+    ".timer",
+    ".target",
+    ".mount",
+    ".automount",
+    ".swap",
+    ".path",
+    ".slice",
+    ".scope",
+    ".device",
+)
+
 
 def normalize_unit_name(name: str) -> str:
-    """Normalize a systemd unit name to include the .service suffix if omitted."""
+    """Normalize a systemd unit name to include `.service` unless it already has a known unit suffix."""
     clean = name.strip()
-    if clean and "." not in clean:
+    if clean and not clean.endswith(KNOWN_UNIT_SUFFIXES):
         return f"{clean}.service"
     return clean
 
@@ -31,16 +45,18 @@ def normalize_unit_name(name: str) -> str:
 class SystemdPlugin(DomainPlugin):
     """Hybrid systemd plugin.
 
-    - Read-only monitoring covers ALL failed systemd services (excluding ignored_units).
-    - Automated remediation is strictly restricted to `allowed_services`.
-    - Any failed service outside `allowed_services` is diagnosed by DSPy and escalated
-      to a human administrator without executing systemctl commands.
+    - Read-only monitoring covers ALL failed AND crash-looping (`activating`/`auto-restart`
+      with increasing `NRestarts`) systemd services (excluding `ignored_units`).
+    - Automated remediation is strictly restricted to `allowed_services` (`service_restart` only;
+      never `service_reload` on failed units).
+    - Expensive context collection (`systemctl show` + `journalctl`) runs lazily via
+      `collect_context()` ONLY after `max_failures` is reached and target is not in cooldown/halt.
     """
 
     name = "systemd"
     known_issues = KNOWN_SYSTEMD_ISSUES
     remediation_tiers: ClassVar[tuple[str, ...]] = tuple(REMEDIATION_TIERS_BY_DOMAIN["systemd"])
-    allowed_action_names: ClassVar[tuple[str, ...]] = ("service_restart", "service_reload")
+    allowed_action_names: ClassVar[tuple[str, ...]] = ("service_restart",)
 
     def __init__(
         self,
@@ -75,6 +91,7 @@ class SystemdPlugin(DomainPlugin):
         self.max_log_chars = max(200, int(max_log_chars))
         self.simulate = simulate
         self._failure_counts: dict[str, int] = {}
+        self._last_n_restarts: dict[str, int] = {}
         self._sim_scenarios = (
             list(simulated_scenarios)
             if simulated_scenarios is not None
@@ -154,6 +171,44 @@ class SystemdPlugin(DomainPlugin):
                 units.append(unit)
         return units
 
+    def list_auto_restart_units(self) -> list[str]:
+        """Return systemd services currently in activating/auto-restart state (potential crash loops)."""
+        rc, out = self._run_cmd(
+            [
+                "systemctl",
+                "list-units",
+                "--type=service",
+                "--state=activating",
+                "--no-legend",
+                "--plain",
+            ]
+        )
+        if rc != 0:
+            return []
+        units: list[str] = []
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) < 4:
+                continue
+            unit = normalize_unit_name(parts[0])
+            sub_state = parts[3].strip().lower()
+            if sub_state == "auto-restart" and unit not in self.ignored_units:
+                units.append(unit)
+        return units
+
+    def get_unit_n_restarts(self, unit: str) -> int:
+        """Read only NRestarts for a candidate auto-restart unit."""
+        rc, out = self._run_cmd(["systemctl", "show", unit, "-p", "NRestarts", "--value"])
+        if rc != 0:
+            return 0
+        raw = out.strip()
+        if raw.startswith("NRestarts="):
+            raw = raw.split("=", 1)[1].strip()
+        try:
+            return int(raw)
+        except ValueError:
+            return 0
+
     def inspect_unit(self, unit: str) -> dict:
         """Collect read-only systemctl properties for a single unit."""
         rc, out = self._run_cmd(
@@ -210,17 +265,18 @@ class SystemdPlugin(DomainPlugin):
     def is_auto_remediate_allowed(self, unit: str) -> bool:
         return normalize_unit_name(unit) in self.allowed_services
 
+    def _policy_note(self, unit: str, allowed: bool) -> str:
+        if allowed:
+            return ""
+        return (
+            f"Hybrid policy: '{unit}' is NOT in allowed_services whitelist. "
+            "Diagnose the root cause from logs and choose 'escalate' for human review."
+        )
+
     def _build_event(self, unit: str, metrics: dict, logs: str) -> IncidentEvent:
         allowed = self.is_auto_remediate_allowed(unit)
-        policy_note = (
-            ""
-            if allowed
-            else (
-                f"Hybrid policy: '{unit}' is NOT in allowed_services whitelist. "
-                "Diagnose the root cause from logs and choose 'escalate' for human review."
-            )
-        )
         metrics_out = dict(metrics)
+        metrics_out["unit"] = unit
         metrics_out["auto_remediate_allowed"] = allowed
         return IncidentEvent(
             domain=self.name,
@@ -228,52 +284,134 @@ class SystemdPlugin(DomainPlugin):
             metrics=metrics_out,
             recent_logs=logs[: self.max_log_chars],
             auto_remediate_allowed=allowed,
-            policy_note=policy_note,
+            policy_note=self._policy_note(unit, allowed),
         )
 
-    def poll(self) -> list[IncidentEvent]:
+    def _evaluate_crash_loop_tick(self, unit: str, n_restarts: int) -> bool:
+        """Return True if unit is observed with strictly increasing NRestarts across ticks."""
+        prev = self._last_n_restarts.get(unit)
+        self._last_n_restarts[unit] = n_restarts
+        return prev is not None and n_restarts > prev
+
+    def check_health(self) -> list[HealthCandidate]:
+        """Cheap per-tick check: detects failed and crash-looping units without invoking journalctl."""
+        unhealthy_entries: list[dict] = []
+        active_tracked: set[str] = set()
+
         if self.simulate:
             scenario = self._sim_scenarios[self._sim_index % len(self._sim_scenarios)]
             self._sim_index += 1
-            failed_entries = [
-                entry
-                for entry in scenario.get("failed", [])
-                if normalize_unit_name(entry["unit"]) not in self.ignored_units
-            ]
-            active_failed = {normalize_unit_name(e["unit"]) for e in failed_entries}
+            for raw_entry in scenario.get("failed", []):
+                unit = normalize_unit_name(raw_entry["unit"])
+                if unit in self.ignored_units:
+                    continue
+                active_tracked.add(unit)
+                active_state = raw_entry.get("active_state", "failed")
+                sub_state = raw_entry.get("sub_state", "failed")
+                if active_state == "activating" and sub_state == "auto-restart":
+                    n_restarts = int(raw_entry.get("n_restarts", 0))
+                    if self._evaluate_crash_loop_tick(unit, n_restarts):
+                        entry = dict(raw_entry)
+                        entry["unit"] = unit
+                        entry["crash_loop"] = True
+                        unhealthy_entries.append(entry)
+                else:
+                    entry = dict(raw_entry)
+                    entry["unit"] = unit
+                    unhealthy_entries.append(entry)
         else:
             failed_units = self.list_failed_units()
-            active_failed = set(failed_units)
-            failed_entries = []
-            for u in failed_units:
-                info = self.inspect_unit(u)
-                info["logs"] = self.collect_unit_logs(u)
-                failed_entries.append(info)
+            seen: set[str] = set()
+            for unit in failed_units:
+                seen.add(unit)
+                active_tracked.add(unit)
+                unhealthy_entries.append(
+                    {
+                        "unit": unit,
+                        "active_state": "failed",
+                        "sub_state": "failed",
+                        "_needs_inspect": True,
+                    }
+                )
+
+            for unit in self.list_auto_restart_units():
+                if unit in seen:
+                    continue
+                active_tracked.add(unit)
+                n_restarts = self.get_unit_n_restarts(unit)
+                if self._evaluate_crash_loop_tick(unit, n_restarts):
+                    unhealthy_entries.append(
+                        {
+                            "unit": unit,
+                            "active_state": "activating",
+                            "sub_state": "auto-restart",
+                            "n_restarts": n_restarts,
+                            "crash_loop": True,
+                            "_needs_inspect": True,
+                        }
+                    )
 
         for tracked in list(self._failure_counts.keys()):
-            if tracked not in active_failed:
+            if tracked not in active_tracked:
                 log.info("systemd unit %s returned to healthy state", tracked)
                 self._failure_counts.pop(tracked, None)
+        for tracked in list(self._last_n_restarts.keys()):
+            if tracked not in active_tracked:
+                self._last_n_restarts.pop(tracked, None)
 
-        events: list[IncidentEvent] = []
-        for entry in failed_entries:
+        candidates: list[HealthCandidate] = []
+        for entry in unhealthy_entries:
             unit = normalize_unit_name(entry["unit"])
             count = self._failure_counts.get(unit, 0) + 1
             self._failure_counts[unit] = count
             log.warning(
-                "Consecutive systemd failure %d/%d on %s (result=%s)",
+                "Consecutive systemd failure %d/%d on %s (state=%s/%s)",
                 count,
                 self.max_failures,
                 unit,
-                entry.get("result", "unknown"),
+                entry.get("active_state", "failed"),
+                entry.get("sub_state", "failed"),
             )
             if count >= self.max_failures:
-                logs = entry.get("logs", f"No recent journalctl entries available for {unit}.")
+                allowed = self.is_auto_remediate_allowed(unit)
+                pre_logs = entry.get("logs")
                 metrics = {k: v for k, v in entry.items() if k != "logs"}
                 metrics["unit"] = unit
-                events.append(self._build_event(unit, metrics, logs))
+                metrics["auto_remediate_allowed"] = allowed
+                candidates.append(
+                    HealthCandidate(
+                        domain=self.name,
+                        target=unit,
+                        metrics=metrics,
+                        auto_remediate_allowed=allowed,
+                        policy_note=self._policy_note(unit, allowed),
+                        precollected_logs=pre_logs,
+                    )
+                )
 
-        return events
+        return candidates
+
+    def collect_context(self, candidate: HealthCandidate) -> IncidentEvent:
+        """Lazily run `systemctl show` and `journalctl` ONLY for non-cooled-down triggered units."""
+        unit = normalize_unit_name(candidate.target)
+        metrics = dict(candidate.metrics)
+        needs_inspect = bool(metrics.pop("_needs_inspect", False))
+
+        if self.simulate:
+            logs = candidate.precollected_logs or f"No recent journalctl entries available for {unit}."
+            return self._build_event(unit, metrics, logs)
+
+        if needs_inspect:
+            inspected = self.inspect_unit(unit)
+            if metrics.get("crash_loop"):
+                inspected["crash_loop"] = True
+            metrics = inspected
+
+        logs = candidate.precollected_logs or self.collect_unit_logs(unit)
+        return self._build_event(unit, metrics, logs)
+
+    def poll(self) -> list[IncidentEvent]:
+        return [self.collect_context(c) for c in self.check_health()]
 
     def verify(self, target: str) -> PluginVerification:
         unit = normalize_unit_name(target)
@@ -291,4 +429,6 @@ class SystemdPlugin(DomainPlugin):
         )
 
     def reset_target(self, target: str) -> None:
-        self._failure_counts.pop(normalize_unit_name(target), None)
+        unit = normalize_unit_name(target)
+        self._failure_counts.pop(unit, None)
+        self._last_n_restarts.pop(unit, None)

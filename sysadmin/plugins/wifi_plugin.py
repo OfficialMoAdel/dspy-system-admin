@@ -13,7 +13,7 @@ from ..constants import (
 from ..log_collector import LogCollector, SimulatedLogCollector
 from ..monitor import NetworkMonitor, SimulatedNetworkMonitor
 from ..verifier import NetworkVerifier, SimulatedNetworkVerifier
-from .base import DomainPlugin, IncidentEvent, PluginVerification
+from .base import DomainPlugin, HealthCandidate, IncidentEvent, PluginVerification
 
 
 class WiFiPlugin(DomainPlugin):
@@ -53,20 +53,32 @@ class WiFiPlugin(DomainPlugin):
             self.log_collector = LogCollector(iface=iface)
             self.verifier = NetworkVerifier(monitor=self.monitor, gateway=gateway)
 
-    def poll(self) -> list[IncidentEvent]:
+    def check_health(self) -> list[HealthCandidate]:
         m = self.monitor.collect()
         if not self.monitor.check_sample(m):
             return []
-        logs = self.log_collector.collect()
         return [
-            IncidentEvent(
+            HealthCandidate(
                 domain=self.name,
                 target=m.interface,
                 metrics=m.to_dict(),
-                recent_logs=logs,
                 auto_remediate_allowed=True,
             )
         ]
+
+    def collect_context(self, candidate: HealthCandidate) -> IncidentEvent:
+        logs = candidate.precollected_logs if candidate.precollected_logs is not None else self.log_collector.collect()
+        return IncidentEvent(
+            domain=self.name,
+            target=candidate.target,
+            metrics=dict(candidate.metrics),
+            recent_logs=logs,
+            auto_remediate_allowed=candidate.auto_remediate_allowed,
+            policy_note=candidate.policy_note,
+        )
+
+    def poll(self) -> list[IncidentEvent]:
+        return [self.collect_context(c) for c in self.check_health()]
 
     def verify(self, target: str) -> PluginVerification:
         ver = self.verifier.verify()

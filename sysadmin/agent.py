@@ -1,4 +1,4 @@
-"""DSPy Modules and LM configuration for system admin agent."""
+"""Unified DSPy IncidentDiagnoser and LM configuration (single LLM call per incident)."""
 from __future__ import annotations
 
 import json
@@ -16,16 +16,10 @@ from .constants import (
     DEFAULT_OPENROUTER_BASE,
     DEFAULT_TEMPERATURE,
     KNOWN_WIFI_ISSUES,
-    get_automated_actions,
     parse_env_file,
 )
-from .signatures import (
-    ActionDecision,
-    DecideAction,
-    DiagnoseIncident,
-    DiagnoseNetwork,
-    DiagnosisResult,
-)
+from .policy import PolicyEngine
+from .signatures import DiagnoseIncident, DiagnosisResult
 
 if TYPE_CHECKING:
     from .config import AppConfig
@@ -33,10 +27,89 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 
-class NetworkDiagnoser(dspy.Module):
-    def __init__(self):
+class IncidentDiagnoser(dspy.Module):
+    """Unified multi-domain DSPy diagnoser for wifi, systemd, disk, and future plugins."""
+
+    def __init__(self, compiled_path: str | None = None):
         super().__init__()
-        self.predict = dspy.Predict(DiagnoseNetwork)
+        self.predict = dspy.Predict(DiagnoseIncident)
+        self.compiled_loaded = False
+
+        if compiled_path:
+            self._load_compiled(compiled_path)
+
+    def _load_compiled(self, compiled_path: str) -> None:
+        path = Path(compiled_path).expanduser()
+        if not path.is_file():
+            log.warning("Compiled diagnoser artifact not found: %s (using uncompiled module)", path)
+            return
+
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except Exception as e:
+            log.warning(
+                "Compiled artifact %s is unreadable/invalid JSON (%s); using uncompiled IncidentDiagnoser",
+                path,
+                e,
+            )
+            return
+
+        if not isinstance(raw, dict):
+            log.warning(
+                "Compiled artifact %s has unsupported top-level format (%s); using uncompiled IncidentDiagnoser",
+                path,
+                type(raw).__name__,
+            )
+            return
+
+        # Detect incompatible legacy two-module artifacts (e.g. diagnoser.predict / decider.predict)
+        if "predict" not in raw:
+            keys = sorted(raw.keys())
+            log.warning(
+                "Compiled artifact %s is incompatible with IncidentDiagnoser (expected 'predict' key, found %s). "
+                "Re-compile with `sysadmin optimize --target diagnoser`; using uncompiled module.",
+                path,
+                keys,
+            )
+            return
+
+        try:
+            self.load(str(path))
+            self.compiled_loaded = True
+            log.info("Loaded compiled IncidentDiagnoser artifact from %s", path)
+        except Exception as e:
+            log.warning(
+                "Failed to load compiled artifact %s into IncidentDiagnoser (%s); using uncompiled module",
+                path,
+                e,
+            )
+
+    def forward(
+        self,
+        domain: str,
+        target: str,
+        metrics: dict,
+        recent_logs: str,
+        known_issues: str,
+    ) -> DiagnosisResult | None:
+        r = self.predict(
+            domain=domain,
+            target=target,
+            metrics_json=json.dumps(metrics, ensure_ascii=False),
+            recent_logs=recent_logs,
+            known_issues=known_issues,
+        )
+        if r.diagnosis is None:
+            log.error("DSPy IncidentDiagnoser returned None. Raw: %s", r)
+        return r.diagnosis
+
+
+class NetworkDiagnoser(dspy.Module):
+    """WiFi convenience adapter delegating to unified IncidentDiagnoser (single LLM call)."""
+
+    def __init__(self, compiled_path: str | None = None):
+        super().__init__()
+        self.diagnoser = IncidentDiagnoser(compiled_path=compiled_path)
 
     def forward(
         self,
@@ -47,119 +120,29 @@ class NetworkDiagnoser(dspy.Module):
         signal: int,
         recent_logs: str = "No recent WiFi or NetworkManager errors in system logs.",
         known_issues: str = KNOWN_WIFI_ISSUES,
-    ):
-        r = self.predict(
-            interface=interface,
-            state=state,
-            rx_mbps=rx_mbps,
-            tx_mbps=tx_mbps,
-            signal=signal,
+    ) -> DiagnosisResult | None:
+        return self.diagnoser(
+            domain="wifi",
+            target=interface,
+            metrics={
+                "interface": interface,
+                "state": state,
+                "rx_mbps": rx_mbps,
+                "tx_mbps": tx_mbps,
+                "signal": signal,
+            },
             recent_logs=recent_logs,
             known_issues=known_issues,
         )
-        if r.diagnosis is None:
-            log.error("DSPy diagnoser returned None. Raw: %s", r)
-        return r.diagnosis
-
-
-class IncidentDiagnoser(dspy.Module):
-    """Domain-agnostic DSPy diagnoser for systemd, disk, and other plugins."""
-
-    def __init__(self):
-        super().__init__()
-        self.predict = dspy.Predict(DiagnoseIncident)
-
-    def forward(
-        self,
-        domain: str,
-        target: str,
-        metrics: dict,
-        recent_logs: str,
-        known_issues: str,
-    ):
-        r = self.predict(
-            domain=domain,
-            target=target,
-            metrics_json=json.dumps(metrics, ensure_ascii=False),
-            recent_logs=recent_logs,
-            known_issues=known_issues,
-        )
-        if r.diagnosis is None:
-            log.error("DSPy incident diagnoser returned None. Raw: %s", r)
-        return r.diagnosis
-
-
-class ActionDecider(dspy.Module):
-    def __init__(self):
-        super().__init__()
-        self.predict = dspy.Predict(DecideAction)
-
-    @staticmethod
-    def _format_allowed_actions(
-        domain: str | None = "wifi",
-        auto_remediate_allowed: bool = True,
-    ) -> str:
-        specs: list[dict] = []
-        if auto_remediate_allowed:
-            action_map = get_automated_actions(domain)
-            for name, spec in action_map.items():
-                specs.append(
-                    {
-                        "action": name,
-                        "tier": spec.get("tier", 1),
-                        "desc": spec.get("desc", ""),
-                    }
-                )
-        specs.extend(
-            [
-                {
-                    "action": "escalate",
-                    "tier": 4,
-                    "desc": "Level 4: Halt automated remediation and alert human admin",
-                },
-                {
-                    "action": "none",
-                    "tier": 0,
-                    "desc": "No remediation action needed",
-                },
-            ]
-        )
-        return json.dumps(specs, ensure_ascii=False)
-
-    def forward(
-        self,
-        diagnosis: DiagnosisResult,
-        previous_attempts: str = "None (first attempt in current window).",
-        domain: str | None = "wifi",
-        auto_remediate_allowed: bool = True,
-    ):
-        actions = self._format_allowed_actions(
-            domain=domain,
-            auto_remediate_allowed=auto_remediate_allowed,
-        )
-        r = self.predict(
-            diagnosis_json=diagnosis.model_dump_json(),
-            previous_attempts=previous_attempts,
-            allowed_actions=actions,
-        )
-        if r.decision is None:
-            log.error("DSPy decider returned None. Raw: %s", r)
-        return r.decision, (r.reasoning or "")
 
 
 class SysAdminAgent(dspy.Module):
+    """Single-LLM WiFi compatibility wrapper combining IncidentDiagnoser + deterministic PolicyEngine."""
+
     def __init__(self, compiled_path: str | None = None):
         super().__init__()
-        self.diagnoser = NetworkDiagnoser()
-        self.decider = ActionDecider()
-
-        if compiled_path:
-            path = Path(compiled_path).expanduser()
-            if path.is_file():
-                self.load(str(path))
-                log.info("Loaded compiled DSPy agent from %s", path)
-            else:
-                log.warning("Compiled agent file not found: %s (using uncompiled module)", path)
+        self.diagnoser = IncidentDiagnoser(compiled_path=compiled_path)
+        self.policy = PolicyEngine()
 
     def forward(
         self,
@@ -172,63 +155,27 @@ class SysAdminAgent(dspy.Module):
         previous_attempts: str = "None (first attempt in current window).",
     ):
         diag = self.diagnoser(
-            interface=interface,
-            state=state,
-            rx_mbps=rx_mbps,
-            tx_mbps=tx_mbps,
-            signal=signal,
+            domain="wifi",
+            target=interface,
+            metrics={
+                "interface": interface,
+                "state": state,
+                "rx_mbps": rx_mbps,
+                "tx_mbps": tx_mbps,
+                "signal": signal,
+            },
             recent_logs=recent_logs,
+            known_issues=KNOWN_WIFI_ISSUES,
         )
         if diag is None:
             raise RuntimeError("LLM returned None diagnosis")
-        if not diag.issue_detected:
-            none_decision = ActionDecision(action="none", confidence=1.0)
-            return diag, none_decision, "No issue"
-        dec, reason = self.decider(diag, previous_attempts=previous_attempts)
-        if dec is None:
-            raise RuntimeError("LLM returned None decision")
-        return diag, dec, reason
-
-
-class DomainSysAdminAgent(dspy.Module):
-    """Multi-domain DSPy agent for systemd, disk, and other plugins."""
-
-    def __init__(self):
-        super().__init__()
-        self.diagnoser = IncidentDiagnoser()
-        self.decider = ActionDecider()
-
-    def forward(
-        self,
-        domain: str,
-        target: str,
-        metrics: dict,
-        recent_logs: str,
-        known_issues: str,
-        previous_attempts: str = "None (first attempt in current window).",
-        auto_remediate_allowed: bool = True,
-    ):
-        diag = self.diagnoser(
-            domain=domain,
-            target=target,
-            metrics=metrics,
-            recent_logs=recent_logs,
-            known_issues=known_issues,
+        plan = self.policy.decide(
+            domain="wifi",
+            target=interface,
+            diagnosis=diag,
+            auto_remediate_allowed=True,
         )
-        if diag is None:
-            raise RuntimeError("LLM returned None diagnosis")
-        if not diag.issue_detected:
-            none_decision = ActionDecision(action="none", confidence=1.0)
-            return diag, none_decision, "No issue"
-        dec, reason = self.decider(
-            diag,
-            previous_attempts=previous_attempts,
-            domain=domain,
-            auto_remediate_allowed=auto_remediate_allowed,
-        )
-        if dec is None:
-            raise RuntimeError("LLM returned None decision")
-        return diag, dec, reason
+        return diag, plan.to_action_decision(), plan.reason
 
 
 def build_lm(

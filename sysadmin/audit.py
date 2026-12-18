@@ -1,10 +1,11 @@
-"""JSONL audit logger for security compliance and closed-loop telemetry."""
+"""JSONL audit logger with bounded rotation, incident correlation, and ENOSPC resilience."""
 from __future__ import annotations
 
 import contextlib
 import json
 import logging
 import os
+import socket
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -12,25 +13,76 @@ from pathlib import Path
 log = logging.getLogger(__name__)
 
 DEFAULT_PATH = "~/.local/share/sysadmin/audit.jsonl"
+DEFAULT_MAX_BYTES = 10 * 1024 * 1024  # 10 MiB per audit file
+DEFAULT_BACKUP_COUNT = 5
 MAX_STDERR_LEN = 500
 MAX_LOG_SNIPPET_LEN = 1200
 
 
 class AuditLogger:
-    def __init__(self, path: str = DEFAULT_PATH):
+    def __init__(
+        self,
+        path: str = DEFAULT_PATH,
+        *,
+        mode: str = "enforce",
+        simulated: bool = False,
+        host: str | None = None,
+        max_bytes: int = DEFAULT_MAX_BYTES,
+        backup_count: int = DEFAULT_BACKUP_COUNT,
+    ):
         self.path = Path(path).expanduser()
+        self.mode = mode
+        self.simulated = bool(simulated)
+        self.host = host or socket.gethostname()
+        self.max_bytes = max(0, int(max_bytes))
+        self.backup_count = max(0, int(backup_count))
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
         except OSError as e:
             log.warning("Unable to create audit directory %s: %s", self.path.parent, e)
 
-    def _write(self, record: dict) -> bool:
+    def _rotate_if_needed(self, incoming_bytes: int) -> None:
+        if self.max_bytes <= 0 or not self.path.exists():
+            return
+        try:
+            current_size = self.path.stat().st_size
+        except OSError:
+            return
+        if current_size + incoming_bytes <= self.max_bytes:
+            return
+
+        if self.backup_count == 0:
+            with contextlib.suppress(OSError):
+                self.path.unlink()
+            return
+
+        for idx in range(self.backup_count - 1, 0, -1):
+            src = Path(f"{self.path}.{idx}")
+            dst = Path(f"{self.path}.{idx + 1}")
+            if src.exists():
+                with contextlib.suppress(OSError):
+                    src.replace(dst)
+
+        first_backup = Path(f"{self.path}.1")
+        with contextlib.suppress(OSError):
+            self.path.replace(first_backup)
+            if os.name != "nt":
+                with contextlib.suppress(OSError):
+                    os.chmod(first_backup, 0o600)
+
+    def _write(self, record: dict, *, incident_id: str | None = None) -> bool:
         """Append a JSONL record without mutating `record` or crashing on ENOSPC/OSError."""
         payload = dict(record)
         payload["ts"] = datetime.now(UTC).isoformat()
+        payload.setdefault("host", self.host)
+        payload.setdefault("mode", self.mode)
+        payload.setdefault("simulated", self.simulated)
+        if incident_id is not None:
+            payload["incident_id"] = incident_id
         line = json.dumps(payload, ensure_ascii=False) + "\n"
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
+            self._rotate_if_needed(len(line.encode("utf-8")))
             if os.name != "nt":
                 fd = os.open(
                     str(self.path),
@@ -62,6 +114,8 @@ class AuditLogger:
         params: dict,
         cmds: Sequence[Sequence[str]] | Sequence[str],
         reason: str,
+        *,
+        incident_id: str | None = None,
     ):
         """Log intended command(s) prior to execution."""
         cmd_strings = (
@@ -78,7 +132,8 @@ class AuditLogger:
                 "cmds": cmd_strings,
                 "cmd": cmd_strings[0] if cmd_strings else "",
                 "reason": reason,
-            }
+            },
+            incident_id=incident_id,
         )
 
     def log_action(
@@ -91,6 +146,8 @@ class AuditLogger:
         domain: str | None = None,
         target: str | None = None,
         failed_step: int | None = None,
+        *,
+        incident_id: str | None = None,
     ):
         """Log execution result including truncated stderr and optional domain/target/step metadata."""
         record: dict = {
@@ -108,7 +165,7 @@ class AuditLogger:
             record["failed_step"] = failed_step
         if stderr:
             record["stderr"] = stderr[:MAX_STDERR_LEN]
-        self._write(record)
+        self._write(record, incident_id=incident_id)
 
     def log_decision(
         self,
@@ -120,6 +177,8 @@ class AuditLogger:
         previous_attempts: str = "",
         domain: str | None = None,
         target: str | None = None,
+        *,
+        incident_id: str | None = None,
     ):
         record = {
             "event": "decision",
@@ -137,7 +196,7 @@ class AuditLogger:
             record["recent_logs"] = recent_logs[:MAX_LOG_SNIPPET_LEN]
         if previous_attempts:
             record["previous_attempts"] = previous_attempts[:MAX_STDERR_LEN]
-        self._write(record)
+        self._write(record, incident_id=incident_id)
 
     def log_verification(
         self,
@@ -149,21 +208,27 @@ class AuditLogger:
         signal: int,
         ping_ok: bool,
         attempt: int = 1,
+        *,
+        incident_id: str | None = None,
+        domain: str = "wifi",
+        target: str | None = None,
     ):
         """Log closed-loop post-action verification outcome for WiFi."""
-        self._write(
-            {
-                "event": "verification",
-                "action": action,
-                "recovered": recovered,
-                "state": state,
-                "rx_mbps": rx_mbps,
-                "tx_mbps": tx_mbps,
-                "signal": signal,
-                "ping_ok": ping_ok,
-                "attempt": attempt,
-            }
-        )
+        record: dict = {
+            "event": "verification",
+            "domain": domain,
+            "action": action,
+            "recovered": recovered,
+            "state": state,
+            "rx_mbps": rx_mbps,
+            "tx_mbps": tx_mbps,
+            "signal": signal,
+            "ping_ok": ping_ok,
+            "attempt": attempt,
+        }
+        if target is not None:
+            record["target"] = target
+        self._write(record, incident_id=incident_id)
 
     def log_plugin_verification(
         self,
@@ -173,6 +238,8 @@ class AuditLogger:
         recovered: bool,
         details: dict,
         attempt: int = 1,
+        *,
+        incident_id: str | None = None,
     ):
         """Log closed-loop post-action verification outcome for any domain plugin."""
         self._write(
@@ -184,7 +251,8 @@ class AuditLogger:
                 "recovered": recovered,
                 "details": details,
                 "attempt": attempt,
-            }
+            },
+            incident_id=incident_id,
         )
 
     def log_escalation(
@@ -196,6 +264,8 @@ class AuditLogger:
         domain: str | None = None,
         webhook_notified: bool | None = None,
         desktop_notified: bool | None = None,
+        *,
+        incident_id: str | None = None,
     ):
         """Log escalation event when automated remediation is halted."""
         record: dict = {
@@ -212,8 +282,11 @@ class AuditLogger:
             record["webhook_notified"] = webhook_notified
         if desktop_notified is not None:
             record["desktop_notified"] = desktop_notified
-        self._write(record)
+        self._write(record, incident_id=incident_id)
 
-    def log_error(self, stage: str, error: str):
+    def log_error(self, stage: str, error: str, *, incident_id: str | None = None):
         """Log runtime errors without crashing the daemon."""
-        self._write({"event": "error", "stage": stage, "error": error[:MAX_STDERR_LEN]})
+        self._write(
+            {"event": "error", "stage": stage, "error": error[:MAX_STDERR_LEN]},
+            incident_id=incident_id,
+        )

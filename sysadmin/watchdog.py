@@ -1,68 +1,88 @@
 #!/usr/bin/env python3
-"""Simple network watchdog - restarts WiFi when connection is lost."""
+"""Simple fallback network watchdog - restarts WiFi when gateway ping fails."""
 from __future__ import annotations
 
-import argparse
 import logging
+import platform
 import subprocess
+import threading
 import time
+
+from .constants import DEFAULT_GATEWAY, DEFAULT_INTERFACE
+from .distro import resolve_binary
 
 log = logging.getLogger(__name__)
 
-DEFAULT_GATEWAY = "192.168.8.1"
-DEFAULT_INTERFACE = "wlP9s9"
 DEFAULT_INTERVAL = 10
 DEFAULT_FAILURES = 3
 DEFAULT_COOLDOWN = 60
 DEFAULT_POST_RESET_SLEEP = 10
+CMD_TIMEOUT_SEC = 15
 
 
-def ping(host: str, timeout: int = 2) -> bool:
-    """Return True if host is reachable."""
+def ping(host: str, iface: str | None = None, timeout: int = 2) -> bool:
+    """Return True if host is reachable (with strict subprocess timeout)."""
+    is_windows = platform.system().lower() == "windows"
+    if is_windows:
+        cmd = ["ping", "-n", "1", "-w", str(timeout * 1000), host]
+    else:
+        cmd = ["ping"]
+        if iface:
+            cmd.extend(["-I", iface])
+        cmd.extend(["-c", "1", "-W", str(timeout), host])
     try:
         subprocess.run(
-            ["ping", "-c", "1", "-W", str(timeout), host],
+            cmd,
             capture_output=True,
             check=True,
+            timeout=timeout + 3,
         )
         return True
-    except (subprocess.CalledProcessError, FileNotFoundError):
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, FileNotFoundError):
         return False
 
 
 def reset_wifi(iface: str) -> bool:
-    """Reset WiFi interface (down then up)."""
+    """Reset WiFi interface (down then up) with resolved binary paths and timeouts."""
+    sudo_bin = resolve_binary("sudo", "/usr/bin/sudo")
+    ip_bin = resolve_binary("ip", "/usr/sbin/ip")
     try:
         subprocess.run(
-            ["/usr/bin/sudo", "-n", "/usr/sbin/ip", "link", "set", iface, "down"],
+            [sudo_bin, "-n", ip_bin, "link", "set", iface, "down"],
             check=True,
+            timeout=CMD_TIMEOUT_SEC,
         )
         time.sleep(1)
         subprocess.run(
-            ["/usr/bin/sudo", "-n", "/usr/sbin/ip", "link", "set", iface, "up"],
+            [sudo_bin, "-n", ip_bin, "link", "set", iface, "up"],
             check=True,
+            timeout=CMD_TIMEOUT_SEC,
         )
         return True
-    except (subprocess.CalledProcessError, FileNotFoundError) as e:
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, FileNotFoundError) as e:
         log.error("Reset failed: %s", e)
         return False
 
 
 def run(
-    gateway: str,
-    iface: str,
-    interval: int,
-    max_failures: int,
-    cooldown: int,
-    post_reset_sleep: int,
+    gateway: str = DEFAULT_GATEWAY,
+    iface: str = DEFAULT_INTERFACE,
+    interval: int = DEFAULT_INTERVAL,
+    max_failures: int = DEFAULT_FAILURES,
+    cooldown: int = DEFAULT_COOLDOWN,
+    post_reset_sleep: int = DEFAULT_POST_RESET_SLEEP,
+    max_cycles: int = 0,
+    stop_event: threading.Event | None = None,
 ):
-    """Main watchdog loop."""
+    """Main watchdog loop (supports graceful stop_event and bounded max_cycles)."""
+    ev = stop_event or threading.Event()
     failures = 0
     last_reset = 0.0
+    cycles = 0
     log.info("Watching %s, pinging %s every %ds", iface, gateway, interval)
 
-    while True:
-        if ping(gateway):
+    while not ev.is_set():
+        if ping(gateway, iface=iface):
             if failures > 0:
                 log.info("Connection restored")
             failures = 0
@@ -76,39 +96,14 @@ def run(
                     log.warning("Connection lost, resetting %s", iface)
                     if reset_wifi(iface):
                         log.info("Reset complete")
-                        last_reset = now
+                        last_reset = time.monotonic()
                         failures = 0
-                        time.sleep(post_reset_sleep)
+                        ev.wait(timeout=post_reset_sleep)
                 else:
                     remain = int(cooldown - (now - last_reset))
                     log.info("Cooldown active, %ds remaining", remain)
 
-        time.sleep(interval)
-
-
-def main():
-    ap = argparse.ArgumentParser(description="Network watchdog")
-    ap.add_argument("--gateway", default=DEFAULT_GATEWAY)
-    ap.add_argument("--interface", default=DEFAULT_INTERFACE)
-    ap.add_argument("--interval", type=int, default=DEFAULT_INTERVAL)
-    ap.add_argument("--failures", type=int, default=DEFAULT_FAILURES)
-    ap.add_argument("--cooldown", type=int, default=DEFAULT_COOLDOWN)
-    ap.add_argument("--post-reset-sleep", type=int, default=DEFAULT_POST_RESET_SLEEP)
-    args = ap.parse_args()
-
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s: %(message)s",
-    )
-    run(
-        args.gateway,
-        args.interface,
-        args.interval,
-        args.failures,
-        args.cooldown,
-        args.post_reset_sleep,
-    )
-
-
-if __name__ == "__main__":
-    main()
+        cycles += 1
+        if max_cycles > 0 and cycles >= max_cycles:
+            break
+        ev.wait(timeout=interval)

@@ -17,7 +17,6 @@ from pydantic import ValidationError
 
 import sysadmin
 from sysadmin import cli
-from sysadmin.agent import ActionDecider
 from sysadmin.audit import AuditLogger
 from sysadmin.config import AppConfig
 from sysadmin.constants import get_automated_actions
@@ -259,11 +258,7 @@ class TestP02AutomatedActionSpace:
         auto_map = get_automated_actions(domain)
         assert "wifi_down" not in auto_map
         assert "apt_clean" not in auto_map
-
-        payload = json.loads(ActionDecider._format_allowed_actions(domain=domain, auto_remediate_allowed=True))
-        offered = {item["action"] for item in payload}
-        assert "wifi_down" not in offered
-        assert "apt_clean" not in offered
+        assert "service_reload" not in auto_map
 
     def test_wifi_plugin_excludes_wifi_down(self):
         assert "wifi_down" not in WiFiPlugin.allowed_action_names

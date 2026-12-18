@@ -1,4 +1,8 @@
-"""Export strictly verified Teacher Traces to ChatML JSONL for future Colab fine-tuning."""
+"""[EXPERIMENTAL] Export strictly verified Teacher Traces to ChatML JSONL for offline SFT distillation.
+
+Note: Production remediation routes diagnoses deterministically via `PolicyEngine` rather than a
+second LLM call. The `decide_action` ChatML records below are optional legacy distillation outputs.
+"""
 from __future__ import annotations
 
 import json
@@ -7,13 +11,17 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .agent import ActionDecider, SysAdminAgent, configure_lm
+from .agent import SysAdminAgent, configure_lm
 from .audit_dataset import audit_to_dspy_examples
-from .constants import DEFAULT_MODEL, KNOWN_WIFI_ISSUES
+from .constants import DEFAULT_MODEL, KNOWN_WIFI_ISSUES, get_automated_actions
 from .dataset import build_splits
 from .optimize import agent_metric
 
 log = logging.getLogger(__name__)
+
+EXPERIMENTAL_WARNING = (
+    "teacher_export is experimental: production serving uses DSPy IncidentDiagnoser + deterministic PolicyEngine."
+)
 
 DIAGNOSER_SYSTEM_PROMPT = (
     "You are a Linux WiFi network diagnostics specialist for MediaTek MT7925 systems. "
@@ -27,6 +35,24 @@ DECIDER_SYSTEM_PROMPT = (
     "the structured diagnosis and previous attempts. Return ONLY a valid JSON object with "
     "keys: decision (action, confidence) and reasoning."
 )
+
+
+def _automated_wifi_actions_payload() -> list[dict[str, Any]]:
+    specs = [
+        {
+            "action": name,
+            "tier": spec.get("tier", 1),
+            "desc": spec.get("desc", ""),
+        }
+        for name, spec in get_automated_actions("wifi").items()
+    ]
+    specs.extend(
+        [
+            {"action": "escalate", "tier": 4, "desc": "Halt automated remediation and alert human admin"},
+            {"action": "none", "tier": 0, "desc": "No remediation action needed"},
+        ]
+    )
+    return specs
 
 
 def _format_diagnoser_sample(
@@ -59,6 +85,7 @@ def _format_diagnoser_sample(
             "issue_type": diag_dict.get("issue_type"),
             "severity": diag_dict.get("severity"),
             "teacher_model": teacher_model,
+            "experimental": True,
         }
     return record
 
@@ -76,7 +103,7 @@ def _format_decider_sample(
         "previous_attempts": inputs.get(
             "previous_attempts", "None (first attempt in current window)."
         ),
-        "allowed_actions": json.loads(ActionDecider._format_allowed_actions()),
+        "allowed_actions": _automated_wifi_actions_payload(),
     }
     assistant_payload = {
         "decision": dec_dict,
@@ -95,6 +122,7 @@ def _format_decider_sample(
             "action": dec_dict.get("action"),
             "issue_type": diag_dict.get("issue_type"),
             "teacher_model": teacher_model,
+            "experimental": True,
         }
     return record
 
@@ -197,7 +225,8 @@ def export_teacher_traces(
     max_retries: int = 2,
     include_metadata: bool = True,
 ) -> dict[str, Any]:
-    """Generate and save verified teacher traces in ChatML JSONL format for Colab fine-tuning."""
+    """[Experimental] Generate and save verified teacher traces in ChatML JSONL format."""
+    log.warning(EXPERIMENTAL_WARNING)
     resolved_model = model or DEFAULT_MODEL
     configure_lm(model=resolved_model, env_path=env_path)
 
@@ -237,5 +266,6 @@ def export_teacher_traces(
         "output_path": str(out),
         "teacher_model": resolved_model,
         "audit_examples_added": audit_added,
+        "experimental": True,
         **stats,
     }

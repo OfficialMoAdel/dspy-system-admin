@@ -32,9 +32,8 @@ AllowedActionName = Literal[
     "nmcli_reconnect",
     "driver_reload",
     "wifi_up",
-    # Systemd
+    # Systemd (automated only; service_reload is manual CLI only)
     "service_restart",
-    "service_reload",
     # Disk (automated only; apt_clean is legacy manual CLI alias)
     "journal_vacuum",
     "pkg_cache_clean",

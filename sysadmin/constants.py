@@ -102,7 +102,7 @@ DETECTED_PKG_MANAGER = detect_package_manager()
 
 REMEDIATION_TIERS_BY_DOMAIN = {
     "wifi": list(REMEDIATION_TIERS),
-    "systemd": ["service_restart", "service_reload"],
+    "systemd": ["service_restart"],
     "disk": ["journal_vacuum", "pkg_cache_clean"],
 }
 
@@ -178,7 +178,8 @@ ALLOWED_ACTIONS = {
         "domain": "systemd",
         "tier": 2,
         "param_key": "service",
-        "desc": "Level 2: Reload configuration of a whitelisted systemd service",
+        "auto_remediate": False,
+        "desc": "Manual CLI only: Reload configuration of a whitelisted systemd service",
         "cmds": [f"{resolve_binary('systemctl', '/usr/bin/systemctl')} reload {{service}}"],
         "allowed_targets": list(DEFAULT_ALLOWED_SERVICES),
     },
@@ -189,7 +190,7 @@ ALLOWED_ACTIONS = {
         "param_key": "mount",
         "desc": "Level 1: Vacuum systemd journal logs down to 500M",
         "cmds": [f"{resolve_binary('journalctl', '/usr/bin/journalctl')} --vacuum-size=500M"],
-        "allowed_targets": ["/"],
+        "allowed_targets": ["/", "/var", "/var/log"],
     },
     "pkg_cache_clean": {
         "domain": "disk",
@@ -200,7 +201,7 @@ ALLOWED_ACTIONS = {
             f"using {DETECTED_PKG_MANAGER.label}"
         ),
         "cmds": [get_pkg_clean_command(profile=DETECTED_PKG_MANAGER)],
-        "allowed_targets": ["/"],
+        "allowed_targets": ["/", "/var", "/var/log"],
     },
     "apt_clean": {
         "domain": "disk",
@@ -209,7 +210,7 @@ ALLOWED_ACTIONS = {
         "auto_remediate": False,
         "desc": "Level 2 (legacy manual alias): Clean cached apt package archives (/var/cache/apt/archives)",
         "cmds": [f"{resolve_binary('apt-get', '/usr/bin/apt-get')} clean"],
-        "allowed_targets": ["/"],
+        "allowed_targets": ["/", "/var", "/var/log"],
     },
 }
 

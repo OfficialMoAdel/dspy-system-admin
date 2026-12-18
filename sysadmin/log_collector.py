@@ -63,7 +63,7 @@ class LogCollector:
         return matched
 
     def collect(self) -> str:
-        """Return bounded, filtered log text from journalctl and dmesg."""
+        """Return bounded, filtered log text from journalctl (NetworkManager + kernel)."""
         nm_raw = self._run_cmd(
             [
                 "journalctl",
@@ -78,16 +78,28 @@ class LogCollector:
                 "short",
             ]
         )
-        dmesg_raw = self._run_cmd(["dmesg", "-T", "--level=err,warn"])
+        kernel_raw = self._run_cmd(
+            [
+                "journalctl",
+                "-k",
+                "--since",
+                self.since,
+                "-p",
+                "err..warning",
+                "--no-pager",
+                "-o",
+                "short",
+            ]
+        )
 
         nm_lines = self._filter_lines(nm_raw)[-self.max_lines :]
-        dmesg_lines = self._filter_lines(dmesg_raw)[-self.max_lines :]
+        kernel_lines = self._filter_lines(kernel_raw)[-self.max_lines :]
 
         sections: list[str] = []
         if nm_lines:
             sections.append("[NetworkManager]\n" + "\n".join(nm_lines))
-        if dmesg_lines:
-            sections.append("[dmesg]\n" + "\n".join(dmesg_lines))
+        if kernel_lines:
+            sections.append("[kernel]\n" + "\n".join(kernel_lines))
 
         if not sections:
             return "No recent WiFi or NetworkManager errors in system logs."

@@ -15,8 +15,25 @@ from .constants import (
     DEFAULT_RX_THRESHOLD,
     DEFAULT_TX_RX_RATIO,
 )
+from .distro import resolve_binary
 
 log = logging.getLogger(__name__)
+
+DEFAULT_MIN_TX_MBPS = 50.0
+_BITRATE_RE_TEMPLATE = r"{label} bitrate:\s+([\d.]+)(?:\s*(kBit/s|MBit/s|GBit/s))?"
+
+
+def _parse_bitrate_mbps(out: str, label: str) -> float:
+    m = re.search(_BITRATE_RE_TEMPLATE.format(label=label), out, re.IGNORECASE)
+    if not m:
+        return 0.0
+    val = float(m.group(1))
+    unit = (m.group(2) or "MBit/s").lower()
+    if unit == "kbit/s":
+        return round(val / 1000.0, 4)
+    if unit == "gbit/s":
+        return round(val * 1000.0, 4)
+    return val
 
 
 @dataclass
@@ -45,11 +62,13 @@ class NetworkMonitor:
         rx_threshold: float = DEFAULT_RX_THRESHOLD,
         ratio_threshold: float = DEFAULT_TX_RX_RATIO,
         max_failures: int = DEFAULT_MAX_FAILURES,
+        min_tx_mbps: float = DEFAULT_MIN_TX_MBPS,
     ):
         self.iface = iface
         self.interval = interval
         self.rx_thresh = rx_threshold
         self.ratio_thresh = ratio_threshold
+        self.min_tx_mbps = float(min_tx_mbps)
         self.max_failures = max(1, int(max_failures))
         self._consecutive_failures = 0
         self._running = False
@@ -63,23 +82,24 @@ class NetworkMonitor:
             return "unknown"
 
     def _get_link_info(self) -> tuple[float, float, int]:
+        iw_bin = resolve_binary("iw", "/usr/sbin/iw")
         try:
             r = subprocess.run(
-                ["iw", "dev", self.iface, "link"],
+                [iw_bin, "dev", self.iface, "link"],
                 check=False,
                 capture_output=True,
                 text=True,
                 timeout=5,
             )
-            out = r.stdout
+            out = r.stdout or ""
         except Exception:
             return 0.0, 0.0, -100
-        rx = re.search(r"rx bitrate:\s+([\d.]+)", out)
-        tx = re.search(r"tx bitrate:\s+([\d.]+)", out)
+        rx = _parse_bitrate_mbps(out, "rx")
+        tx = _parse_bitrate_mbps(out, "tx")
         sig = re.search(r"signal:\s+(-?\d+)", out)
         return (
-            float(rx.group(1)) if rx else 0.0,
-            float(tx.group(1)) if tx else 0.0,
+            rx,
+            tx,
             int(sig.group(1)) if sig else -100,
         )
 
@@ -92,7 +112,10 @@ class NetworkMonitor:
         if m.state != "up":
             log.info("Anomaly detected: state=%s", m.state)
             return True
-        if m.rx_mbps < self.rx_thresh and m.tx_mbps > 0:
+        if m.rx_mbps == 0.0 and m.tx_mbps == 0.0:
+            log.info("Anomaly detected: interface up but link disconnected (0.0/0.0 Mbps)")
+            return True
+        if m.rx_mbps < self.rx_thresh and m.tx_mbps >= self.min_tx_mbps:
             ratio = m.tx_mbps / max(m.rx_mbps, 0.1)
             if ratio > self.ratio_thresh:
                 log.info("Anomaly detected: TX/RX=%.1f", ratio)

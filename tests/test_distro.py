@@ -89,7 +89,8 @@ class TestSudoersGeneration:
         )
         assert "RHEL / Rocky / Alma / Fedora (dnf)" in content
         assert "/usr/bin/systemctl restart httpd.service" in content
-        assert "/usr/bin/systemctl reload postgresql.service" in content
+        assert "/usr/bin/systemctl restart postgresql.service" in content
+        assert "/usr/bin/systemctl reload" not in content
         assert "/usr/bin/dnf clean all" in content
         assert "SYSADMIN_WIFI_L1" not in content
         assert "sysadmin-agent ALL=(root) NOPASSWD: SYSADMIN_SYSTEMD, SYSADMIN_DISK" in content

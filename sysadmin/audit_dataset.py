@@ -1,4 +1,4 @@
-"""Extract real-world DSPy training examples from closed-loop audit.jsonl logs."""
+"""Extract real-world multi-domain DSPy training examples from closed-loop audit.jsonl logs."""
 from __future__ import annotations
 
 import json
@@ -6,10 +6,16 @@ import logging
 from pathlib import Path
 from typing import Any
 
-from .constants import KNOWN_WIFI_ISSUES
+from .constants import KNOWN_DISK_ISSUES, KNOWN_SYSTEMD_ISSUES, KNOWN_WIFI_ISSUES
 from .signatures import DiagnosisResult
 
 log = logging.getLogger(__name__)
+
+KNOWN_ISSUES_BY_DOMAIN: dict[str, str] = {
+    "wifi": KNOWN_WIFI_ISSUES,
+    "systemd": KNOWN_SYSTEMD_ISSUES,
+    "disk": KNOWN_DISK_ISSUES,
+}
 
 
 def load_audit_records(audit_path: str | Path) -> list[dict[str, Any]]:
@@ -29,85 +35,168 @@ def load_audit_records(audit_path: str | Path) -> list[dict[str, Any]]:
     return records
 
 
+def _infer_domain(decision_rec: dict[str, Any], metrics: dict[str, Any]) -> str:
+    explicit = decision_rec.get("domain")
+    if explicit:
+        return str(explicit)
+    if "unit" in metrics or "active_state" in metrics:
+        return "systemd"
+    if "mount" in metrics or "space_pct" in metrics:
+        return "disk"
+    return "wifi"
+
+
+def _infer_target(decision_rec: dict[str, Any], domain: str, metrics: dict[str, Any]) -> str:
+    explicit = decision_rec.get("target")
+    if explicit:
+        return str(explicit)
+    if domain == "systemd":
+        return str(metrics.get("unit", "unknown.service"))
+    if domain == "disk":
+        return str(metrics.get("mount", "/"))
+    return str(metrics.get("interface", "unknown"))
+
+
+def _build_incident_record(
+    decision_rec: dict[str, Any],
+    *,
+    expected_action: str,
+    recovered: bool,
+) -> dict[str, Any]:
+    metrics = decision_rec.get("metrics") or {}
+    domain = _infer_domain(decision_rec, metrics)
+    target = _infer_target(decision_rec, domain, metrics)
+    recent_logs = decision_rec.get("recent_logs") or (
+        "No recent WiFi or NetworkManager errors in system logs."
+        if domain == "wifi"
+        else f"No recent logs recorded for {domain}:{target}."
+    )
+    previous_attempts = decision_rec.get(
+        "previous_attempts",
+        "None (first attempt in current window).",
+    )
+
+    if domain == "wifi" and {"interface", "state", "rx_mbps", "tx_mbps", "signal"} <= set(metrics):
+        wifi_inputs: dict[str, Any] = {
+            "interface": metrics["interface"],
+            "state": metrics["state"],
+            "rx_mbps": float(metrics["rx_mbps"]),
+            "tx_mbps": float(metrics["tx_mbps"]),
+            "signal": int(metrics["signal"]),
+            "recent_logs": recent_logs,
+            "previous_attempts": previous_attempts,
+        }
+    else:
+        wifi_inputs = {
+            "domain": domain,
+            "target": target,
+            "metrics": dict(metrics),
+            "recent_logs": recent_logs,
+            "known_issues": KNOWN_ISSUES_BY_DOMAIN.get(domain, ""),
+            "previous_attempts": previous_attempts,
+        }
+
+    return {
+        "incident_id": decision_rec.get("incident_id"),
+        "domain": domain,
+        "target": target,
+        "metrics": dict(metrics),
+        "recent_logs": recent_logs,
+        "known_issues": KNOWN_ISSUES_BY_DOMAIN.get(domain, ""),
+        "inputs": wifi_inputs,
+        "diagnosis": decision_rec.get("diag") or {},
+        "expected_action": expected_action,
+        "recovered": recovered,
+        "mode": decision_rec.get("mode", "enforce"),
+        "simulated": bool(decision_rec.get("simulated", False)),
+        "ts": decision_rec.get("ts", ""),
+    }
+
+
+def _should_skip_record(
+    rec: dict[str, Any],
+    *,
+    include_simulated: bool,
+    include_dry_run: bool,
+) -> bool:
+    if not include_simulated and bool(rec.get("simulated", False)):
+        return True
+    return not include_dry_run and rec.get("mode") == "dry_run"
+
+
 def extract_verified_incidents(
     audit_path: str | Path,
     only_recovered: bool = True,
+    *,
+    include_simulated: bool = False,
+    include_dry_run: bool = False,
 ) -> list[dict[str, Any]]:
-    """Correlate decision events with subsequent verification events from audit.jsonl.
+    """Correlate decision and verification events strictly by `incident_id` across all domains.
 
-    Returns normalized incident dicts suitable for converting to DSPy examples or exporting.
+    Falls back to sequential correlation only for legacy records that lack `incident_id`.
+    Excludes `simulated=True` and `mode="dry_run"` entries by default.
     """
     records = load_audit_records(audit_path)
     incidents: list[dict[str, Any]] = []
-    pending_decision: dict[str, Any] | None = None
+    pending_by_id: dict[str, dict[str, Any]] = {}
+    legacy_pending: dict[str, Any] | None = None
 
     for rec in records:
+        if _should_skip_record(
+            rec,
+            include_simulated=include_simulated,
+            include_dry_run=include_dry_run,
+        ):
+            continue
+
         event = rec.get("event")
+        inc_id = rec.get("incident_id")
+
         if event == "decision":
             diag = rec.get("diag") or {}
             metrics = rec.get("metrics")
             if not metrics:
-                pending_decision = None
+                if inc_id is None:
+                    legacy_pending = None
                 continue
+
             if not diag.get("issue_detected", False):
-                # Healthy decision needs no post-action verification
                 incidents.append(
-                    {
-                        "inputs": {
-                            "interface": metrics["interface"],
-                            "state": metrics["state"],
-                            "rx_mbps": float(metrics["rx_mbps"]),
-                            "tx_mbps": float(metrics["tx_mbps"]),
-                            "signal": int(metrics["signal"]),
-                            "recent_logs": rec.get(
-                                "recent_logs",
-                                "No recent WiFi or NetworkManager errors in system logs.",
-                            ),
-                            "previous_attempts": rec.get(
-                                "previous_attempts",
-                                "None (first attempt in current window).",
-                            ),
-                        },
-                        "diagnosis": diag,
-                        "expected_action": "none",
-                        "recovered": True,
-                        "ts": rec.get("ts", ""),
-                    }
+                    _build_incident_record(rec, expected_action="none", recovered=True)
                 )
-                pending_decision = None
+                if inc_id is None:
+                    legacy_pending = None
             else:
-                pending_decision = rec
-        elif event == "verification" and pending_decision is not None:
+                if inc_id is not None:
+                    pending_by_id[str(inc_id)] = rec
+                else:
+                    legacy_pending = rec
+
+        elif event == "verification":
+            matched_decision: dict[str, Any] | None = None
+            if inc_id is not None:
+                matched_decision = pending_by_id.pop(str(inc_id), None)
+            elif legacy_pending is not None:
+                matched_decision = legacy_pending
+                legacy_pending = None
+
+            if matched_decision is None:
+                continue
+
             recovered = bool(rec.get("recovered", False))
             if only_recovered and not recovered:
-                pending_decision = None
                 continue
-            metrics = pending_decision["metrics"]
+
+            expected_action = rec.get("action") or (
+                matched_decision.get("decision") or {}
+            ).get("action", "none")
             incidents.append(
-                {
-                    "inputs": {
-                        "interface": metrics["interface"],
-                        "state": metrics["state"],
-                        "rx_mbps": float(metrics["rx_mbps"]),
-                        "tx_mbps": float(metrics["tx_mbps"]),
-                        "signal": int(metrics["signal"]),
-                        "recent_logs": pending_decision.get(
-                            "recent_logs",
-                            "No recent WiFi or NetworkManager errors in system logs.",
-                        ),
-                        "previous_attempts": pending_decision.get(
-                            "previous_attempts",
-                            "None (first attempt in current window).",
-                        ),
-                    },
-                    "diagnosis": pending_decision["diag"],
-                    "expected_action": rec.get("action")
-                    or (pending_decision.get("decision") or {}).get("action", "none"),
-                    "recovered": recovered,
-                    "ts": pending_decision.get("ts", ""),
-                }
+                _build_incident_record(
+                    matched_decision,
+                    expected_action=expected_action,
+                    recovered=recovered,
+                )
             )
-            pending_decision = None
 
     return incidents
 
@@ -116,17 +205,43 @@ def audit_to_dspy_examples(
     audit_path: str | Path,
     target: str = "agent",
     only_recovered: bool = True,
+    *,
+    include_simulated: bool = False,
+    include_dry_run: bool = False,
 ):
-    """Convert correlated audit.jsonl incidents into DSPy Examples."""
+    """Convert correlated multi-domain audit.jsonl incidents into DSPy Examples."""
     import dspy
 
-    incidents = extract_verified_incidents(audit_path, only_recovered=only_recovered)
+    incidents = extract_verified_incidents(
+        audit_path,
+        only_recovered=only_recovered,
+        include_simulated=include_simulated,
+        include_dry_run=include_dry_run,
+    )
     examples = []
     for inc in incidents:
         try:
             diag_obj = DiagnosisResult(**inc["diagnosis"])
         except Exception as e:
             log.warning("Skipping invalid audit diagnosis %s: %s", inc["diagnosis"], e)
+            continue
+
+        if target == "incident":
+            examples.append(
+                dspy.Example(
+                    domain=inc["domain"],
+                    target=inc["target"],
+                    metrics=inc["metrics"],
+                    recent_logs=inc["recent_logs"],
+                    known_issues=inc["known_issues"],
+                    diagnosis=diag_obj,
+                    expected_action=inc["expected_action"],
+                ).with_inputs("domain", "target", "metrics", "recent_logs", "known_issues")
+            )
+            continue
+
+        # WiFi-shaped NetworkDiagnoser / SysAdminAgent targets skip non-WiFi records cleanly
+        if inc["domain"] != "wifi":
             continue
 
         inp = dict(inc["inputs"])
@@ -160,6 +275,7 @@ def audit_to_dspy_examples(
                     "previous_attempts",
                 )
             )
+
     return examples
 
 
@@ -167,12 +283,21 @@ def export_audit_dataset(
     audit_path: str | Path,
     output_path: str | Path,
     only_recovered: bool = True,
+    *,
+    include_simulated: bool = False,
+    include_dry_run: bool = False,
 ) -> int:
-    """Export correlated audit incidents to a clean JSONL dataset file for review or training."""
-    incidents = extract_verified_incidents(audit_path, only_recovered=only_recovered)
+    """Export verified multi-domain incidents from audit.jsonl into a clean JSONL training file."""
+    incidents = extract_verified_incidents(
+        audit_path,
+        only_recovered=only_recovered,
+        include_simulated=include_simulated,
+        include_dry_run=include_dry_run,
+    )
     out = Path(output_path).expanduser()
     out.parent.mkdir(parents=True, exist_ok=True)
     with out.open("w", encoding="utf-8") as f:
         for inc in incidents:
             f.write(json.dumps(inc, ensure_ascii=False) + "\n")
+    log.info("Exported %d audit incidents to %s", len(incidents), out)
     return len(incidents)

@@ -11,7 +11,7 @@ from dataclasses import dataclass
 
 from .audit import AuditLogger
 from .constants import ALLOWED_ACTIONS, CMD_STEP_DELAY, DEFAULT_WIFI_DRIVER
-from .distro import get_pkg_clean_command
+from .distro import get_pkg_clean_command, resolve_binary
 
 log = logging.getLogger(__name__)
 
@@ -139,10 +139,11 @@ class SecureExecutor:
             else spec["cmds"]
         )
         fmt_vars = {param_key: target, "driver": self.wifi_driver}
+        sudo_bin = resolve_binary("sudo", "/usr/bin/sudo")
         result: list[list[str]] = []
         for c in raw_cmds:
             formatted = c.format(**fmt_vars)
-            result.append(["/usr/bin/sudo", "-n", *shlex.split(formatted)])
+            result.append([sudo_bin, "-n", *shlex.split(formatted)])
         return param_key, result
 
     def _build_cmds(self, action: str, iface: str) -> list[list[str]] | None:
@@ -168,6 +169,7 @@ class SecureExecutor:
         reason: str = "",
         *,
         automated: bool | None = None,
+        incident_id: str | None = None,
     ) -> bool:
         """Execute a whitelisted action for any domain target (iface, systemd unit, or mount)."""
         spec = ALLOWED_ACTIONS.get(action, {})
@@ -183,12 +185,18 @@ class SecureExecutor:
                 stderr="not allowed",
             )
             self.audit.log_action(
-                action, False, -1, "not allowed", domain=domain, target=target
+                action,
+                False,
+                -1,
+                "not allowed",
+                domain=domain,
+                target=target,
+                incident_id=incident_id,
             )
             return False
 
         param_key, cmds = built
-        self.audit.log_intent(action, {param_key: target}, cmds, reason)
+        self.audit.log_intent(action, {param_key: target}, cmds, reason, incident_id=incident_id)
 
         if self.dry_run:
             for cmd in cmds:
@@ -197,7 +205,13 @@ class SecureExecutor:
                 action=action, success=True, rc=0, domain=domain, target=target
             )
             self.audit.log_action(
-                action, True, 0, "dry run", domain=domain, target=target
+                action,
+                True,
+                0,
+                "dry run",
+                domain=domain,
+                target=target,
+                incident_id=incident_id,
             )
             return True
 
@@ -255,6 +269,7 @@ class SecureExecutor:
                     domain=domain,
                     target=target,
                     failed_step=idx,
+                    incident_id=incident_id,
                 )
                 return False
 
@@ -266,9 +281,24 @@ class SecureExecutor:
             target=target,
             recovered_step1=recovered_step1,
         )
-        self.audit.log_action(action, True, 0, reason, domain=domain, target=target)
+        self.audit.log_action(
+            action,
+            True,
+            0,
+            reason,
+            domain=domain,
+            target=target,
+            incident_id=incident_id,
+        )
         return True
 
-    def execute(self, action: str, iface: str, reason: str = "") -> bool:
+    def execute(
+        self,
+        action: str,
+        iface: str,
+        reason: str = "",
+        *,
+        incident_id: str | None = None,
+    ) -> bool:
         """Backward-compatible WiFi execution wrapper."""
-        return self.execute_for_target(action, iface, reason)
+        return self.execute_for_target(action, iface, reason, incident_id=incident_id)

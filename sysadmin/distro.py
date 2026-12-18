@@ -258,7 +258,6 @@ def generate_sudoers(
         svc_cmds: list[str] = []
         for unit in validated_services:
             svc_cmds.append(f"{systemctl_bin} restart {unit}")
-            svc_cmds.append(f"{systemctl_bin} reload {unit}")
         lines.extend(
             [
                 "# --- Systemd Domain (Hybrid: explicit service whitelist ONLY - NEVER use wildcards) ---",

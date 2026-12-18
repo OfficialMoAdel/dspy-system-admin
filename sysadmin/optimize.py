@@ -1,26 +1,25 @@
-"""DSPy optimization (BootstrapFewShot, SIMBA, GEPA), retry-safe evaluation, and regression guard."""
+"""DSPy optimization (BootstrapFewShot, SIMBA, GEPA), retry-safe evaluation, and leak-free regression guard."""
 from __future__ import annotations
 
-import argparse
 import logging
 import time
 from pathlib import Path
 
 import dspy
 
-from .agent import NetworkDiagnoser, SysAdminAgent, build_lm, configure_lm
+from .agent import IncidentDiagnoser, NetworkDiagnoser, SysAdminAgent, build_lm, configure_lm
 from .audit_dataset import audit_to_dspy_examples
-from .constants import DEFAULT_MODEL
-from .dataset import build_splits
+from .dataset import build_three_way_splits
 
 log = logging.getLogger(__name__)
 
 DEFAULT_AGENT_ARTIFACT = "artifacts/compiled_agent.json"
 DEFAULT_DIAGNOSER_ARTIFACT = "artifacts/compiled_diagnoser.json"
+DEFAULT_INCIDENT_ARTIFACT = "artifacts/compiled_incident_diagnoser.json"
 
 
 def diagnoser_metric(example, pred, trace=None) -> float | bool:
-    """Evaluate NetworkDiagnoser output against expected DiagnosisResult."""
+    """Evaluate IncidentDiagnoser / NetworkDiagnoser output against expected DiagnosisResult."""
     diag = getattr(pred, "diagnosis", pred)
     if diag is None:
         return False if trace is not None else 0.0
@@ -91,7 +90,7 @@ def gepa_diagnoser_feedback_metric(
     pred_name: str | None = None,
     pred_trace=None,
 ):
-    """Rich textual feedback metric for dspy.GEPA on NetworkDiagnoser."""
+    """Rich textual feedback metric for dspy.GEPA on IncidentDiagnoser / NetworkDiagnoser."""
     score = float(diagnoser_metric(gold, pred, trace=None))
     diag = getattr(pred, "diagnosis", pred)
     exp = gold.diagnosis
@@ -109,19 +108,16 @@ def gepa_diagnoser_feedback_metric(
     if diag.issue_detected != exp.issue_detected:
         errors.append(
             f"issue_detected was {diag.issue_detected} but expected {exp.issue_detected}. "
-            "Do not flag healthy or idle low-RX/low-TX links as issues when TX/RX ratio is normal and logs are clean."
+            "Do not flag healthy or idle links/services/disks as issues."
         )
     if diag.issue_type != exp.issue_type:
         errors.append(
             f"issue_type was '{diag.issue_type}' but expected '{exp.issue_type}'. "
-            "Check recent_logs carefully: dmesg firmware/MCU timeout => firmware_hang; "
-            "NetworkManager dhcp4/auth failure => auth_or_dhcp_error; RX<=10 with TX>=150 => wifi_rx_degraded; "
-            "state='down' with clean logs => interface_down."
+            "Check recent_logs and metrics carefully to classify the exact domain issue_type."
         )
     if diag.severity != exp.severity:
         errors.append(
-            f"severity was '{diag.severity}' but expected '{exp.severity}'. "
-            "wifi_rx_degraded, interface_down, and firmware_hang are 'critical'; auth_or_dhcp_error is 'warning'; healthy is 'none'."
+            f"severity was '{diag.severity}' but expected '{exp.severity}'."
         )
 
     feedback = (
@@ -150,7 +146,7 @@ def gepa_agent_feedback_metric(
     if diag is None or dec is None:
         return dspy.Prediction(
             score=0.0,
-            feedback="Agent returned None for diagnosis or decision. Ensure valid Pydantic outputs for every predictor.",
+            feedback="Agent returned None for diagnosis or decision. Ensure valid Pydantic outputs.",
         )
 
     exp_diag = gold.diagnosis
@@ -178,7 +174,6 @@ def gepa_agent_feedback_metric(
             "firmware_hang -> Tier 3 'driver_reload'; healthy -> 'none'."
         )
 
-    # Tailor predictor-level feedback when GEPA passes pred_name
     if pred_name and "diagnoser" in pred_name:
         fb = (
             "Diagnoser output matched expected diagnosis."
@@ -187,9 +182,9 @@ def gepa_agent_feedback_metric(
         )
     elif pred_name and "decider" in pred_name:
         fb = (
-            "ActionDecider chose the right tiered remediation action."
+            "Policy/Decider chose the right tiered remediation action."
             if not action_errors
-            else "ActionDecider mismatch: " + " ".join(action_errors)
+            else "Policy/Decider mismatch: " + " ".join(action_errors)
         )
     else:
         all_errors = diag_errors + action_errors
@@ -262,6 +257,7 @@ def run_optimization(
     optimizer_name: str = "bootstrap",
     train_n: int = 1,
     val_n: int = 1,
+    test_n: int = 1,
     max_demos: int = 4,
     max_rounds: int = 1,
     output_path: str | None = None,
@@ -276,10 +272,15 @@ def run_optimization(
     gepa_max_metric_calls: int | None = None,
     num_threads: int = 1,
 ) -> dict:
-    """Configure LM, evaluate baseline, optimize (bootstrap/simba/gepa), guard regressions, and save."""
+    """Configure LM, optimize on train/val, and evaluate regression guard on strictly disjoint testset."""
     base_lm = configure_lm(model=model, env_path=env_path)
 
-    trainset, valset = build_splits(target=target, train_n=train_n, val_n=val_n)
+    trainset, valset, testset = build_three_way_splits(
+        target=target,
+        train_n=train_n,
+        val_n=val_n,
+        test_n=test_n,
+    )
 
     audit_added = 0
     if audit_path:
@@ -301,16 +302,21 @@ def run_optimization(
         metric_fn = diagnoser_metric
         gepa_metric_fn = gepa_diagnoser_feedback_metric
         default_out = DEFAULT_DIAGNOSER_ARTIFACT
+    elif target == "incident":
+        module = IncidentDiagnoser()
+        metric_fn = diagnoser_metric
+        gepa_metric_fn = gepa_diagnoser_feedback_metric
+        default_out = DEFAULT_INCIDENT_ARTIFACT
     else:
-        raise ValueError(f"Unsupported target: {target}. Choose 'agent' or 'diagnoser'.")
+        raise ValueError(f"Unsupported target: {target}. Choose 'agent', 'diagnoser', or 'incident'.")
 
     baseline_score = None
     if not skip_eval:
-        log.info("Evaluating uncompiled %s on %d validation examples...", target, len(valset))
+        log.info("Evaluating uncompiled %s on %d held-out test examples...", target, len(testset))
         baseline_score = evaluate_module(
-            module, valset, metric_fn, request_delay=request_delay, max_retries=eval_retries
+            module, testset, metric_fn, request_delay=request_delay, max_retries=eval_retries
         )
-        log.info("Baseline validation score: %.2f%%", baseline_score * 100)
+        log.info("Baseline held-out test score: %.2f%%", baseline_score * 100)
 
     if optimizer_name == "bootstrap":
         optimizer = dspy.BootstrapFewShot(
@@ -344,7 +350,6 @@ def run_optimization(
             "reflection_lm": refl_lm,
             "num_threads": max(1, int(num_threads)),
         }
-        # DSPy enforces setting ONLY one of max_metric_calls or auto
         if gepa_max_metric_calls is not None and gepa_max_metric_calls > 0:
             gepa_kwargs["max_metric_calls"] = int(gepa_max_metric_calls)
         else:
@@ -359,10 +364,11 @@ def run_optimization(
             ) from e
 
         log.info(
-            "Compiling %s using GEPA on %d train / %d val examples...",
+            "Compiling %s using GEPA on %d train / %d val examples (held-out test=%d)...",
             target,
             len(trainset),
             len(valset),
+            len(testset),
         )
         optimized = optimizer.compile(module, trainset=trainset, valset=valset)
     else:
@@ -372,11 +378,11 @@ def run_optimization(
 
     optimized_score = None
     if not skip_eval:
-        log.info("Evaluating compiled %s on %d validation examples...", target, len(valset))
+        log.info("Evaluating compiled %s on %d held-out test examples...", target, len(testset))
         optimized_score = evaluate_module(
-            optimized, valset, metric_fn, request_delay=request_delay, max_retries=eval_retries
+            optimized, testset, metric_fn, request_delay=request_delay, max_retries=eval_retries
         )
-        log.info("Optimized validation score: %.2f%%", optimized_score * 100)
+        log.info("Optimized held-out test score: %.2f%%", optimized_score * 100)
 
     out = Path(output_path or default_out).expanduser()
     regressed = (
@@ -388,7 +394,7 @@ def run_optimization(
     saved = False
     if regressed and not force_save:
         log.warning(
-            "Skipping save: optimized score (%.2f%%) is below baseline (%.2f%%). "
+            "Skipping save: optimized test score (%.2f%%) is below baseline (%.2f%%). "
             "Pass --force-save to save anyway.",
             optimized_score * 100,
             baseline_score * 100,
@@ -407,6 +413,7 @@ def run_optimization(
         "audit_examples_added": audit_added,
         "train_size": len(trainset),
         "val_size": len(valset),
+        "test_size": len(testset),
         "baseline_score": baseline_score,
         "optimized_score": optimized_score,
         "module": optimized,
@@ -441,65 +448,3 @@ def optimize_simba(model: str | None = None, n: int = 3, output_path: str = DEFA
         force_save=True,
     )
     return res["module"]
-
-
-def main():
-    ap = argparse.ArgumentParser(description="Optimize DSPy sysadmin modules and save artifacts")
-    ap.add_argument("--model", default=DEFAULT_MODEL)
-    ap.add_argument("--env-file", default=None)
-    ap.add_argument("--target", choices=["agent", "diagnoser"], default="agent")
-    ap.add_argument("--optimizer", choices=["bootstrap", "simba", "gepa"], default="bootstrap")
-    ap.add_argument("--train-n", type=int, default=1)
-    ap.add_argument("--val-n", type=int, default=1)
-    ap.add_argument("--max-demos", type=int, default=4)
-    ap.add_argument("--max-rounds", type=int, default=1)
-    ap.add_argument("--reflection-model", default=None, help="Optional stronger LM for GEPA reflection")
-    ap.add_argument("--gepa-budget", choices=["light", "medium", "heavy"], default="light")
-    ap.add_argument("--gepa-max-calls", type=int, default=None, help="Explicit GEPA max_metric_calls cap (overrides --gepa-budget)")
-    ap.add_argument("--num-threads", type=int, default=1)
-    ap.add_argument("--audit-dataset", default=None)
-    ap.add_argument("--output", default=None)
-    ap.add_argument("--skip-eval", action="store_true")
-    ap.add_argument("--force-save", action="store_true")
-    ap.add_argument("--request-delay", type=float, default=1.0)
-    ap.add_argument("--eval-retries", type=int, default=2)
-    ap.add_argument("-v", "--verbose", action="store_true")
-    args = ap.parse_args()
-
-    level = logging.DEBUG if args.verbose else logging.INFO
-    logging.basicConfig(level=level, format="%(asctime)s %(levelname)s: %(message)s")
-
-    res = run_optimization(
-        model=args.model,
-        target=args.target,
-        optimizer_name=args.optimizer,
-        train_n=args.train_n,
-        val_n=args.val_n,
-        max_demos=args.max_demos,
-        max_rounds=args.max_rounds,
-        output_path=args.output,
-        env_path=args.env_file,
-        audit_path=args.audit_dataset,
-        skip_eval=args.skip_eval,
-        force_save=args.force_save,
-        request_delay=args.request_delay,
-        eval_retries=args.eval_retries,
-        reflection_model=args.reflection_model,
-        gepa_budget=args.gepa_budget,
-        gepa_max_metric_calls=args.gepa_max_calls,
-        num_threads=args.num_threads,
-    )
-
-    print("\nOptimization complete:")
-    print(f"  Target:           {res['target']}")
-    print(f"  Optimizer:        {res['optimizer']}")
-    print(f"  Train / Val size: {res['train_size']} / {res['val_size']} (audit added: {res['audit_examples_added']})")
-    if res["baseline_score"] is not None:
-        print(f"  Baseline score:   {res['baseline_score'] * 100:.1f}%")
-    if res["optimized_score"] is not None:
-        print(f"  Optimized score:  {res['optimized_score'] * 100:.1f}%")
-    print(f"  Saved artifact:   {res['output_path'] if res['saved'] else 'SKIPPED (below baseline)'}")
-
-
-if __name__ == "__main__":
-    main()

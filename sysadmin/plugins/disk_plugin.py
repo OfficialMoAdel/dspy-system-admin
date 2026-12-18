@@ -16,9 +16,13 @@ from ..constants import (
     REMEDIATION_TIERS_BY_DOMAIN,
 )
 from ..distro import detect_package_manager
-from .base import DomainPlugin, IncidentEvent, PluginVerification
+from .base import DomainPlugin, HealthCandidate, IncidentEvent, PluginVerification
 
 log = logging.getLogger(__name__)
+
+SAFE_CLEANUP_MOUNTS: frozenset[str] = frozenset({"/", "/var", "/var/log"})
+TOP_INSPECTION_DIRS: tuple[str, ...] = ("/var/lib", "/var/log", "/tmp")
+MAX_TOP_DU_LINES = 12
 
 
 def parse_df_percent(df_output: str) -> float | None:
@@ -34,11 +38,29 @@ def parse_df_percent(df_output: str) -> float | None:
     return None
 
 
+def _parse_du_mb_lines(du_output: str, limit: int = MAX_TOP_DU_LINES) -> list[str]:
+    """Parse `du -x -m --max-depth=1` lines, ignore unreadable warnings, sort descending by MiB."""
+    parsed: list[tuple[int, str]] = []
+    for raw_line in du_output.splitlines():
+        line = raw_line.strip()
+        if not line or "permission denied" in line.lower():
+            continue
+        parts = line.split(None, 1)
+        if len(parts) != 2:
+            continue
+        size_token, path = parts
+        if size_token.isdigit():
+            parsed.append((int(size_token), f"{size_token}M\t{path}"))
+    parsed.sort(key=lambda item: item[0], reverse=True)
+    return [entry for _, entry in parsed[:limit]]
+
+
 class DiskPlugin(DomainPlugin):
     """Domain plugin for Linux disk space and inode monitoring.
 
     Only permits safe, bounded remediation actions (`journal_vacuum`, `pkg_cache_clean`)
-    and escalates when usage is caused by databases or user data (never `rm -rf`).
+    on `/`, `/var`, and `/var/log`, and escalates when usage is caused by databases or
+    user data (never `rm -rf`).
     """
 
     name = "disk"
@@ -114,20 +136,27 @@ class DiskPlugin(DomainPlugin):
             return -1, ""
 
     def collect_mount_metrics(self, mount: str) -> dict:
-        _, space_out = self._run_cmd(["df", "-P", mount])
-        _, inode_out = self._run_cmd(["df", "-i", mount])
-        space_pct = parse_df_percent(space_out)
-        inode_pct = parse_df_percent(inode_out)
-        return {
+        """Collect space and inode usage percentages; return explicit error instead of 0.0% on df failure."""
+        rc_s, space_out = self._run_cmd(["df", "-P", mount])
+        rc_i, inode_out = self._run_cmd(["df", "-i", mount])
+        space_pct = parse_df_percent(space_out) if rc_s == 0 else None
+        inode_pct = parse_df_percent(inode_out) if rc_i == 0 else None
+
+        metrics: dict = {
             "mount": mount,
-            "space_pct": space_pct if space_pct is not None else 0.0,
-            "inode_pct": inode_pct if inode_pct is not None else 0.0,
+            "space_pct": space_pct,
+            "inode_pct": inode_pct,
             "space_threshold": self.space_threshold,
             "inode_threshold": self.inode_threshold,
         }
+        if space_pct is None and inode_pct is None:
+            metrics["error"] = f"df_failed(space_rc={rc_s},inode_rc={rc_i})"
+        elif space_pct is None:
+            metrics["error"] = f"df_space_failed(rc={rc_s})"
+        return metrics
 
     def collect_disk_context(self, mount: str) -> str:
-        """Collect bounded read-only disk usage diagnostics (journal size + /var/log summary)."""
+        """Collect bounded read-only disk usage diagnostics (journal, pkg cache, top dirs)."""
         sections: list[str] = []
         rc_j, out_j = self._run_cmd(["journalctl", "--disk-usage"])
         if rc_j == 0 and out_j.strip():
@@ -135,20 +164,41 @@ class DiskPlugin(DomainPlugin):
 
         _, out_d = self._run_cmd(["du", "-sh", "/var/log/journal", self.pkg_manager.cache_dir])
         if out_d.strip():
-            sections.append("[du]\n" + out_d.strip())
+            clean_lines = [
+                ln.strip()
+                for ln in out_d.splitlines()
+                if ln.strip() and "permission denied" not in ln.lower()
+            ]
+            if clean_lines:
+                sections.append("[du cleanup-targets]\n" + "\n".join(clean_lines))
+
+        inspect_dirs = (
+            list(TOP_INSPECTION_DIRS)
+            if mount in SAFE_CLEANUP_MOUNTS
+            else [mount]
+        )
+        # Bounded depth-1 MiB scan; `du` may exit 1 on partial Permission denied while still printing valid stdout
+        _, out_top = self._run_cmd(
+            ["du", "-x", "-m", "--max-depth=1", *inspect_dirs],
+            timeout=5,
+        )
+        top_lines = _parse_du_mb_lines(out_top)
+        if top_lines:
+            sections.append("[top-dirs]\n" + "\n".join(top_lines))
 
         if not sections:
             return f"High disk utilization detected on mount {mount}; no detailed breakdown available."
-        return "\n".join(sections)[-self.max_log_chars :]
+        return "\n".join(sections)[: self.max_log_chars]
 
     def is_anomalous(self, metrics: dict) -> bool:
-        return (
-            float(metrics.get("space_pct", 0.0)) >= self.space_threshold
-            or float(metrics.get("inode_pct", 0.0)) >= self.inode_threshold
-        )
+        space = metrics.get("space_pct")
+        inodes = metrics.get("inode_pct")
+        if space is not None and float(space) >= self.space_threshold:
+            return True
+        return inodes is not None and float(inodes) >= self.inode_threshold
 
-    def poll(self) -> list[IncidentEvent]:
-        events: list[IncidentEvent] = []
+    def check_health(self) -> list[HealthCandidate]:
+        candidates: list[HealthCandidate] = []
 
         if self.simulate:
             sample = self._sim_samples[self._sim_index % len(self._sim_samples)]
@@ -167,41 +217,62 @@ class DiskPlugin(DomainPlugin):
                 )
             ]
         else:
-            items = [(m, self.collect_mount_metrics(m), "") for m in self.mounts]
+            items = [(m, self.collect_mount_metrics(m), None) for m in self.mounts]
 
         for mount, metrics, sim_logs in items:
+            if metrics.get("error") and metrics.get("space_pct") is None and metrics.get("inode_pct") is None:
+                log.warning("Disk collector error on %s: %s", mount, metrics["error"])
+                continue
             if self.is_anomalous(metrics):
                 count = self._failure_counts.get(mount, 0) + 1
                 self._failure_counts[mount] = count
                 log.warning(
-                    "Consecutive disk anomaly %d/%d on %s (space=%.1f%%, inodes=%.1f%%)",
+                    "Consecutive disk anomaly %d/%d on %s (space=%s%%, inodes=%s%%)",
                     count,
                     self.max_failures,
                     mount,
-                    metrics["space_pct"],
-                    metrics["inode_pct"],
+                    metrics.get("space_pct"),
+                    metrics.get("inode_pct"),
                 )
                 if count >= self.max_failures:
-                    logs = sim_logs if self.simulate else self.collect_disk_context(mount)
-                    events.append(
-                        IncidentEvent(
+                    allowed = mount in SAFE_CLEANUP_MOUNTS
+                    candidates.append(
+                        HealthCandidate(
                             domain=self.name,
                             target=mount,
                             metrics=metrics,
-                            recent_logs=logs[: self.max_log_chars],
-                            auto_remediate_allowed=(mount == "/"),
+                            auto_remediate_allowed=allowed,
                             policy_note=(
                                 ""
-                                if mount == "/"
-                                else f"Mount '{mount}' is outside safe root cleanup policy; diagnose and escalate."
+                                if allowed
+                                else f"Mount '{mount}' is outside safe cleanup policy ({sorted(SAFE_CLEANUP_MOUNTS)}); diagnose and escalate."
                             ),
+                            precollected_logs=sim_logs,
                         )
                     )
             else:
                 if self._failure_counts.pop(mount, 0) > 0:
                     log.info("Disk mount %s returned below threshold", mount)
 
-        return events
+        return candidates
+
+    def collect_context(self, candidate: HealthCandidate) -> IncidentEvent:
+        logs = (
+            candidate.precollected_logs
+            if candidate.precollected_logs is not None
+            else self.collect_disk_context(candidate.target)
+        )
+        return IncidentEvent(
+            domain=self.name,
+            target=candidate.target,
+            metrics=dict(candidate.metrics),
+            recent_logs=logs[: self.max_log_chars],
+            auto_remediate_allowed=candidate.auto_remediate_allowed,
+            policy_note=candidate.policy_note,
+        )
+
+    def poll(self) -> list[IncidentEvent]:
+        return [self.collect_context(c) for c in self.check_health()]
 
     def verify(self, target: str) -> PluginVerification:
         if self.simulate:
@@ -215,6 +286,8 @@ class DiskPlugin(DomainPlugin):
                 },
             )
         metrics = self.collect_mount_metrics(target)
+        if metrics.get("error") or metrics.get("space_pct") is None:
+            return PluginVerification(recovered=False, details=metrics)
         recovered = not self.is_anomalous(metrics)
         return PluginVerification(recovered=recovered, details=metrics)
 

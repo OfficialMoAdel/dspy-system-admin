@@ -2,12 +2,12 @@
 import json
 from unittest.mock import MagicMock
 
-from sysadmin.agent import ActionDecider
 from sysadmin.audit import AuditLogger
 from sysadmin.executor import SecureExecutor
 from sysadmin.orchestrator import MultiDomainOrchestrator
 from sysadmin.plugins import DiskPlugin, SystemdPlugin, normalize_unit_name
 from sysadmin.plugins.disk_plugin import parse_df_percent
+from sysadmin.policy import PolicyEngine
 from sysadmin.signatures import ActionDecision, DiagnosisResult
 
 
@@ -44,12 +44,17 @@ class TestSystemdHybridPlugin:
         assert by_target["sshd.service"].auto_remediate_allowed is False
         assert "NOT in allowed_services" in by_target["sshd.service"].policy_note
 
-    def test_action_decider_hides_exec_actions_when_monitor_only(self):
-        payload = json.loads(
-            ActionDecider._format_allowed_actions(domain="systemd", auto_remediate_allowed=False)
+    def test_policy_engine_escalates_when_monitor_only(self):
+        plan = PolicyEngine().decide(
+            domain="systemd",
+            target="sshd.service",
+            diagnosis=DiagnosisResult(
+                issue_detected=True, issue_type="service_crash", severity="critical"
+            ),
+            auto_remediate_allowed=False,
         )
-        names = {item["action"] for item in payload}
-        assert names == {"escalate", "none"}
+        assert plan.action == "escalate"
+        assert plan.escalate is True
 
 
 class TestDiskPlugin:
