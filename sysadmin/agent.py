@@ -18,6 +18,7 @@ from .constants import (
     KNOWN_WIFI_ISSUES,
     parse_env_file,
 )
+from .log_collector import wrap_untrusted_logs
 from .policy import PolicyEngine
 from .signatures import DiagnoseIncident, DiagnosisResult
 
@@ -96,7 +97,7 @@ class IncidentDiagnoser(dspy.Module):
             domain=domain,
             target=target,
             metrics_json=json.dumps(metrics, ensure_ascii=False),
-            recent_logs=recent_logs,
+            recent_logs=wrap_untrusted_logs(recent_logs),
             known_issues=known_issues,
         )
         if r.diagnosis is None:

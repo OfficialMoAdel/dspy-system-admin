@@ -12,8 +12,12 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-import tomllib
 from pydantic import ValidationError
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # pragma: no cover - Python 3.10 fallback
+    import tomli as tomllib  # type: ignore[no-redef]
 
 import sysadmin
 from sysadmin import cli
@@ -842,4 +846,4 @@ class TestP09ManifestsReadmeAndArtifacts:
 
         pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         version = pyproject.get("project", {}).get("version") or pyproject["tool"]["poetry"]["version"]
-        assert version == sysadmin.__version__ == "1.2.0"
+        assert version == sysadmin.__version__ == "2.0.0"

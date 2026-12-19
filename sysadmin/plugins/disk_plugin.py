@@ -16,6 +16,7 @@ from ..constants import (
     REMEDIATION_TIERS_BY_DOMAIN,
 )
 from ..distro import detect_package_manager
+from ..log_collector import sanitize_untrusted_logs
 from .base import DomainPlugin, HealthCandidate, IncidentEvent, PluginVerification
 
 log = logging.getLogger(__name__)
@@ -188,7 +189,7 @@ class DiskPlugin(DomainPlugin):
 
         if not sections:
             return f"High disk utilization detected on mount {mount}; no detailed breakdown available."
-        return "\n".join(sections)[: self.max_log_chars]
+        return sanitize_untrusted_logs("\n".join(sections), max_chars=self.max_log_chars)
 
     def is_anomalous(self, metrics: dict) -> bool:
         space = metrics.get("space_pct")
@@ -266,7 +267,7 @@ class DiskPlugin(DomainPlugin):
             domain=self.name,
             target=candidate.target,
             metrics=dict(candidate.metrics),
-            recent_logs=logs[: self.max_log_chars],
+            recent_logs=sanitize_untrusted_logs(logs, max_chars=self.max_log_chars),
             auto_remediate_allowed=candidate.auto_remediate_allowed,
             policy_note=candidate.policy_note,
         )

@@ -1,13 +1,16 @@
-"""CLI for DSPy self-healing sysadmin agent (v1.2)."""
+"""CLI for DSPy self-healing sysadmin agent (v2.0.0)."""
 from __future__ import annotations
 
 import argparse
 import contextlib
+import json
 import logging
 import signal
 import sys
 import threading
+import time
 from collections.abc import Callable
+from pathlib import Path
 
 from .config import AppConfig
 from .constants import (
@@ -19,7 +22,7 @@ from .constants import (
 log = logging.getLogger(__name__)
 
 
-VALID_DOMAINS = ("wifi", "systemd", "disk")
+VALID_DOMAINS = ("systemd", "disk", "wifi")
 
 
 def _install_signal_handlers(stop_fn: Callable[[], None]) -> dict[int, object]:
@@ -68,6 +71,8 @@ def _load_app_config(args) -> AppConfig:
         "interval": getattr(args, "interval", None),
         "model": getattr(args, "model", None),
         "audit_path": getattr(args, "audit_path", None),
+        "state_path": getattr(args, "state_path", None),
+        "forensics_dir": getattr(args, "forensics_dir", None),
         "compiled_model": getattr(args, "compiled_model", None),
         "cooldown": getattr(args, "cooldown", None),
         "max_failures": getattr(args, "max_failures", None),
@@ -76,6 +81,9 @@ def _load_app_config(args) -> AppConfig:
         "max_escalation_attempts": getattr(args, "max_escalation_attempts", None),
         "escalation_cooldown": getattr(args, "escalation_cooldown", None),
         "webhook_url": getattr(args, "webhook_url", None),
+        "llm_failure_threshold": getattr(args, "llm_failure_threshold", None),
+        "llm_alert_cooldown": getattr(args, "llm_alert_cooldown", None),
+        "deterministic_fallback": getattr(args, "deterministic_fallback", None),
     }
     try:
         return AppConfig.load(env_path=getattr(args, "env_file", None), cli_overrides=cli_overrides)
@@ -89,9 +97,11 @@ def cmd_daemon(args):
     from .agent import IncidentDiagnoser, configure_lm
     from .audit import AuditLogger
     from .executor import SecureExecutor
+    from .forensics import DEFAULT_FORENSICS_DIR, ForensicCollector
     from .orchestrator import MultiDomainOrchestrator
     from .plugins import DiskPlugin, SystemdPlugin, WiFiPlugin, normalize_unit_name
     from .policy import PolicyEngine
+    from .state import DEFAULT_STATE_PATH, StateStore
 
     cfg = _load_app_config(args)
     domains = cfg.domains
@@ -126,15 +136,25 @@ def cmd_daemon(args):
     allowed_services = [normalize_unit_name(s) for s in cfg.allowed_services]
     ignored_services = [normalize_unit_name(s) for s in cfg.ignored_services]
 
-    audit_mode = "dry_run" if args.dry_run else "enforce"
+    is_shadow = bool(getattr(args, "shadow", False))
+    is_dry_run = bool(getattr(args, "dry_run", False))
+    is_simulate = bool(getattr(args, "simulate", False))
+
+    if is_shadow:
+        audit_mode = "shadow"
+    elif is_dry_run:
+        audit_mode = "dry_run"
+    else:
+        audit_mode = "enforce"
+
     audit = (
-        AuditLogger(cfg.audit_path, mode=audit_mode, simulated=bool(args.simulate))
+        AuditLogger(cfg.audit_path, mode=audit_mode, simulated=is_simulate)
         if cfg.audit_path
-        else AuditLogger(mode=audit_mode, simulated=bool(args.simulate))
+        else AuditLogger(mode=audit_mode, simulated=is_simulate)
     )
     executor = SecureExecutor(
         audit,
-        dry_run=args.dry_run,
+        dry_run=is_dry_run or is_shadow,
         allowed_services=allowed_services,
         allowed_interfaces=cfg.allowed_interfaces,
         wifi_driver=cfg.wifi_driver,
@@ -149,7 +169,7 @@ def cmd_daemon(args):
                 iface=cfg.wifi_interface,
                 gateway=cfg.gateway,
                 max_failures=cfg.max_failures,
-                simulate=args.simulate,
+                simulate=is_simulate,
             )
         )
     if "systemd" in domains:
@@ -158,7 +178,7 @@ def cmd_daemon(args):
                 allowed_services=allowed_services,
                 ignored_units=ignored_services,
                 max_failures=cfg.max_failures,
-                simulate=args.simulate,
+                simulate=is_simulate,
             )
         )
     if "disk" in domains:
@@ -168,9 +188,26 @@ def cmd_daemon(args):
                 space_threshold=cfg.disk_space_threshold,
                 inode_threshold=cfg.disk_inode_threshold,
                 max_failures=cfg.max_failures,
-                simulate=args.simulate,
+                simulate=is_simulate,
                 pkg_manager=cfg.pkg_manager,
             )
+        )
+
+    state_store = None
+    if not getattr(args, "no_state", False):
+        resolved_state_path = cfg.state_path
+        if not resolved_state_path and cfg.audit_path:
+            resolved_state_path = str(Path(cfg.audit_path).expanduser().parent / "state.json")
+        state_store = StateStore(resolved_state_path or DEFAULT_STATE_PATH)
+
+    forensics = None
+    if not getattr(args, "no_forensics", False) and not is_shadow:
+        resolved_forensics_dir = cfg.forensics_dir
+        if not resolved_forensics_dir and cfg.audit_path:
+            resolved_forensics_dir = str(Path(cfg.audit_path).expanduser().parent / "forensics")
+        forensics = ForensicCollector(
+            output_dir=resolved_forensics_dir or DEFAULT_FORENSICS_DIR,
+            simulate=is_simulate,
         )
 
     diagnoser = IncidentDiagnoser(compiled_path=cfg.compiled_agent_path or None)
@@ -187,8 +224,15 @@ def cmd_daemon(args):
         max_escalation_attempts=cfg.max_escalation_attempts,
         escalation_cooldown=cfg.escalation_cooldown,
         webhook_url=cfg.escalation_webhook_url,
-        skip_verify=args.skip_verify,
-        dry_run=args.dry_run,
+        skip_verify=bool(getattr(args, "skip_verify", False)),
+        dry_run=is_dry_run,
+        shadow=is_shadow,
+        state_store=state_store,
+        halt_until_ack=True,
+        forensics=forensics,
+        llm_failure_threshold=cfg.llm_failure_threshold,
+        llm_alert_cooldown=cfg.llm_alert_cooldown,
+        deterministic_fallback=cfg.deterministic_fallback,
     )
     prev_handlers = _install_signal_handlers(orch.stop)
     try:
@@ -198,6 +242,162 @@ def cmd_daemon(args):
         orch.stop()
     finally:
         _restore_signal_handlers(prev_handlers)
+
+
+def cmd_status(args):
+    """Display active plugins, cooldowns, active escalation halts, and recent incidents."""
+    from .audit import DEFAULT_PATH as DEFAULT_AUDIT_PATH
+    from .state import DEFAULT_STATE_PATH, StateStore
+
+    cfg = _load_app_config(args)
+    state_path = cfg.state_path or DEFAULT_STATE_PATH
+    audit_path = Path(cfg.audit_path or DEFAULT_AUDIT_PATH).expanduser()
+    store = StateStore(state_path)
+    state = store.load()
+    now = time.time()
+
+    targets = state.get("targets") or {}
+    active_halts: list[dict] = []
+    active_cooldowns: list[dict] = []
+
+    for key, entry in sorted(targets.items()):
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("halted"):
+            halted_at = float(entry.get("halted_at") or 0.0)
+            elapsed = max(0, int(now - halted_at)) if halted_at > 0 else 0
+            active_halts.append(
+                {
+                    "target": key,
+                    "reason": entry.get("halt_reason", ""),
+                    "elapsed_sec": elapsed,
+                    "attempts": len(entry.get("attempts") or []),
+                    "reminders": int(entry.get("reminder_count") or 0),
+                }
+            )
+        last_ts = float(entry.get("last_action_ts") or 0.0)
+        if last_ts > 0.0 and (now - last_ts) < cfg.cooldown:
+            active_cooldowns.append(
+                {
+                    "target": key,
+                    "remaining_sec": int(cfg.cooldown - (now - last_ts)),
+                }
+            )
+
+    recent_incidents: list[dict] = []
+    limit = max(1, int(getattr(args, "limit", 5)))
+    if audit_path.is_file():
+        lines = [ln.strip() for ln in audit_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        for raw in reversed(lines):
+            try:
+                rec = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            if rec.get("event") in ("decision", "escalation", "shadow_action", "llm_unavailable"):
+                recent_incidents.append(rec)
+                if len(recent_incidents) >= limit:
+                    break
+        recent_incidents.reverse()
+
+    summary = {
+        "state_path": str(store.path),
+        "audit_path": str(audit_path),
+        "updated_at": state.get("updated_at"),
+        "mode": state.get("mode", "enforce"),
+        "active_plugins": state.get("active_plugins") or cfg.domains,
+        "active_halts": active_halts,
+        "active_cooldowns": active_cooldowns,
+        "recent_incidents": recent_incidents,
+    }
+
+    if getattr(args, "json", False):
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+        return
+
+    print("SysAdmin Agent Status:")
+    print(f"  State file:      {summary['state_path']}")
+    print(f"  Last updated:    {summary['updated_at'] or 'never'}")
+    print(f"  Mode:            {summary['mode']}")
+    print(f"  Active plugins:  {', '.join(summary['active_plugins']) or 'none'}")
+
+    print(f"\nActive Escalation Halts ({len(active_halts)}):")
+    if not active_halts:
+        print("  None")
+    else:
+        for h in active_halts:
+            print(
+                f"  - {h['target']} (halted {h['elapsed_sec']}s ago, attempts={h['attempts']}, "
+                f"reminders={h['reminders']}): {h['reason']}"
+            )
+            print(f"    Clear with: sysadmin ack {h['target']}")
+
+    print(f"\nActive Cooldowns ({len(active_cooldowns)}):")
+    if not active_cooldowns:
+        print("  None")
+    else:
+        for c in active_cooldowns:
+            print(f"  - {c['target']}: {c['remaining_sec']}s remaining")
+
+    print(f"\nRecent Incidents (last {len(recent_incidents)}):")
+    if not recent_incidents:
+        print("  None")
+    else:
+        for rec in recent_incidents:
+            ev = rec.get("event")
+            dom = rec.get("domain", "?")
+            tgt = rec.get("target") or rec.get("interface") or "?"
+            ts = rec.get("ts", "")
+            detail = rec.get("would_execute") or rec.get("reason") or (rec.get("decision") or {}).get("action", "")
+            print(f"  - [{ts}] {ev} {dom}:{tgt} -> {detail}")
+
+
+def cmd_ack(args):
+    """Acknowledge and clear an active escalation halt (`<domain>:<target>` or `all`)."""
+    from .state import DEFAULT_STATE_PATH, StateStore
+
+    cfg = _load_app_config(args)
+    store = StateStore(cfg.state_path or DEFAULT_STATE_PATH)
+    try:
+        ok, message = store.ack(args.target)
+    except ValueError as e:
+        log.error("%s", e)
+        sys.exit(2)
+
+    print(message)
+    sys.exit(0 if ok else 1)
+
+
+def cmd_report(args):
+    """Summarize decisions, shadow would-have-executed actions, and escalations from audit.jsonl."""
+    from .audit import DEFAULT_PATH as DEFAULT_AUDIT_PATH
+    from .report import format_report, generate_report
+
+    cfg = _load_app_config(args)
+    audit_path = args.audit_path or cfg.audit_path or DEFAULT_AUDIT_PATH
+    summary = generate_report(
+        audit_path=audit_path,
+        days=args.days,
+        mode=args.mode,
+        domain=args.domain,
+        include_simulated=not args.exclude_simulated,
+    )
+    if args.json:
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+    else:
+        print(format_report(summary))
+
+
+def cmd_doctor(args):
+    """Run read-only preflight checks and exit non-zero on any [FAIL]."""
+    from .doctor import format_doctor_report, has_failures, run_doctor
+
+    cfg = _load_app_config(args)
+    results = run_doctor(cfg, service_user=args.user)
+    if args.json:
+        print(json.dumps([r.to_dict() for r in results], ensure_ascii=False, indent=2))
+    else:
+        print(format_doctor_report(results))
+    sys.exit(1 if has_failures(results) else 0)
 
 
 def cmd_action(args):
@@ -250,13 +450,11 @@ def cmd_list_actions(args):
 
 
 def cmd_generate_sudoers(args):
-    from pathlib import Path
-
     from .distro import generate_sudoers
     from .plugins import normalize_unit_name
 
     cfg = _load_app_config(args)
-    domains = cfg.domains if getattr(args, "domains", None) is not None else list(VALID_DOMAINS)
+    domains = cfg.domains if getattr(args, "domains", None) is not None else ["systemd", "disk"]
     if not domains:
         log.error("At least one domain must be specified. Valid: %s", VALID_DOMAINS)
         sys.exit(2)
@@ -383,8 +581,8 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     # daemon (defaults are None for env-backed fields so AppConfig resolves CLI > OS env > --env-file > defaults)
-    p = sub.add_parser("daemon", help="Run DSPy self-healing monitor daemon (wifi, systemd, disk)")
-    p.add_argument("--domains", default=None, help="Comma-separated plugins to enable: wifi,systemd,disk")
+    p = sub.add_parser("daemon", help="Run DSPy self-healing monitor daemon (default: systemd,disk; opt-in: wifi)")
+    p.add_argument("--domains", default=None, help="Comma-separated plugins to enable: systemd,disk,wifi")
     p.add_argument("--allowed-services", default=None, help="Comma-separated systemd services allowed for auto-remediation")
     p.add_argument("--ignored-services", default=None, help="Comma-separated systemd units to ignore")
     p.add_argument("--disk-mounts", default=None, help="Comma-separated disk mounts to monitor")
@@ -404,6 +602,10 @@ def main():
     p.add_argument("--model", default=None)
     p.add_argument("--env-file", default=None)
     p.add_argument("--audit-path", default=None)
+    p.add_argument("--state-path", default=None, help="Path to persistent state.json")
+    p.add_argument("--no-state", action="store_true", help="Disable state.json persistence")
+    p.add_argument("--forensics-dir", default=None, help="Directory for pre-action forensic snapshots")
+    p.add_argument("--no-forensics", action="store_true", help="Disable pre-action forensic snapshots")
     p.add_argument("--compiled-model", default=None)
     p.add_argument("--cooldown", type=float, default=None)
     p.add_argument("--max-failures", type=int, default=None)
@@ -412,11 +614,57 @@ def main():
     p.add_argument("--max-escalation-attempts", type=int, default=None)
     p.add_argument("--escalation-cooldown", type=float, default=None)
     p.add_argument("--webhook-url", default=None)
+    p.add_argument("--llm-failure-threshold", type=int, default=None)
+    p.add_argument("--llm-alert-cooldown", type=float, default=None)
+    p.add_argument(
+        "--deterministic-fallback",
+        action="store_true",
+        default=None,
+        help="Opt-in: allow safe deterministic fallback remediation when LLM is unreachable",
+    )
     p.add_argument("--skip-verify", action="store_true")
+    p.add_argument("--shadow", action="store_true", help="Shadow mode: collect & diagnose real telemetry without running sudo")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--simulate", action="store_true")
     p.add_argument("--max-cycles", type=int, default=0)
     p.set_defaults(func=cmd_daemon)
+
+    # status
+    p = sub.add_parser("status", help="Show active plugins, cooldowns, active halts, and recent incidents")
+    p.add_argument("--env-file", default=None)
+    p.add_argument("--state-path", default=None)
+    p.add_argument("--audit-path", default=None)
+    p.add_argument("--limit", type=int, default=5, help="Recent incidents to display")
+    p.add_argument("--json", action="store_true", help="Emit JSON output")
+    p.set_defaults(func=cmd_status)
+
+    # ack
+    p = sub.add_parser("ack", help="Acknowledge and clear an active escalation halt (<domain>:<target> or all)")
+    p.add_argument("target", help="Target key '<domain>:<target>' (e.g. systemd:nginx.service, disk:/, wifi:wlP9s9) or 'all'")
+    p.add_argument("--env-file", default=None)
+    p.add_argument("--state-path", default=None)
+    p.set_defaults(func=cmd_ack)
+
+    # report
+    p = sub.add_parser("report", help="Summarize diagnoses, shadow would-have-run actions, and escalations from audit.jsonl")
+    p.add_argument("--audit-path", default=None)
+    p.add_argument("--env-file", default=None)
+    p.add_argument("--days", type=float, default=7.0, help="Rolling lookback window in days (0 = all time)")
+    p.add_argument("--mode", choices=["shadow", "enforce", "dry_run"], default=None)
+    p.add_argument("--domain", choices=["systemd", "disk", "wifi"], default=None)
+    p.add_argument("--exclude-simulated", action="store_true")
+    p.add_argument("--json", action="store_true", help="Emit JSON output")
+    p.set_defaults(func=cmd_report)
+
+    # doctor
+    p = sub.add_parser("doctor", help="Run read-only preflight host diagnostics with exact fix commands")
+    p.add_argument("--env-file", default=None)
+    p.add_argument("--domains", default=None)
+    p.add_argument("--allowed-services", default=None)
+    p.add_argument("--pkg-manager", choices=["apt", "dnf", "yum", "zypper", "pacman"], default=None)
+    p.add_argument("--user", default=None, help="Linux service user to check (defaults to current user)")
+    p.add_argument("--json", action="store_true", help="Emit JSON output")
+    p.set_defaults(func=cmd_doctor)
 
     # action
     p = sub.add_parser("action", help="Run specific whitelisted action")
@@ -449,7 +697,7 @@ def main():
     p.add_argument("--interface", default=None, help="Allowed WiFi interface")
     p.add_argument("--wifi-driver", default=None, help="WiFi kernel driver name (default: mt7925e)")
     p.add_argument("--allowed-services", default=None, help="Comma-separated systemd services whitelist")
-    p.add_argument("--domains", default="wifi,systemd,disk", help="Comma-separated domains to include")
+    p.add_argument("--domains", default="systemd,disk", help="Comma-separated domains to include (default: systemd,disk)")
     p.add_argument(
         "--pkg-manager",
         choices=["apt", "dnf", "yum", "zypper", "pacman"],
@@ -474,7 +722,7 @@ def main():
     p = sub.add_parser("optimize", help="Optimize DSPy diagnoser/agent (bootstrap/simba/gepa) and save compiled JSON")
     p.add_argument("--model", default=None)
     p.add_argument("--env-file", default=None)
-    p.add_argument("--target", choices=["agent", "diagnoser", "incident"], default="diagnoser")
+    p.add_argument("--target", choices=["agent", "diagnoser", "incident"], default="incident")
     p.add_argument("--optimizer", choices=["bootstrap", "simba", "gepa"], default="bootstrap")
     p.add_argument("--train-n", type=int, default=1)
     p.add_argument("--val-n", type=int, default=1)

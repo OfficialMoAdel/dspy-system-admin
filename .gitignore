@@ -22,5 +22,6 @@ test_audit_v3.jsonl
 test_audit*.jsonl
 artifacts/*.json
 artifacts/*.jsonl
-PLAN.md
+artifacts/forensics/
+state.json
 PLAN.md

@@ -7,7 +7,7 @@ import logging
 import os
 import socket
 from collections.abc import Sequence
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 log = logging.getLogger(__name__)
@@ -73,7 +73,7 @@ class AuditLogger:
     def _write(self, record: dict, *, incident_id: str | None = None) -> bool:
         """Append a JSONL record without mutating `record` or crashing on ENOSPC/OSError."""
         payload = dict(record)
-        payload["ts"] = datetime.now(UTC).isoformat()
+        payload["ts"] = datetime.now(timezone.utc).isoformat()
         payload.setdefault("host", self.host)
         payload.setdefault("mode", self.mode)
         payload.setdefault("simulated", self.simulated)
@@ -288,5 +288,93 @@ class AuditLogger:
         """Log runtime errors without crashing the daemon."""
         self._write(
             {"event": "error", "stage": stage, "error": error[:MAX_STDERR_LEN]},
+            incident_id=incident_id,
+        )
+
+    def log_shadow_action(
+        self,
+        domain: str,
+        target: str,
+        action: str,
+        reason: str,
+        *,
+        incident_id: str | None = None,
+    ):
+        """Log what action would have been executed in --shadow mode without calling sudo."""
+        self._write(
+            {
+                "event": "shadow_action",
+                "mode": "shadow",
+                "domain": domain,
+                "target": target,
+                "action": action,
+                "would_execute": action,
+                "message": f"would have executed {action} on {domain}:{target}",
+                "reason": reason[:MAX_STDERR_LEN],
+            },
+            incident_id=incident_id,
+        )
+
+    def log_llm_unavailable(
+        self,
+        domain: str,
+        target: str,
+        consecutive_failures: int,
+        error: str,
+        notified: bool,
+        *,
+        fallback_action: str | None = None,
+        incident_id: str | None = None,
+    ):
+        """Log rate-limited LLM unavailability alert (e.g. Ollama down / OOM / timeout)."""
+        record: dict = {
+            "event": "llm_unavailable",
+            "domain": domain,
+            "target": target,
+            "consecutive_failures": int(consecutive_failures),
+            "error": error[:MAX_STDERR_LEN],
+            "notified": bool(notified),
+        }
+        if fallback_action is not None:
+            record["fallback_action"] = fallback_action
+        self._write(record, incident_id=incident_id)
+
+    def log_forensic_snapshot(
+        self,
+        domain: str,
+        target: str,
+        action: str,
+        snapshot_path: str,
+        *,
+        incident_id: str | None = None,
+    ):
+        """Link a captured pre-action forensic snapshot to an incident_id."""
+        self._write(
+            {
+                "event": "forensic_snapshot",
+                "domain": domain,
+                "target": target,
+                "action": action,
+                "snapshot_path": snapshot_path,
+            },
+            incident_id=incident_id,
+        )
+
+    def log_halt_cleared(
+        self,
+        domain: str,
+        target: str,
+        reason: str,
+        *,
+        incident_id: str | None = None,
+    ):
+        """Log automatic or manual clearing of an escalation halt."""
+        self._write(
+            {
+                "event": "halt_cleared",
+                "domain": domain,
+                "target": target,
+                "reason": reason[:MAX_STDERR_LEN],
+            },
             incident_id=incident_id,
         )

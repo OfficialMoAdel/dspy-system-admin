@@ -14,11 +14,14 @@ from .constants import (
     DEFAULT_DISK_INODE_THRESHOLD,
     DEFAULT_DISK_MOUNTS,
     DEFAULT_DISK_SPACE_THRESHOLD,
+    DEFAULT_DOMAINS,
     DEFAULT_ESCALATION_COOLDOWN,
     DEFAULT_ESCALATION_WINDOW,
     DEFAULT_GATEWAY,
     DEFAULT_IGNORED_SERVICES,
     DEFAULT_INTERFACE,
+    DEFAULT_LLM_ALERT_COOLDOWN,
+    DEFAULT_LLM_FAILURE_THRESHOLD,
     DEFAULT_MAX_ESCALATION_ATTEMPTS,
     DEFAULT_MAX_FAILURES,
     DEFAULT_MAX_TOKENS,
@@ -61,6 +64,19 @@ def _parse_csv_list(raw: str | list[str] | tuple[str, ...] | None, default: list
     return [item.strip() for item in raw.split(",") if item.strip()]
 
 
+def _parse_bool(raw: str | bool | None, default: bool = False) -> bool:
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return raw
+    s = str(raw).strip().lower()
+    if s in ("1", "true", "yes", "on"):
+        return True
+    if s in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
 class AppConfig(BaseModel):
     """Runtime configuration resolved after CLI parsing with zero import-time side effects."""
 
@@ -75,8 +91,8 @@ class AppConfig(BaseModel):
     ollama_host: str = DEFAULT_OLLAMA_HOST
     compiled_agent_path: str = ""
 
-    # Domains & targets
-    domains: list[str] = Field(default_factory=lambda: ["wifi"])
+    # Domains & targets (v2.0.0 server-first default: systemd + disk; wifi is opt-in)
+    domains: list[str] = Field(default_factory=lambda: list(DEFAULT_DOMAINS))
     wifi_interface: str = DEFAULT_INTERFACE
     allowed_interfaces: list[str] = Field(default_factory=lambda: [DEFAULT_INTERFACE])
     wifi_driver: str = DEFAULT_WIFI_DRIVER
@@ -98,6 +114,11 @@ class AppConfig(BaseModel):
     escalation_cooldown: float = DEFAULT_ESCALATION_COOLDOWN
     escalation_webhook_url: str = ""
     audit_path: str | None = None
+    state_path: str | None = None
+    forensics_dir: str | None = None
+    llm_failure_threshold: int = DEFAULT_LLM_FAILURE_THRESHOLD
+    llm_alert_cooldown: float = DEFAULT_LLM_ALERT_COOLDOWN
+    deterministic_fallback: bool = False
     env_file_path: str | None = None
 
     @classmethod
@@ -175,7 +196,11 @@ class AppConfig(BaseModel):
             domains = _parse_csv_list(domains_raw, [])
         else:
             env_domains = get_env_raw("SYSADMIN_DOMAINS")
-            domains = _parse_csv_list(env_domains, ["wifi"]) if env_domains is not None else ["wifi"]
+            domains = (
+                _parse_csv_list(env_domains, list(DEFAULT_DOMAINS))
+                if env_domains is not None
+                else list(DEFAULT_DOMAINS)
+            )
 
         wifi_interface = pick_str("interface", "SYSADMIN_WIFI_INTERFACE", DEFAULT_INTERFACE)
         allowed_interfaces_cli = cli.get("allowed_interfaces")
@@ -239,5 +264,23 @@ class AppConfig(BaseModel):
             ),
             escalation_webhook_url=pick_str("webhook_url", "ESCALATION_WEBHOOK_URL", ""),
             audit_path=pick_opt_str("audit_path", "SYSADMIN_AUDIT_PATH"),
+            state_path=pick_opt_str("state_path", "SYSADMIN_STATE_PATH"),
+            forensics_dir=pick_opt_str("forensics_dir", "SYSADMIN_FORENSICS_DIR"),
+            llm_failure_threshold=pick_int(
+                "llm_failure_threshold",
+                "SYSADMIN_LLM_FAILURE_THRESHOLD",
+                DEFAULT_LLM_FAILURE_THRESHOLD,
+            ),
+            llm_alert_cooldown=pick_float(
+                "llm_alert_cooldown",
+                "SYSADMIN_LLM_ALERT_COOLDOWN",
+                DEFAULT_LLM_ALERT_COOLDOWN,
+            ),
+            deterministic_fallback=_parse_bool(
+                cli.get("deterministic_fallback")
+                if cli.get("deterministic_fallback") is not None
+                else get_env_raw("SYSADMIN_DETERMINISTIC_FALLBACK"),
+                False,
+            ),
             env_file_path=str(resolved_env_path) if resolved_env_path is not None else None,
         )

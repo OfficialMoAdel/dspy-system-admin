@@ -118,10 +118,13 @@ def _should_skip_record(
     *,
     include_simulated: bool,
     include_dry_run: bool,
+    include_shadow: bool = False,
 ) -> bool:
     if not include_simulated and bool(rec.get("simulated", False)):
         return True
-    return not include_dry_run and rec.get("mode") == "dry_run"
+    if not include_dry_run and rec.get("mode") == "dry_run":
+        return True
+    return not include_shadow and rec.get("mode") == "shadow"
 
 
 def extract_verified_incidents(

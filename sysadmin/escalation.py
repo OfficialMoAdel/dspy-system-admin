@@ -1,4 +1,4 @@
-"""Tiered remediation tracker and escalation notifier."""
+"""Tiered remediation tracker, persistent halt state, and escalation notifier."""
 from __future__ import annotations
 
 import json
@@ -8,6 +8,7 @@ import time
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
+from typing import Any
 
 from .constants import (
     DEFAULT_ESCALATION_COOLDOWN,
@@ -19,6 +20,8 @@ from .constants import (
 
 log = logging.getLogger(__name__)
 
+MAX_REMINDER_INTERVAL = 86400.0  # Cap exponential reminder backoff at 24h
+
 
 @dataclass
 class AttemptRecord:
@@ -27,6 +30,25 @@ class AttemptRecord:
     executed: bool
     recovered: bool
     permission_error: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ts": float(self.ts),
+            "action": self.action,
+            "executed": bool(self.executed),
+            "recovered": bool(self.recovered),
+            "permission_error": bool(self.permission_error),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> AttemptRecord:
+        return cls(
+            ts=float(data.get("ts", 0.0)),
+            action=str(data.get("action", "none")),
+            executed=bool(data.get("executed", False)),
+            recovered=bool(data.get("recovered", False)),
+            permission_error=bool(data.get("permission_error", False)),
+        )
 
 
 @dataclass
@@ -37,7 +59,12 @@ class AlertResult:
 
 
 class RemediationTracker:
-    """Tracks recent remediation attempts within a rolling window and enforces escalation."""
+    """Tracks recent remediation attempts within a rolling window and enforces escalation.
+
+    When `halt_until_ack=True`, escalation halts persist past `escalation_cooldown` until
+    either a healthy observation or an explicit `sysadmin ack` clears the halt (stopping
+    30-minute infinite restart/page loops while allowing optional exponential reminder backoff).
+    """
 
     def __init__(
         self,
@@ -45,15 +72,21 @@ class RemediationTracker:
         max_attempts: int = DEFAULT_MAX_ESCALATION_ATTEMPTS,
         escalation_cooldown: float = DEFAULT_ESCALATION_COOLDOWN,
         tiers: list[str] | None = None,
+        halt_until_ack: bool = False,
     ):
         self.window_seconds = max(1.0, float(window_seconds))
         self.max_attempts = max(1, int(max_attempts))
         self.escalation_cooldown = max(1.0, float(escalation_cooldown))
         self.tiers = list(tiers) if tiers is not None else list(REMEDIATION_TIERS)
+        self.halt_until_ack = bool(halt_until_ack)
         self._attempts: list[AttemptRecord] = []
         self._escalated_until: float = 0.0
+        self._halted: bool = False
+        self._halt_reason: str = ""
+        self._halted_at: float = 0.0
+        self._reminder_count: int = 0
 
-    def _prune(self, now: float):
+    def _prune(self, now: float) -> None:
         cutoff = now - self.window_seconds
         self._attempts = [a for a in self._attempts if a.ts >= cutoff]
 
@@ -65,12 +98,11 @@ class RemediationTracker:
         now: float | None = None,
         *,
         permission_error: bool = False,
-    ):
-        ts = time.monotonic() if now is None else now
+    ) -> None:
+        ts = time.time() if now is None else now
         self._prune(ts)
         if recovered:
-            self._attempts.clear()
-            self._escalated_until = 0.0
+            self.clear_halt()
             return
         self._attempts.append(
             AttemptRecord(
@@ -83,21 +115,69 @@ class RemediationTracker:
         )
 
     def failed_attempts(self, now: float | None = None) -> list[AttemptRecord]:
-        ts = time.monotonic() if now is None else now
+        ts = time.time() if now is None else now
         self._prune(ts)
         return [a for a in self._attempts if not a.recovered]
 
+    @property
+    def halted(self) -> bool:
+        return self._halted
+
+    @property
+    def halt_reason(self) -> str:
+        return self._halt_reason
+
+    @property
+    def halted_at(self) -> float:
+        return self._halted_at
+
+    @property
+    def reminder_count(self) -> int:
+        return self._reminder_count
+
     def is_escalated(self, now: float | None = None) -> bool:
-        ts = time.monotonic() if now is None else now
+        ts = time.time() if now is None else now
+        if self.halt_until_ack and self._halted:
+            return True
         return self._escalated_until > ts
 
     def escalation_remaining(self, now: float | None = None) -> int:
-        ts = time.monotonic() if now is None else now
+        ts = time.time() if now is None else now
         return max(0, int(self._escalated_until - ts))
 
-    def mark_escalated(self, now: float | None = None):
-        ts = time.monotonic() if now is None else now
+    def mark_escalated(self, now: float | None = None, reason: str = "") -> None:
+        ts = time.time() if now is None else now
         self._escalated_until = ts + self.escalation_cooldown
+        if self.halt_until_ack:
+            self._halted = True
+            self._halt_reason = reason or self._halt_reason
+            if self._halted_at <= 0.0:
+                self._halted_at = ts
+            self._reminder_count = 0
+
+    def should_remind(self, now: float | None = None) -> bool:
+        """Return True if a halted target is due for an exponential-backoff reminder alert."""
+        if not (self.halt_until_ack and self._halted and self._escalated_until > 0.0):
+            return False
+        ts = time.time() if now is None else now
+        return ts >= self._escalated_until
+
+    def record_reminder(self, now: float | None = None) -> float:
+        """Advance next reminder timestamp using exponential backoff without re-executing actions."""
+        ts = time.time() if now is None else now
+        self._reminder_count += 1
+        backoff = min(self.escalation_cooldown * (2 ** self._reminder_count), MAX_REMINDER_INTERVAL)
+        self._escalated_until = ts + backoff
+        return backoff
+
+    def clear_halt(self) -> None:
+        """Clear escalation halt, reminder state, and failed attempt history."""
+        self._attempts.clear()
+        self._escalated_until = 0.0
+        self._halted = False
+        self._halt_reason = ""
+        self._halted_at = 0.0
+        self._reminder_count = 0
 
     def should_escalate(self, now: float | None = None) -> bool:
         return len(self.failed_attempts(now)) >= self.max_attempts
@@ -131,7 +211,7 @@ class RemediationTracker:
         return proposed_action
 
     def summary(self, now: float | None = None) -> str:
-        """Human-readable history passed to DecideAction."""
+        """Human-readable history passed to diagnostics or audit logs."""
         failed = self.failed_attempts(now)
         if not failed:
             return "None (first attempt in current window)."
@@ -150,6 +230,32 @@ class RemediationTracker:
             }
             for a in self.failed_attempts(now)
         ]
+
+    def to_state_dict(self, now: float | None = None) -> dict[str, Any]:
+        ts = time.time() if now is None else now
+        self._prune(ts)
+        return {
+            "attempts": [a.to_dict() for a in self._attempts],
+            "halted": self._halted,
+            "halt_reason": self._halt_reason,
+            "halted_at": float(self._halted_at),
+            "escalated_until": float(self._escalated_until),
+            "reminder_count": int(self._reminder_count),
+        }
+
+    def load_state_dict(self, data: dict[str, Any]) -> None:
+        raw_attempts = data.get("attempts")
+        if isinstance(raw_attempts, list):
+            self._attempts = [
+                AttemptRecord.from_dict(item)
+                for item in raw_attempts
+                if isinstance(item, dict)
+            ]
+        self._halted = bool(data.get("halted", False))
+        self._halt_reason = str(data.get("halt_reason", "") or "")
+        self._halted_at = float(data.get("halted_at", 0.0) or 0.0)
+        self._escalated_until = float(data.get("escalated_until", 0.0) or 0.0)
+        self._reminder_count = int(data.get("reminder_count", 0) or 0)
 
 
 def validate_webhook_url(url: str) -> bool:

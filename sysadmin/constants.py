@@ -88,6 +88,11 @@ DEFAULT_ESCALATION_WINDOW = 1800.0
 DEFAULT_MAX_ESCALATION_ATTEMPTS = 3
 DEFAULT_ESCALATION_COOLDOWN = 1800.0
 DEFAULT_ESCALATION_WEBHOOK = ""
+DEFAULT_LLM_FAILURE_THRESHOLD = 3
+DEFAULT_LLM_ALERT_COOLDOWN = 900.0
+
+# Server-first default domains (v2.0.0); wifi is explicit opt-in via --domains wifi
+DEFAULT_DOMAINS = ["systemd", "disk"]
 
 # Systemd (hybrid: monitor all, auto-remediate whitelist only) & Disk plugin defaults
 DEFAULT_ALLOWED_SERVICES = ["nginx.service", "postgresql.service", "docker.service"]

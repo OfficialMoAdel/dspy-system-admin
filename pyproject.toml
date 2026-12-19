@@ -1,26 +1,32 @@
-[tool.poetry]
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
 name = "dspy-system-admin"
-version = "1.2.0"
-description = "DSPy-based least-privilege self-healing Linux system administration agent (WiFi, systemd, disk)"
-authors = ["Tom Doerr"]
-license = "MIT"
-packages = [{ include = "sysadmin" }]
+version = "2.0.0"
+description = "DSPy-based least-privilege self-healing Linux server administration agent (systemd, disk, opt-in WiFi)"
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "Tom Doerr" }]
+requires-python = ">=3.10,<3.15"
+dependencies = [
+    "dspy>=3.5.0",
+    "pydantic>=2.0.0",
+]
 
-[tool.poetry.dependencies]
-python = ">=3.10,<3.15"
-dspy = ">=3.5.0"
-pydantic = ">=2.0.0"
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "ruff>=0.6.0",
+    "tomli>=2.0.0; python_version < '3.11'",
+]
 
-[tool.poetry.group.dev.dependencies]
-pytest = ">=8.0.0"
-ruff = ">=0.6.0"
-
-[tool.poetry.scripts]
+[project.scripts]
 sysadmin = "sysadmin.cli:main"
 
-[build-system]
-requires = ["poetry-core>=1.9.0"]
-build-backend = "poetry.core.masonry.api"
+[tool.setuptools.packages.find]
+include = ["sysadmin*"]
 
 [tool.ruff]
 target-version = "py310"

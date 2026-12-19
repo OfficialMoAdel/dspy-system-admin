@@ -15,6 +15,7 @@ from ..constants import (
     KNOWN_SYSTEMD_ISSUES,
     REMEDIATION_TIERS_BY_DOMAIN,
 )
+from ..log_collector import sanitize_untrusted_logs
 from .base import DomainPlugin, HealthCandidate, IncidentEvent, PluginVerification
 
 log = logging.getLogger(__name__)
@@ -260,7 +261,7 @@ class SystemdPlugin(DomainPlugin):
         if rc != 0 or not text:
             return f"No recent journalctl entries available for {unit}."
         combined = f"[journalctl {unit}]\n{text}"
-        return combined[-self.max_log_chars :]
+        return sanitize_untrusted_logs(combined, max_chars=self.max_log_chars)
 
     def is_auto_remediate_allowed(self, unit: str) -> bool:
         return normalize_unit_name(unit) in self.allowed_services
@@ -282,7 +283,7 @@ class SystemdPlugin(DomainPlugin):
             domain=self.name,
             target=unit,
             metrics=metrics_out,
-            recent_logs=logs[: self.max_log_chars],
+            recent_logs=sanitize_untrusted_logs(logs, max_chars=self.max_log_chars),
             auto_remediate_allowed=allowed,
             policy_note=self._policy_note(unit, allowed),
         )

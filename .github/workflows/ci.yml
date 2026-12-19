@@ -1,0 +1,101 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master, "feat/**"]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  lint-and-unit:
+    name: Ruff + Pytest (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          allow-prereleases: true
+
+      - name: Install package and dev dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Lint with ruff
+        run: ruff check .
+
+      - name: Run unit test suite
+        run: pytest -v
+
+  linux-integration:
+    name: Linux Container Integration (${{ matrix.distro.name }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        distro:
+          - name: Ubuntu 24.04
+            image: ubuntu:24.04
+            install: |
+              apt-get update -qq
+              DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3 python3-pip python3-venv sudo
+            expected_pm: apt
+          - name: Rocky Linux 9
+            image: rockylinux:9
+            install: |
+              dnf install -y -q python3.11 python3.11-pip sudo
+              alternatives --set python3 /usr/bin/python3.11 || ln -sf /usr/bin/python3.11 /usr/local/bin/python3
+            expected_pm: dnf
+    container:
+      image: ${{ matrix.distro.image }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Python and sudo
+        run: ${{ matrix.distro.install }}
+
+      - name: Install dspy-system-admin in isolated venv
+        run: |
+          python3 -m venv /tmp/sysadmin-venv
+          /tmp/sysadmin-venv/bin/pip install --upgrade pip
+          /tmp/sysadmin-venv/bin/pip install --no-build-isolation -e . || /tmp/sysadmin-venv/bin/pip install -e .
+
+      - name: Verify distro package manager detection & df parsing
+        run: |
+          /tmp/sysadmin-venv/bin/python - <<'PY'
+          import subprocess
+          from sysadmin.distro import detect_package_manager
+          from sysadmin.plugins.disk_plugin import parse_df_percent
+
+          pm = detect_package_manager()
+          assert pm.name == "${{ matrix.distro.expected_pm }}", f"Expected ${{ matrix.distro.expected_pm }}, got {pm.name}"
+
+          space_out = subprocess.check_output(["df", "-P", "/"], text=True)
+          inode_out = subprocess.check_output(["df", "-i", "/"], text=True)
+          space_pct = parse_df_percent(space_out)
+          inode_pct = parse_df_percent(inode_out)
+          assert space_pct is not None and 0.0 <= space_pct <= 100.0, f"Bad df -P parse: {space_out}"
+          assert inode_pct is not None and 0.0 <= inode_pct <= 100.0, f"Bad df -i parse: {inode_out}"
+          print(f"Verified pm={pm.name}, df space={space_pct}%, inodes={inode_pct}%")
+          PY
+
+      - name: Verify generated sudoers passes visudo -cf
+        run: |
+          /tmp/sysadmin-venv/bin/sysadmin generate-sudoers \
+            --user sysadmin-agent \
+            --domains systemd,disk,wifi \
+            --allowed-services nginx.service,postgresql.service \
+            | visudo -cf -
+
+      - name: CLI smoke tests (list-actions, status, report, doctor)
+        run: |
+          /tmp/sysadmin-venv/bin/sysadmin list-actions
+          /tmp/sysadmin-venv/bin/sysadmin status --state-path /tmp/state.json --audit-path /tmp/audit.jsonl
+          /tmp/sysadmin-venv/bin/sysadmin report --audit-path /tmp/audit.jsonl --days 7
+          /tmp/sysadmin-venv/bin/sysadmin doctor --json || true

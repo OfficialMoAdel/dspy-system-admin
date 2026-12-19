@@ -65,10 +65,16 @@ class TestClosedLoopAndEscalationDaemon:
                     cmd_daemon(args)
 
         entries = _read_audit(tmp_path / "audit.jsonl")
-        assert [e["event"] for e in entries] == ["decision", "intent", "action", "verification"]
+        assert [e["event"] for e in entries] == [
+            "decision",
+            "forensic_snapshot",
+            "intent",
+            "action",
+            "verification",
+        ]
         assert entries[0]["metrics"]["rx_mbps"] == 6.0
-        assert entries[3]["recovered"] is True
-        # All 4 events share a single incident_id and record dry_run/simulated metadata
+        assert entries[4]["recovered"] is True
+        # All 5 events share a single incident_id and record dry_run/simulated metadata
         inc_ids = {e["incident_id"] for e in entries}
         assert len(inc_ids) == 1
         assert entries[0]["mode"] == "dry_run"
