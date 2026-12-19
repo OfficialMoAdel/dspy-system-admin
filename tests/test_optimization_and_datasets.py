@@ -1,0 +1,451 @@
+"""Tests for audit dataset extraction, DSPy optimization (Bootstrap/SIMBA/GEPA), teacher traces, and eval hygiene."""
+from __future__ import annotations
+
+import json
+import subprocess
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+from sysadmin import optimize as opt_mod
+from sysadmin.audit import AuditLogger
+from sysadmin.audit_dataset import (
+    audit_to_dspy_examples,
+    export_audit_dataset,
+    extract_verified_incidents,
+)
+from sysadmin.dataset import (
+    build_splits,
+    build_three_way_splits,
+    generate_examples,
+    generate_multidomain_eval_cases,
+    split_multidomain_eval_cases,
+)
+from sysadmin.optimize import (
+    agent_metric,
+    diagnoser_metric,
+    evaluate_module,
+    gepa_agent_feedback_metric,
+    gepa_diagnoser_feedback_metric,
+    run_optimization,
+)
+from sysadmin.signatures import ActionDecision, DiagnosisResult
+from sysadmin.teacher_export import collect_teacher_traces, export_teacher_traces
+from sysadmin.watchdog import ping as watchdog_ping
+from sysadmin.watchdog import reset_wifi as watchdog_reset_wifi
+
+
+class TestAuditDatasetPipeline:
+    def test_extracts_verified_recovered_and_healthy_incidents(self, tmp_path):
+        audit_path = tmp_path / "audit.jsonl"
+        audit = AuditLogger(str(audit_path))
+
+        # 1. Recovered MT7925 incident
+        audit.log_decision(
+            diag={"issue_detected": True, "issue_type": "wifi_rx_degraded", "severity": "critical"},
+            decision={"action": "wifi_reset", "confidence": 0.9},
+            reason="RX stuck",
+            metrics={"interface": "wlP9s9", "state": "up", "rx_mbps": 6.0, "tx_mbps": 258.0, "signal": -45},
+            recent_logs="mt7925e RX stuck",
+            previous_attempts="None",
+        )
+        audit.log_verification("wifi_reset", True, "up", 580.0, 576.0, -44, True, attempt=1)
+
+        # 2. Failed attempt (filtered out when only_recovered=True)
+        audit.log_decision(
+            diag={"issue_detected": True, "issue_type": "firmware_hang", "severity": "critical"},
+            decision={"action": "wifi_reset", "confidence": 0.8},
+            reason="Wrong tier",
+            metrics={"interface": "wlP9s9", "state": "down", "rx_mbps": 0.0, "tx_mbps": 0.0, "signal": -100},
+            recent_logs="firmware crash",
+        )
+        audit.log_verification("wifi_reset", False, "down", 0.0, 0.0, -100, False, attempt=1)
+
+        # 3. Healthy decision (no action needed)
+        audit.log_decision(
+            diag={"issue_detected": False, "issue_type": "none", "severity": "none"},
+            decision={"action": "none", "confidence": 1.0},
+            reason="Healthy",
+            metrics={"interface": "wlP9s9", "state": "up", "rx_mbps": 500.0, "tx_mbps": 500.0, "signal": -46},
+        )
+
+        recovered_only = extract_verified_incidents(audit_path, only_recovered=True)
+        assert len(recovered_only) == 2
+        assert recovered_only[0]["expected_action"] == "wifi_reset"
+        assert recovered_only[1]["expected_action"] == "none"
+
+        all_incidents = extract_verified_incidents(audit_path, only_recovered=False)
+        assert len(all_incidents) == 3
+
+        dspy_examples = audit_to_dspy_examples(audit_path, target="agent", only_recovered=True)
+        assert len(dspy_examples) == 2
+        assert "recent_logs" in dspy_examples[0].inputs()
+        assert "previous_attempts" in dspy_examples[0].inputs()
+
+        out_jsonl = tmp_path / "exported.jsonl"
+        count = export_audit_dataset(audit_path, out_jsonl)
+        assert count == 2
+        lines = [json.loads(line) for line in out_jsonl.read_text(encoding="utf-8").splitlines()]
+        assert len(lines) == 2
+
+
+class TestDatasetGeneration:
+    def test_generate_examples_starts_with_faults_and_covers_all_6_scenarios(self):
+        recs = generate_examples(n=1, seed=42)
+        assert len(recs) == 6
+        # First 4 are faults so BootstrapFewShot learns remediation traces early
+        assert all(r["diagnosis"].issue_detected is True for r in recs[:4])
+        assert all(r["diagnosis"].issue_detected is False for r in recs[4:])
+        actions = [r["expected_action"] for r in recs]
+        assert set(actions) == {"wifi_reset", "nmcli_reconnect", "driver_reload", "wifi_up", "none"}
+
+    def test_splits_include_recent_logs_and_previous_attempts(self):
+        train, val = build_splits(target="agent", train_n=1, val_n=1)
+        assert len(train) == 6 and len(val) == 6
+        assert "recent_logs" in train[0].inputs()
+        assert "previous_attempts" in train[0].inputs()
+
+
+class TestMetricsAndRegressionGuard:
+    def test_strict_trace_metrics(self):
+        ex = SimpleNamespace(
+            diagnosis=DiagnosisResult(issue_detected=True, issue_type="firmware_hang", severity="critical"),
+            expected_action="driver_reload",
+        )
+        good = (
+            DiagnosisResult(issue_detected=True, issue_type="firmware_hang", severity="critical"),
+            ActionDecision(action="driver_reload", confidence=0.95),
+            "fw crash",
+        )
+        wrong_tier = (
+            DiagnosisResult(issue_detected=True, issue_type="firmware_hang", severity="critical"),
+            ActionDecision(action="wifi_reset", confidence=0.9),
+            "wrong tier",
+        )
+        assert diagnoser_metric(ex, good[0], trace=["t"]) is True
+        assert agent_metric(ex, good, trace=["t"]) is True
+        assert agent_metric(ex, wrong_tier, trace=["t"]) is False
+        assert agent_metric(ex, wrong_tier, trace=None) == 0.65
+
+    def test_regression_guard_skips_saving_worse_compiled_model(self, tmp_path):
+        out_file = tmp_path / "compiled_agent.json"
+        fake_opt = MagicMock()
+        fake_opt.compile.return_value = MagicMock()
+
+        with patch("sysadmin.optimize.configure_lm"):
+            with patch("sysadmin.optimize.dspy.BootstrapFewShot", return_value=fake_opt):
+                with patch("sysadmin.optimize.evaluate_module", side_effect=[0.85, 0.70]):
+                    res = run_optimization(
+                        model="openrouter/liquid/lfm-3-1.7b:free",
+                        target="agent",
+                        output_path=str(out_file),
+                        force_save=False,
+                    )
+        assert res["saved"] is False
+        assert not out_file.exists()
+
+    def test_force_save_overrides_regression_guard(self, tmp_path):
+        out_file = tmp_path / "compiled_agent.json"
+        fake_compiled = MagicMock()
+        fake_opt = MagicMock()
+        fake_opt.compile.return_value = fake_compiled
+
+        with patch("sysadmin.optimize.configure_lm"):
+            with patch("sysadmin.optimize.dspy.BootstrapFewShot", return_value=fake_opt):
+                with patch("sysadmin.optimize.evaluate_module", side_effect=[0.85, 0.70]):
+                    res = run_optimization(
+                        model="openrouter/liquid/lfm-3-1.7b:free",
+                        target="agent",
+                        output_path=str(out_file),
+                        force_save=True,
+                    )
+        assert res["saved"] is True
+        fake_compiled.save.assert_called_once_with(str(out_file))
+
+
+class TestEvaluateModuleRetries:
+    def test_retries_transient_error_and_succeeds(self):
+
+        class FakeEx:
+            diagnosis = DiagnosisResult(issue_detected=False, issue_type="none", severity="none")
+            expected_action = "none"
+
+            def inputs(self):
+                return {"x": 1}
+
+        calls = {"n": 0}
+
+        def flaky_module(x):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("503 high demand")
+            return (
+                DiagnosisResult(issue_detected=False, issue_type="none", severity="none"),
+                ActionDecision(action="none", confidence=1.0),
+                "No issue",
+            )
+
+        score = evaluate_module(
+            flaky_module,
+            [FakeEx()],
+            agent_metric,
+            max_retries=2,
+            retry_backoff=0.0,
+        )
+        assert score == 1.0
+        assert calls["n"] == 2
+
+    def test_scores_zero_after_exhausting_retries(self):
+
+        class FakeEx:
+            diagnosis = DiagnosisResult(issue_detected=False, issue_type="none", severity="none")
+            expected_action = "none"
+
+            def inputs(self):
+                return {"x": 1}
+
+        calls = {"n": 0}
+
+        def always_fails(x):
+            calls["n"] += 1
+            raise RuntimeError("503 high demand")
+
+        score = evaluate_module(
+            always_fails,
+            [FakeEx()],
+            agent_metric,
+            max_retries=2,
+            retry_backoff=0.0,
+        )
+        assert score == 0.0
+        assert calls["n"] == 3
+
+
+class TestGEPAFeedbackMetrics:
+    def _example(self):
+        return SimpleNamespace(
+            diagnosis=DiagnosisResult(
+                issue_detected=True, issue_type="firmware_hang", severity="critical"
+            ),
+            expected_action="driver_reload",
+        )
+
+    def test_gepa_diagnoser_feedback_explains_mismatch(self):
+        ex = self._example()
+        wrong = DiagnosisResult(
+            issue_detected=True, issue_type="wifi_rx_degraded", severity="warning"
+        )
+        res = gepa_diagnoser_feedback_metric(ex, wrong)
+        assert res.score == 0.5
+        assert "firmware_hang" in res.feedback
+        assert "critical" in res.feedback
+
+    def test_gepa_agent_feedback_predictor_specific_routing(self):
+        ex = self._example()
+        pred = (
+            DiagnosisResult(issue_detected=True, issue_type="firmware_hang", severity="critical"),
+            ActionDecision(action="wifi_reset", confidence=0.8),
+            "Tried L1 first",
+        )
+        diag_fb = gepa_agent_feedback_metric(ex, pred, pred_name="diagnoser.predict")
+        dec_fb = gepa_agent_feedback_metric(ex, pred, pred_name="decider.predict")
+        assert diag_fb.score == 0.65
+        assert "matched" in diag_fb.feedback.lower()
+        assert "driver_reload" in dec_fb.feedback
+
+    def test_gepa_optimizer_passes_single_budget_knob_and_valset(self, tmp_path):
+        out_file = tmp_path / "compiled_gepa.json"
+        fake_compiled = MagicMock()
+        fake_gepa = MagicMock()
+        fake_gepa.compile.return_value = fake_compiled
+
+        with patch("sysadmin.optimize.configure_lm", return_value=MagicMock()):
+            with patch("sysadmin.optimize.dspy.GEPA", return_value=fake_gepa) as mock_gepa_cls:
+                with patch("sysadmin.optimize.evaluate_module", side_effect=[0.80, 0.95]):
+                    res = run_optimization(
+                        model="gemini/gemini-3.5-flash-lite",
+                        target="agent",
+                        optimizer_name="gepa",
+                        gepa_max_metric_calls=20,
+                        output_path=str(out_file),
+                    )
+        assert res["saved"] is True
+        kwargs = mock_gepa_cls.call_args.kwargs
+        assert kwargs["max_metric_calls"] == 20
+        assert "auto" not in kwargs
+        assert "valset" in fake_gepa.compile.call_args.kwargs
+
+    def test_gepa_missing_package_raises_actionable_error(self):
+        with patch("sysadmin.optimize.configure_lm", return_value=MagicMock()):
+            with patch("sysadmin.optimize.dspy.GEPA", side_effect=ImportError("no gepa")):
+                with pytest.raises(ImportError, match="pip install gepa"):
+                    run_optimization(
+                        model="gemini/gemini-3.5-flash-lite",
+                        optimizer_name="gepa",
+                        skip_eval=True,
+                    )
+
+
+class TestTeacherTracesExport:
+    def _make_example(self, issue_detected=True, itype="wifi_rx_degraded", sev="critical", action="wifi_reset"):
+        class FakeEx:
+            def __init__(self):
+                self.diagnosis = DiagnosisResult(
+                    issue_detected=issue_detected, issue_type=itype, severity=sev
+                )
+                self.expected_action = action
+
+            def inputs(self):
+                return {
+                    "interface": "wlP9s9",
+                    "state": "up" if itype != "interface_down" else "down",
+                    "rx_mbps": 6.0 if issue_detected else 550.0,
+                    "tx_mbps": 258.0 if issue_detected else 560.0,
+                    "signal": -45,
+                    "recent_logs": "mt7925e log",
+                    "previous_attempts": "None",
+                }
+
+        return FakeEx()
+
+    def test_collect_keeps_only_exact_traces_and_formats_chatml(self):
+        ex_fault = self._make_example(True, "wifi_rx_degraded", "critical", "wifi_reset")
+        ex_healthy = self._make_example(False, "none", "none", "none")
+        ex_bad = self._make_example(True, "firmware_hang", "critical", "driver_reload")
+
+        fake_agent = MagicMock(
+            side_effect=[
+                (
+                    DiagnosisResult(issue_detected=True, issue_type="wifi_rx_degraded", severity="critical"),
+                    ActionDecision(action="wifi_reset", confidence=0.95),
+                    "Tier 1 reset fixes MT7925 RX stall.",
+                ),
+                (
+                    DiagnosisResult(issue_detected=False, issue_type="none", severity="none"),
+                    ActionDecision(action="none", confidence=1.0),
+                    "No issue",
+                ),
+                # Imperfect trace -> must be rejected
+                (
+                    DiagnosisResult(issue_detected=True, issue_type="firmware_hang", severity="critical"),
+                    ActionDecision(action="wifi_reset", confidence=0.8),
+                    "Wrong tier",
+                ),
+            ]
+        )
+
+        records, stats = collect_teacher_traces(
+            agent=fake_agent,
+            dataset=[ex_fault, ex_healthy, ex_bad],
+            teacher_model="gemini/gemma-4-31b-it",
+            request_delay=0.0,
+            max_retries=0,
+            include_metadata=True,
+        )
+
+        assert stats["passed_examples"] == 2
+        assert stats["rejected_examples"] == 1
+        # Fault produces 2 chat records (diagnoser + decider); healthy produces 1 (diagnoser)
+        assert len(records) == 3
+        assert records[0]["metadata"]["task"] == "diagnose_network"
+        assert records[1]["metadata"]["task"] == "decide_action"
+        assert records[2]["metadata"]["task"] == "diagnose_network"
+        assert [m["role"] for m in records[0]["messages"]] == ["system", "user", "assistant"]
+
+    def test_export_teacher_traces_writes_valid_jsonl(self, tmp_path):
+        out_path = tmp_path / "traces.jsonl"
+        ex_healthy = self._make_example(False, "none", "none", "none")
+        fake_agent = MagicMock(
+            return_value=(
+                DiagnosisResult(issue_detected=False, issue_type="none", severity="none"),
+                ActionDecision(action="none", confidence=1.0),
+                "No issue",
+            )
+        )
+
+        with patch("sysadmin.teacher_export.configure_lm"):
+            with patch("sysadmin.teacher_export.build_splits", return_value=([ex_healthy], [])):
+                with patch("sysadmin.teacher_export.SysAdminAgent", return_value=fake_agent):
+                    res = export_teacher_traces(
+                        model="gemini/gemma-4-31b-it",
+                        output_path=str(out_path),
+                        request_delay=0.0,
+                        include_metadata=False,
+                    )
+
+        assert res["exported_records"] == 1
+        lines = [json.loads(line) for line in out_path.read_text(encoding="utf-8").splitlines()]
+        assert len(lines) == 1
+        assert list(lines[0].keys()) == ["messages"]
+
+
+class TestEvalHygieneAndWatchdog:
+    def test_multidomain_eval_dataset_size_schema_and_disjoint_splits(self):
+        cases = generate_multidomain_eval_cases()
+        assert len(cases) >= 30
+        domains = {c["domain"] for c in cases}
+        assert domains == {"wifi", "systemd", "disk"}
+
+        train, val, test = split_multidomain_eval_cases(seed=42)
+        train_ids = {c["case_id"] for c in train}
+        val_ids = {c["case_id"] for c in val}
+        test_ids = {c["case_id"] for c in test}
+        assert train_ids.isdisjoint(val_ids)
+        assert train_ids.isdisjoint(test_ids)
+        assert val_ids.isdisjoint(test_ids)
+        assert len(train_ids | val_ids | test_ids) == len(cases)
+
+        t_ex, v_ex, te_ex = build_three_way_splits(target="incident")
+        assert {e.case_id for e in t_ex}.isdisjoint({e.case_id for e in v_ex})
+        assert {e.case_id for e in v_ex}.isdisjoint({e.case_id for e in te_ex})
+
+    def test_gepa_valset_never_used_for_regression_guard(self, tmp_path):
+        fake_compiled = MagicMock()
+        fake_gepa = MagicMock()
+        fake_gepa.compile.return_value = fake_compiled
+        eval_datasets: list = []
+
+        def spy_eval(module, dataset, metric_fn, **_kw):
+            eval_datasets.append(dataset)
+            return 0.9
+
+        with (
+            patch("sysadmin.optimize.configure_lm", return_value=MagicMock()),
+            patch("sysadmin.optimize.dspy.GEPA", return_value=fake_gepa),
+            patch("sysadmin.optimize.evaluate_module", side_effect=spy_eval),
+        ):
+            res = opt_mod.run_optimization(
+                model="gemini/gemini-2.5-flash",
+                target="incident",
+                optimizer_name="gepa",
+                gepa_max_metric_calls=10,
+                output_path=str(tmp_path / "compiled_incident.json"),
+            )
+
+        assert res["saved"] is True
+        gepa_valset = fake_gepa.compile.call_args.kwargs["valset"]
+        gepa_val_ids = {e.case_id for e in gepa_valset}
+        assert len(eval_datasets) == 2
+        for held_out in eval_datasets:
+            held_out_ids = {e.case_id for e in held_out}
+            assert held_out_ids.isdisjoint(gepa_val_ids)
+
+    def test_watchdog_enforces_subprocess_timeouts_and_stale_units_removed(self):
+        with patch(
+            "sysadmin.watchdog.subprocess.run",
+            side_effect=subprocess.TimeoutExpired(cmd=["ping"], timeout=5),
+        ):
+            assert watchdog_ping("192.168.8.1", iface="wlP9s9", timeout=2) is False
+
+        with patch(
+            "sysadmin.watchdog.subprocess.run",
+            side_effect=subprocess.TimeoutExpired(cmd=["sudo"], timeout=15),
+        ):
+            assert watchdog_reset_wifi("wlP9s9") is False
+
+        from pathlib import Path
+
+        repo_root = Path(__file__).resolve().parent.parent
+        assert not (repo_root / "deploy" / "wifi-watchdog.service").exists()
+        assert not (repo_root / "deploy" / "wifi-watchdog-fast.service").exists()

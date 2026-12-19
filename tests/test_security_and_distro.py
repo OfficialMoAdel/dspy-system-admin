@@ -1,0 +1,424 @@
+"""Tests for SecureExecutor whitelists, paired recovery, multi-distro detection, and sudoers hardening."""
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from unittest.mock import MagicMock, patch
+
+import pytest
+from pydantic import ValidationError
+
+from sysadmin import cli
+from sysadmin.audit import AuditLogger
+from sysadmin.constants import get_automated_actions
+from sysadmin.distro import (
+    detect_package_manager,
+    generate_sudoers,
+    get_pkg_clean_command,
+    parse_os_release,
+    resolve_binary,
+)
+from sysadmin.escalation import RemediationTracker
+from sysadmin.executor import SecureExecutor
+from sysadmin.orchestrator import MultiDomainOrchestrator
+from sysadmin.plugins.base import DomainPlugin, IncidentEvent, PluginVerification
+from sysadmin.plugins.disk_plugin import DiskPlugin
+from sysadmin.plugins.wifi_plugin import WiFiPlugin
+from sysadmin.signatures import ActionDecision, DiagnosisResult
+
+
+@pytest.fixture
+def audit_file(tmp_path):
+    return tmp_path / "audit.jsonl"
+
+
+@pytest.fixture
+def executor(audit_file):
+    return SecureExecutor(AuditLogger(str(audit_file)), dry_run=True, step_delay=0.0)
+
+
+def _read_audit(path) -> list[dict]:
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+class TestTieredWhitelist:
+    def test_tier1_wifi_reset_commands(self, executor):
+        cmds = executor._build_cmds("wifi_reset", "wlP9s9")
+        assert cmds == [
+            ["/usr/bin/sudo", "-n", "/usr/sbin/ip", "link", "set", "wlP9s9", "down"],
+            ["/usr/bin/sudo", "-n", "/usr/sbin/ip", "link", "set", "wlP9s9", "up"],
+        ]
+
+    def test_tier2_nmcli_reconnect_commands(self, executor):
+        cmds = executor._build_cmds("nmcli_reconnect", "wlP9s9")
+        assert cmds == [
+            ["/usr/bin/sudo", "-n", "/usr/bin/nmcli", "device", "disconnect", "wlP9s9"],
+            ["/usr/bin/sudo", "-n", "/usr/bin/nmcli", "device", "connect", "wlP9s9"],
+        ]
+
+    def test_tier3_driver_reload_commands(self, executor):
+        cmds = executor._build_cmds("driver_reload", "wlP9s9")
+        assert cmds == [
+            ["/usr/bin/sudo", "-n", "/usr/sbin/modprobe", "-r", "mt7925e"],
+            ["/usr/bin/sudo", "-n", "/usr/sbin/modprobe", "mt7925e"],
+        ]
+
+    def test_injection_and_disallowed_blocked(self, executor):
+        assert executor._build_cmds("rm_rf_root", "wlP9s9") is None
+        assert executor._build_cmds("driver_reload", "eth0") is None
+        assert executor._build_cmds("wifi_reset; rm -rf /", "wlP9s9") is None
+        assert executor._build_cmds("wifi_reset", "wlP9s9; id") is None
+
+
+class TestExecute:
+    @patch("sysadmin.executor.time.sleep")
+    @patch("subprocess.run")
+    def test_real_exec_with_step_delay_and_stderr_on_failure(self, mock_run, mock_sleep, audit_file):
+        mock_run.return_value = MagicMock(returncode=1, stderr="modprobe: Module in use")
+        ex = SecureExecutor(AuditLogger(str(audit_file)), dry_run=False, step_delay=1.0)
+        assert ex.execute("driver_reload", "wlP9s9", "fw hang") is False
+        entries = _read_audit(audit_file)
+        assert entries[0]["event"] == "intent" and len(entries[0]["cmds"]) == 2
+        assert entries[1]["event"] == "action" and "Module in use" in entries[1]["stderr"]
+
+    @patch("subprocess.run")
+    def test_timeout_logged(self, mock_run, audit_file):
+        mock_run.side_effect = subprocess.TimeoutExpired(cmd=["sudo"], timeout=30)
+        ex = SecureExecutor(AuditLogger(str(audit_file)), dry_run=False, step_delay=0.0)
+        assert ex.execute("wifi_reset", "wlP9s9", "bug") is False
+        entries = _read_audit(audit_file)
+        assert "timed out" in entries[-1]["stderr"]
+
+
+class TestMultiDomainExecutor:
+    def test_systemd_whitelist_and_injection_blocked(self, tmp_path):
+        audit = AuditLogger(str(tmp_path / "audit.jsonl"))
+        ex = SecureExecutor(audit, dry_run=True, allowed_services=["nginx.service"])
+
+        assert ex.execute_for_target("service_restart", "nginx.service", "crash") is True
+        assert ex.execute_for_target("service_restart", "sshd.service", "not whitelisted") is False
+        assert ex.execute_for_target("service_restart", "nginx.service; rm -rf /", "injection") is False
+
+    def test_disk_actions_only_allowed_on_root(self, tmp_path):
+        audit = AuditLogger(str(tmp_path / "audit.jsonl"))
+        ex = SecureExecutor(audit, dry_run=True)
+
+        assert ex.execute_for_target("journal_vacuum", "/", "bloat") is True
+        assert ex.execute_for_target("apt_clean", "/", "cache") is True
+        assert ex.execute_for_target("journal_vacuum", "/data", "non-root") is False
+
+
+class _StubPlugin(DomainPlugin):
+    name = "systemd"
+    known_issues = "stub"
+    remediation_tiers = ("service_restart",)
+    allowed_action_names = ("service_restart",)
+
+    def __init__(self, domain_name: str = "systemd", tiers: tuple[str, ...] = ("service_restart",)):
+        self.name = domain_name
+        self.remediation_tiers = tiers
+        self.allowed_action_names = tiers
+        self.reset_calls: list[str] = []
+        self.verify_result = PluginVerification(recovered=True, details={"ok": True})
+
+    def poll(self) -> list[IncidentEvent]:
+        return []
+
+    def verify(self, target: str) -> PluginVerification:
+        return self.verify_result
+
+    def reset_target(self, target: str) -> None:
+        self.reset_calls.append(target)
+
+
+class TestAutomatedActionSpace:
+    @pytest.mark.parametrize("domain", ["wifi", "systemd", "disk", None])
+    def test_wifi_down_and_apt_clean_never_offered_to_llm(self, domain):
+        auto_map = get_automated_actions(domain)
+        assert "wifi_down" not in auto_map
+        assert "apt_clean" not in auto_map
+        assert "service_reload" not in auto_map
+
+    def test_wifi_plugin_excludes_wifi_down(self):
+        assert "wifi_down" not in WiFiPlugin.allowed_action_names
+
+    def test_action_decision_schema_rejects_wifi_down_and_apt_clean(self):
+        with pytest.raises(ValidationError):
+            ActionDecision(action="wifi_down", confidence=0.9)  # type: ignore[arg-type]
+        with pytest.raises(ValidationError):
+            ActionDecision(action="apt_clean", confidence=0.9)  # type: ignore[arg-type]
+
+    def test_automated_executor_blocks_manual_only_actions_but_manual_allows(self, tmp_path):
+        audit = AuditLogger(str(tmp_path / "audit.jsonl"))
+        auto_exe = SecureExecutor(audit, dry_run=True, automated=True)
+        assert auto_exe.execute_for_target("wifi_down", "wlP9s9", "llm") is False
+        assert auto_exe.execute_for_target("apt_clean", "/", "llm") is False
+
+        manual_exe = SecureExecutor(audit, dry_run=True, automated=False)
+        assert manual_exe.execute_for_target("wifi_down", "wlP9s9", "manual") is True
+        assert manual_exe.execute_for_target("apt_clean", "/", "manual") is True
+
+
+class TestPairedRecoveryAndSudoPermissionSeparation:
+    def test_paired_action_retries_step1_and_recovers(self, tmp_path):
+        audit = AuditLogger(str(tmp_path / "audit.jsonl"))
+        exe = SecureExecutor(audit, dry_run=False, step_delay=0.0, recovery_retries=2)
+
+        results = [
+            subprocess.CompletedProcess(["down"], 0, stdout="", stderr=""),
+            subprocess.CompletedProcess(["up"], 1, stdout="", stderr="RTNETLINK answers: Resource temporarily unavailable"),
+            subprocess.CompletedProcess(["up"], 0, stdout="", stderr=""),
+        ]
+
+        with patch("sysadmin.executor.subprocess.run", side_effect=results) as mock_run:
+            ok = exe.execute_for_target("wifi_reset", "wlP9s9", "stuck rx")
+
+        assert ok is True
+        assert mock_run.call_count == 3
+        assert exe.last_result is not None
+        assert exe.last_result.recovered_step1 is True
+        records = [json.loads(line) for line in (tmp_path / "audit.jsonl").read_text().splitlines()]
+        action_rec = [r for r in records if r["event"] == "action"][-1]
+        assert action_rec["success"] is True
+        assert action_rec["domain"] == "wifi"
+        assert action_rec["target"] == "wlP9s9"
+
+    def test_step0_sudo_permission_denied_records_metadata_and_blocks_tier_promotion(self, tmp_path):
+        audit = AuditLogger(str(tmp_path / "audit.jsonl"))
+        exe = SecureExecutor(audit, dry_run=False, step_delay=0.0)
+        denied = subprocess.CompletedProcess(
+            ["/usr/bin/sudo", "-n", "/usr/sbin/ip", "link", "set", "wlP9s9", "down"],
+            1,
+            stdout="",
+            stderr="sudo: a password is required",
+        )
+        with patch("sysadmin.executor.subprocess.run", return_value=denied):
+            ok = exe.execute_for_target("wifi_reset", "wlP9s9", "stuck rx")
+
+        assert ok is False
+        assert exe.last_result is not None
+        assert exe.last_result.permission_denied is True
+        assert exe.last_result.failed_step == 0
+
+        records = [json.loads(line) for line in (tmp_path / "audit.jsonl").read_text().splitlines()]
+        action_rec = [r for r in records if r["event"] == "action"][-1]
+        assert action_rec["domain"] == "wifi"
+        assert action_rec["target"] == "wlP9s9"
+        assert action_rec["failed_step"] == 0
+
+        # Tracker must NOT promote to tier 2/3 when permission_error=True
+        tracker = RemediationTracker(tiers=["wifi_reset", "nmcli_reconnect", "driver_reload"])
+        tracker.record("wifi_reset", executed=False, recovered=False, now=10.0, permission_error=True)
+        assert tracker.resolve_action("wifi_reset", now=20.0) == "escalate"
+
+        # End-to-end through orchestrator: escalates immediately on sudo permission error
+        plugin = _StubPlugin(domain_name="wifi", tiers=("wifi_reset", "nmcli_reconnect", "driver_reload"))
+
+        def fake_wifi_agent(*_args, **_kw):
+            return (
+                DiagnosisResult(issue_detected=True, issue_type="wifi_rx_degraded", severity="critical"),
+                ActionDecision(action="wifi_reset", confidence=0.95),
+                "RX stuck",
+            )
+
+        orch = MultiDomainOrchestrator(
+            plugins=[plugin],
+            executor=exe,
+            audit=audit,
+            wifi_agent=fake_wifi_agent,  # type: ignore[arg-type]
+            post_reset_sleep=0.0,
+            dry_run=False,
+        )
+        def fake_subprocess_run(cmd, **_kw):
+            if cmd and cmd[0] == "notify-send":
+                raise FileNotFoundError("notify-send not installed")
+            return denied
+
+        with patch("subprocess.run", side_effect=fake_subprocess_run):
+            orch.handle_event(
+                IncidentEvent(
+                    domain="wifi",
+                    target="wlP9s9",
+                    metrics={"interface": "wlP9s9", "state": "up", "rx_mbps": 1.0, "tx_mbps": 400.0, "signal": -55},
+                    recent_logs="mt7925e",
+                    auto_remediate_allowed=True,
+                )
+            )
+
+        all_recs = [json.loads(line) for line in (tmp_path / "audit.jsonl").read_text().splitlines()]
+        esc = [r for r in all_recs if r["event"] == "escalation"]
+        assert len(esc) == 1
+        assert "Sudoers Permission Error" in esc[0]["reason"]
+
+
+class TestGenerateSudoersHardening:
+    @pytest.mark.parametrize(
+        "bad_user",
+        ["", "   ", "root ALL=(ALL) NOPASSWD:ALL", "sysadmin;id", "user\nroot", "BadUpper"],
+    )
+    def test_invalid_user_raises_value_error(self, bad_user):
+        with pytest.raises(ValueError, match="Invalid sudoers user"):
+            generate_sudoers(user=bad_user, domains=["disk"])
+
+    @pytest.mark.parametrize(
+        "bad_iface",
+        ["", "wl0, eth0", "wl0; rm -rf /", "wl0\neth0", "a" * 16, "wl*0"],
+    )
+    def test_invalid_iface_raises_value_error(self, bad_iface):
+        with pytest.raises(ValueError, match="Invalid WiFi interface"):
+            generate_sudoers(user="sysadmin-agent", iface=bad_iface, domains=["wifi"])
+
+    @pytest.mark.parametrize(
+        "bad_driver",
+        ["", "mt7925e; id", "mt7925e, foo", "bad driver"],
+    )
+    def test_invalid_driver_raises_value_error(self, bad_driver):
+        with pytest.raises(ValueError, match="Invalid WiFi kernel driver"):
+            generate_sudoers(user="sysadmin-agent", wifi_driver=bad_driver, domains=["wifi"])
+
+    @pytest.mark.parametrize(
+        "bad_service",
+        ["*.service", "nginx*.service", "nginx.service, sshd.service", "nginx;id", "nginx.service\nroot"],
+    )
+    def test_invalid_service_raises_value_error(self, bad_service):
+        with pytest.raises(ValueError, match="Invalid systemd service"):
+            generate_sudoers(
+                user="sysadmin-agent",
+                allowed_services=[bad_service],
+                domains=["systemd"],
+            )
+
+    def test_cli_generate_sudoers_exits_2_on_empty_services_or_bad_user(self):
+        with (
+            patch.object(
+                sys,
+                "argv",
+                ["sysadmin", "generate-sudoers", "--domains", "systemd", "--allowed-services", ""],
+            ),
+            pytest.raises(SystemExit) as exc,
+        ):
+            cli.main()
+        assert exc.value.code == 2
+
+        with (
+            patch.object(
+                sys,
+                "argv",
+                ["sysadmin", "generate-sudoers", "--user", "bad;user", "--domains", "disk"],
+            ),
+            pytest.raises(SystemExit) as exc2,
+        ):
+            cli.main()
+        assert exc2.value.code == 2
+
+
+class TestDistroDetection:
+    def test_parse_os_release_strips_quotes_and_comments(self):
+        sample = (
+            "# comment\n"
+            'NAME="Rocky Linux"\n'
+            'ID="rocky"\n'
+            'ID_LIKE="rhel centos fedora"\n'
+        )
+        parsed = parse_os_release(sample)
+        assert parsed["ID"] == "rocky"
+        assert parsed["ID_LIKE"] == "rhel centos fedora"
+
+    @pytest.mark.parametrize(
+        "pm_key,expected_bin,expected_cmd,expected_cache",
+        [
+            ("apt", "apt-get", "/usr/bin/apt-get clean", "/var/cache/apt/archives"),
+            ("dnf", "dnf", "/usr/bin/dnf clean all", "/var/cache/dnf"),
+            ("yum", "yum", "/usr/bin/yum clean all", "/var/cache/yum"),
+            ("zypper", "zypper", "/usr/bin/zypper clean --all", "/var/cache/zypp"),
+            ("pacman", "paccache", "/usr/bin/paccache -rk2", "/var/cache/pacman/pkg"),
+        ],
+    )
+    def test_detect_by_override_and_clean_command(
+        self, pm_key, expected_bin, expected_cmd, expected_cache
+    ):
+        profile = detect_package_manager(override=pm_key)
+        assert profile.name == pm_key
+        assert profile.binary_name == expected_bin
+        assert profile.cache_dir == expected_cache
+        assert get_pkg_clean_command(profile=profile, which_fn=lambda _: None) == expected_cmd
+
+    def test_detect_invalid_override_raises(self):
+        with pytest.raises(ValueError, match="Unsupported package manager"):
+            detect_package_manager(override="apk")
+
+    def test_detect_by_installed_binary_prefers_present_tool(self):
+        def fake_which(name: str) -> str | None:
+            return "/usr/bin/dnf" if name == "dnf" else None
+
+        profile = detect_package_manager(which_fn=fake_which)
+        assert profile.name == "dnf"
+        assert get_pkg_clean_command(which_fn=fake_which) == "/usr/bin/dnf clean all"
+
+    def test_detect_from_os_release_when_which_returns_none(self, tmp_path):
+        os_rel = tmp_path / "os-release"
+        os_rel.write_text('ID=almalinux\nID_LIKE="rhel centos fedora"\n', encoding="utf-8")
+        profile = detect_package_manager(os_release_path=os_rel, which_fn=lambda _: None)
+        assert profile.name == "dnf"
+
+    def test_resolve_binary_uses_posix_path_when_available(self):
+        assert resolve_binary("ip", "/usr/sbin/ip", which_fn=lambda _: "/usr/bin/ip") == "/usr/bin/ip"
+        assert resolve_binary("ip", "/usr/sbin/ip", which_fn=lambda _: None) == "/usr/sbin/ip"
+
+
+class TestSudoersGeneration:
+    def test_generate_sudoers_for_rhel_dnf(self):
+        fake_paths = {
+            "ip": "/usr/sbin/ip",
+            "nmcli": "/usr/bin/nmcli",
+            "modprobe": "/usr/sbin/modprobe",
+            "systemctl": "/usr/bin/systemctl",
+            "journalctl": "/usr/bin/journalctl",
+            "dnf": "/usr/bin/dnf",
+        }
+        content = generate_sudoers(
+            user="sysadmin-agent",
+            iface="wlP9s9",
+            allowed_services=["httpd", "postgresql.service"],
+            domains=["systemd", "disk"],
+            pkg_manager="dnf",
+            which_fn=fake_paths.get,
+        )
+        assert "RHEL / Rocky / Alma / Fedora (dnf)" in content
+        assert "/usr/bin/systemctl restart httpd.service" in content
+        assert "/usr/bin/systemctl restart postgresql.service" in content
+        assert "/usr/bin/systemctl reload" not in content
+        assert "/usr/bin/dnf clean all" in content
+        assert "SYSADMIN_WIFI_L1" not in content
+        assert "sysadmin-agent ALL=(root) NOPASSWD: SYSADMIN_SYSTEMD, SYSADMIN_DISK" in content
+
+    def test_generate_sudoers_for_arch_pacman(self):
+        fake_paths = {
+            "journalctl": "/usr/bin/journalctl",
+            "paccache": "/usr/bin/paccache",
+        }
+        content = generate_sudoers(
+            user="sysadmin-agent",
+            domains=["disk"],
+            pkg_manager="pacman",
+            which_fn=fake_paths.get,
+        )
+        assert "/usr/bin/paccache -rk2" in content
+        assert "sysadmin-agent ALL=(root) NOPASSWD: SYSADMIN_DISK" in content
+
+
+class TestMultiDistroExecutorAndDiskPlugin:
+    def test_executor_pkg_cache_clean_uses_distro_override(self, tmp_path):
+        audit = AuditLogger(str(tmp_path / "audit.jsonl"))
+        executor = SecureExecutor(audit, dry_run=True, pkg_manager="dnf")
+        built = executor._build_cmds_for_target("pkg_cache_clean", "/")
+        assert built is not None
+        param_key, cmds = built
+        assert param_key == "mount"
+        assert cmds == [["/usr/bin/sudo", "-n", "/usr/bin/dnf", "clean", "all"]]
+        assert executor._build_cmds_for_target("pkg_cache_clean", "/data") is None
+
+    def test_disk_plugin_uses_distro_cache_dir(self):
+        plugin = DiskPlugin(pkg_manager="dnf")
+        assert plugin.pkg_manager.cache_dir == "/var/cache/dnf"

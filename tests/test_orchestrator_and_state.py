@@ -1,0 +1,1271 @@
+"""Tests for MultiDomainOrchestrator, AuditLogger, escalation, persistent state, shadow mode, LLM resilience, and forensics."""
+from __future__ import annotations
+
+import errno
+import io
+import json
+import os
+import subprocess
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+from sysadmin import cli
+from sysadmin.audit import AuditLogger
+from sysadmin.audit_dataset import audit_to_dspy_examples, extract_verified_incidents
+from sysadmin.escalation import (
+    RemediationTracker,
+    send_escalation_alert,
+    send_escalation_alert_detailed,
+    validate_webhook_url,
+)
+from sysadmin.executor import SecureExecutor
+from sysadmin.forensics import ForensicCollector
+from sysadmin.orchestrator import MultiDomainOrchestrator
+from sysadmin.plugins import DiskPlugin, SystemdPlugin
+from sysadmin.plugins.base import DomainPlugin, HealthCandidate, IncidentEvent, PluginVerification
+from sysadmin.report import format_report, generate_report
+from sysadmin.signatures import ActionDecision, DiagnosisResult
+from sysadmin.state import StateStore, parse_target_key
+
+
+class TestRemediationTracker:
+    def test_promotes_tier_on_repeated_failed_action(self):
+        tracker = RemediationTracker(window_seconds=1800, max_attempts=3)
+        t = 100.0
+        assert tracker.resolve_action("wifi_reset", now=t) == "wifi_reset"
+        tracker.record("wifi_reset", executed=True, recovered=False, now=t)
+
+        # Second attempt with same proposed action promotes to Tier 2
+        assert tracker.resolve_action("wifi_reset", now=t + 10) == "nmcli_reconnect"
+        tracker.record("nmcli_reconnect", executed=True, recovered=False, now=t + 10)
+
+        # Third attempt promotes to Tier 3
+        assert tracker.resolve_action("nmcli_reconnect", now=t + 20) == "driver_reload"
+        tracker.record("driver_reload", executed=True, recovered=False, now=t + 20)
+
+        # Exhausted max_attempts -> escalate
+        assert tracker.should_escalate(now=t + 25) is True
+        assert tracker.resolve_action("driver_reload", now=t + 25) == "escalate"
+
+    def test_recovery_clears_attempt_history(self):
+        tracker = RemediationTracker(window_seconds=1800, max_attempts=3)
+        tracker.record("wifi_reset", executed=True, recovered=False, now=100.0)
+        assert len(tracker.failed_attempts(now=105.0)) == 1
+        tracker.record("nmcli_reconnect", executed=True, recovered=True, now=110.0)
+        assert len(tracker.failed_attempts(now=115.0)) == 0
+        assert "first attempt" in tracker.summary(now=115.0)
+
+    def test_escalation_cooldown_expires(self):
+        tracker = RemediationTracker(escalation_cooldown=60)
+        tracker.mark_escalated(now=100.0)
+        assert tracker.is_escalated(now=130.0) is True
+        assert tracker.escalation_remaining(now=130.0) == 30
+        assert tracker.is_escalated(now=161.0) is False
+
+    def test_dry_run_alert_succeeds(self):
+        assert send_escalation_alert("wlP9s9", "3 failures", dry_run=True) is True
+
+
+class _StubPlugin(DomainPlugin):
+    name = "systemd"
+    known_issues = "stub"
+    remediation_tiers = ("service_restart",)
+    allowed_action_names = ("service_restart",)
+
+    def __init__(self, domain_name: str = "systemd", tiers: tuple[str, ...] = ("service_restart",)):
+        self.name = domain_name
+        self.remediation_tiers = tiers
+        self.allowed_action_names = tiers
+        self.reset_calls: list[str] = []
+        self.verify_result = PluginVerification(recovered=True, details={"ok": True})
+
+    def poll(self) -> list[IncidentEvent]:
+        return []
+
+    def verify(self, target: str) -> PluginVerification:
+        return self.verify_result
+
+    def reset_target(self, target: str) -> None:
+        self.reset_calls.append(target)
+
+
+class TestAuditLoggerHardening:
+    def test_enospc_does_not_crash_disk_plugin_journal_vacuum(self, tmp_path, monkeypatch):
+        audit_file = tmp_path / "audit.jsonl"
+        audit = AuditLogger(str(audit_file))
+
+        def fail_enospc(*_args, **_kwargs):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        monkeypatch.setattr(Path, "open", fail_enospc)
+        if os.name != "nt":
+            monkeypatch.setattr(os, "open", fail_enospc)
+
+        disk_plugin = _StubPlugin(domain_name="disk", tiers=("journal_vacuum", "pkg_cache_clean"))
+        disk_plugin.verify_result = PluginVerification(recovered=True, details={"space_pct": 62.0})
+        executor = SecureExecutor(audit, dry_run=True, automated=True)
+        executed_actions: list[tuple[str, str]] = []
+        orig_exec = executor.execute_for_target
+
+        def spy_exec(action, target, reason="", **kw):
+            executed_actions.append((action, target))
+            return orig_exec(action, target, reason, **kw)
+
+        executor.execute_for_target = spy_exec  # type: ignore[method-assign]
+
+        def fake_domain_agent(**_kw):
+            return (
+                DiagnosisResult(issue_detected=True, issue_type="disk_journal_bloat", severity="critical"),
+                ActionDecision(action="journal_vacuum", confidence=0.95),
+                "Journald exceeded cap",
+            )
+
+        orch = MultiDomainOrchestrator(
+            plugins=[disk_plugin],
+            executor=executor,
+            audit=audit,
+            domain_agent=fake_domain_agent,  # type: ignore[arg-type]
+            post_reset_sleep=0.0,
+            dry_run=True,
+        )
+        event = IncidentEvent(
+            domain="disk",
+            target="/",
+            metrics={"mount": "/", "space_pct": 100.0},
+            recent_logs="journalctl --disk-usage: 3.2G",
+            auto_remediate_allowed=True,
+        )
+        # Must NOT raise OSError(ENOSPC) and must still execute journal_vacuum
+        orch.handle_event(event)
+        assert executed_actions == [("journal_vacuum", "/")]
+        assert disk_plugin.reset_calls == ["/"]
+
+    def test_audit_write_does_not_mutate_caller_dict(self, tmp_path):
+        audit = AuditLogger(str(tmp_path / "audit.jsonl"))
+        caller_record = {"event": "custom", "value": 42}
+        assert audit._write(caller_record) is True
+        assert "ts" not in caller_record
+
+    def test_audit_posix_sets_0600_permissions(self, tmp_path, monkeypatch):
+        audit = AuditLogger(str(tmp_path / "audit.jsonl"))
+        open_calls: list[tuple] = []
+        chmod_calls: list[tuple] = []
+
+        def fake_os_open(path, flags, mode):
+            open_calls.append((path, flags, mode))
+            return 99
+
+        def fake_os_fdopen(fd, mode, encoding="utf-8"):
+            return io.StringIO()
+
+        def fake_chmod(path, mode):
+            chmod_calls.append((str(path), mode))
+
+        monkeypatch.setattr("sysadmin.audit.os.name", "posix")
+        monkeypatch.setattr("sysadmin.audit.os.open", fake_os_open)
+        monkeypatch.setattr("sysadmin.audit.os.fdopen", fake_os_fdopen)
+        monkeypatch.setattr("sysadmin.audit.os.chmod", fake_chmod)
+
+        assert audit._write({"event": "perm_check"}) is True
+        assert open_calls and open_calls[0][2] == 0o600
+        assert chmod_calls == [(str(audit.path), 0o600)]
+
+
+class TestOrchestratorSafetyGatesAndLowConfidenceLoop:
+    def test_unlisted_service_with_action_none_still_escalates(self, tmp_path):
+        audit = AuditLogger(str(tmp_path / "audit.jsonl"))
+        plugin = _StubPlugin(domain_name="systemd", tiers=("service_restart",))
+        executor = SecureExecutor(audit, dry_run=True, automated=True)
+
+        def fake_agent(**_kw):
+            return (
+                DiagnosisResult(issue_detected=True, issue_type="service_crash", severity="critical"),
+                ActionDecision(action="none", confidence=0.9),
+                "Service is monitor-only",
+            )
+
+        orch = MultiDomainOrchestrator(
+            plugins=[plugin],
+            executor=executor,
+            audit=audit,
+            domain_agent=fake_agent,  # type: ignore[arg-type]
+            post_reset_sleep=0.0,
+            dry_run=True,
+        )
+        orch.handle_event(
+            IncidentEvent(
+                domain="systemd",
+                target="sshd.service",
+                metrics={"unit": "sshd.service", "active_state": "failed"},
+                recent_logs="sshd crashed",
+                auto_remediate_allowed=False,
+            )
+        )
+        records = [json.loads(line) for line in (tmp_path / "audit.jsonl").read_text().splitlines()]
+        esc = [r for r in records if r["event"] == "escalation"]
+        assert len(esc) == 1
+        assert esc[0]["target"] == "sshd.service"
+        assert "Monitor Only" in esc[0]["reason"]
+
+    def test_disk_data_growth_with_action_none_still_escalates(self, tmp_path):
+        audit = AuditLogger(str(tmp_path / "audit.jsonl"))
+        plugin = _StubPlugin(domain_name="disk", tiers=("journal_vacuum", "pkg_cache_clean"))
+        executor = SecureExecutor(audit, dry_run=True, automated=True)
+
+        def fake_agent(**_kw):
+            return (
+                DiagnosisResult(issue_detected=True, issue_type="disk_data_growth", severity="critical"),
+                ActionDecision(action="none", confidence=0.85),
+                "Database volume growing",
+            )
+
+        orch = MultiDomainOrchestrator(
+            plugins=[plugin],
+            executor=executor,
+            audit=audit,
+            domain_agent=fake_agent,  # type: ignore[arg-type]
+            post_reset_sleep=0.0,
+            dry_run=True,
+        )
+        orch.handle_event(
+            IncidentEvent(
+                domain="disk",
+                target="/",
+                metrics={"mount": "/", "space_pct": 94.0},
+                recent_logs="/var/lib/postgresql 45G",
+                auto_remediate_allowed=True,
+            )
+        )
+        records = [json.loads(line) for line in (tmp_path / "audit.jsonl").read_text().splitlines()]
+        esc = [r for r in records if r["event"] == "escalation"]
+        assert len(esc) == 1
+        assert "disk_data_growth" in esc[0]["reason"]
+        assert [r for r in records if r["event"] == "action"] == []
+
+    def test_repeated_low_confidence_applies_cooldown_and_escalates(self, tmp_path):
+        audit = AuditLogger(str(tmp_path / "audit.jsonl"))
+        plugin = _StubPlugin(domain_name="systemd", tiers=("service_restart",))
+        executor = SecureExecutor(audit, dry_run=True, automated=True)
+        calls = 0
+
+        def fake_agent(**_kw):
+            nonlocal calls
+            calls += 1
+            return (
+                DiagnosisResult(issue_detected=True, issue_type="service_crash", severity="warning"),
+                ActionDecision(action="service_restart", confidence=0.4),
+                "Uncertain root cause",
+            )
+
+        event = IncidentEvent(
+            domain="systemd",
+            target="nginx.service",
+            metrics={"unit": "nginx.service"},
+            recent_logs="ambiguous error",
+            auto_remediate_allowed=True,
+        )
+
+        # First verify cooldown blocks immediate back-to-back LLM calls
+        orch_cd = MultiDomainOrchestrator(
+            plugins=[plugin],
+            executor=executor,
+            audit=audit,
+            domain_agent=fake_agent,  # type: ignore[arg-type]
+            cooldown=300.0,
+            max_escalation_attempts=2,
+            post_reset_sleep=0.0,
+            dry_run=True,
+        )
+        orch_cd.handle_event(event)
+        orch_cd.handle_event(event)
+        assert calls == 1
+
+        # With cooldown=0, repeated low-confidence diagnoses escalate after max_escalation_attempts
+        calls = 0
+        orch_esc = MultiDomainOrchestrator(
+            plugins=[plugin],
+            executor=executor,
+            audit=audit,
+            domain_agent=fake_agent,  # type: ignore[arg-type]
+            cooldown=0.0,
+            max_escalation_attempts=2,
+            post_reset_sleep=0.0,
+            dry_run=True,
+        )
+        orch_esc.handle_event(event)
+        orch_esc.handle_event(event)
+        orch_esc.handle_event(event)  # Halted by escalation
+        assert calls == 2
+        records = [json.loads(line) for line in (tmp_path / "audit.jsonl").read_text().splitlines()]
+        esc = [r for r in records if r["event"] == "escalation"]
+        assert len(esc) == 1
+        assert "low-confidence" in esc[0]["reason"]
+
+
+class TestEscalationAlertAndWebhookValidation:
+    def test_nonzero_notify_send_without_webhook_returns_false(self):
+        failed_proc = subprocess.CompletedProcess(["notify-send"], 1, stdout=b"", stderr=b"no display")
+        with patch("sysadmin.escalation.subprocess.run", return_value=failed_proc):
+            res = send_escalation_alert_detailed("wlP9s9", "3 failures", webhook_url="", dry_run=False)
+            ok = send_escalation_alert("wlP9s9", "3 failures", webhook_url="", dry_run=False)
+        assert res.notified is False
+        assert res.webhook_notified is False
+        assert res.desktop_notified is False
+        assert ok is False
+
+    @pytest.mark.parametrize(
+        "bad_url",
+        ["file:///etc/passwd", "ftp://example.com/hook", "javascript:alert(1)", "http://", "not-a-url"],
+    )
+    def test_invalid_webhook_schemes_rejected_without_urlopen(self, bad_url):
+        assert validate_webhook_url(bad_url) is False
+        with (
+            patch("sysadmin.escalation.urllib.request.urlopen") as mock_open,
+            patch("sysadmin.escalation.subprocess.run", side_effect=FileNotFoundError),
+        ):
+            res = send_escalation_alert_detailed("wlP9s9", "test", webhook_url=bad_url, dry_run=False)
+        mock_open.assert_not_called()
+        assert res.webhook_notified is False
+        assert res.notified is False
+
+    def test_valid_https_webhook_sets_webhook_notified_and_audit_fields(self, tmp_path):
+        class _FakeResp:
+            status = 204
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+        with (
+            patch("sysadmin.escalation.urllib.request.urlopen", return_value=_FakeResp()),
+            patch("sysadmin.escalation.subprocess.run", return_value=SimpleNamespace(returncode=1)),
+        ):
+            res = send_escalation_alert_detailed(
+                "nginx.service",
+                "restart failed",
+                webhook_url="https://hooks.example.test/sysadmin",
+                dry_run=False,
+                domain="systemd",
+            )
+        assert res.notified is True
+        assert res.webhook_notified is True
+        assert res.desktop_notified is False
+
+        audit = AuditLogger(str(tmp_path / "audit.jsonl"))
+        audit.log_escalation(
+            iface="nginx.service",
+            reason="restart failed",
+            attempts=[],
+            notified=res.notified,
+            domain="systemd",
+            webhook_notified=res.webhook_notified,
+            desktop_notified=res.desktop_notified,
+        )
+        rec = json.loads((tmp_path / "audit.jsonl").read_text(encoding="utf-8").splitlines()[0])
+        assert rec["notified"] is True
+        assert rec["webhook_notified"] is True
+        assert rec["desktop_notified"] is False
+
+
+class TestMultiDomainOrchestrator:
+    def test_hybrid_systemd_remediates_whitelisted_and_hard_gates_unlisted(self, tmp_path):
+        audit_file = tmp_path / "audit.jsonl"
+        audit = AuditLogger(str(audit_file))
+        executor = SecureExecutor(audit, dry_run=True, allowed_services=["nginx.service"])
+
+        scenarios = [
+            {
+                "failed": [
+                    {"unit": "nginx.service", "result": "exit-code", "logs": "worker segfault"},
+                    {"unit": "sshd.service", "result": "exit-code", "logs": "bad config"},
+                ]
+            }
+        ]
+        plugin = SystemdPlugin(
+            allowed_services=["nginx.service"],
+            max_failures=1,
+            simulate=True,
+            simulated_scenarios=scenarios,
+        )
+
+        # Even if LLM mistakenly proposes service_restart for sshd.service, orchestrator MUST hard-gate to escalate
+        fake_domain_agent = MagicMock(
+            side_effect=[
+                (
+                    DiagnosisResult(issue_detected=True, issue_type="service_crash", severity="critical"),
+                    ActionDecision(action="service_restart", confidence=0.95),
+                    "Worker crashed; restart whitelisted nginx.service",
+                ),
+                (
+                    DiagnosisResult(issue_detected=True, issue_type="service_config_error", severity="critical"),
+                    ActionDecision(action="service_restart", confidence=0.95),
+                    "Bad sshd_config line 42",
+                ),
+            ]
+        )
+
+        orch = MultiDomainOrchestrator(
+            plugins=[plugin],
+            executor=executor,
+            audit=audit,
+            domain_agent=fake_domain_agent,
+            interval=0.0,
+            cooldown=0.0,
+            post_reset_sleep=0.0,
+            dry_run=True,
+        )
+        handled = orch.run_once()
+        assert handled == 2
+
+        records = [json.loads(line) for line in audit_file.read_text(encoding="utf-8").splitlines()]
+        intents = [r for r in records if r["event"] == "intent"]
+        escalations = [r for r in records if r["event"] == "escalation"]
+        verifications = [r for r in records if r["event"] == "verification"]
+
+        # Only nginx.service was executed and verified
+        assert len(intents) == 1
+        assert intents[0]["params"] == {"service": "nginx.service"}
+        assert len(verifications) == 1
+        assert verifications[0]["target"] == "nginx.service"
+        assert verifications[0]["recovered"] is True
+
+        # sshd.service was diagnosed and escalated without any systemctl execution
+        assert len(escalations) == 1
+        assert escalations[0]["target"] == "sshd.service"
+        assert "Hybrid Policy" in escalations[0]["reason"]
+
+    def test_disk_journal_bloat_executes_vacuum_and_verifies(self, tmp_path):
+        audit_file = tmp_path / "disk_audit.jsonl"
+        audit = AuditLogger(str(audit_file))
+        executor = SecureExecutor(audit, dry_run=True)
+
+        plugin = DiskPlugin(
+            space_threshold=85.0,
+            max_failures=1,
+            simulate=True,
+            simulated_samples=[
+                {"mount": "/", "space_pct": 92.0, "inode_pct": 22.0, "logs": "4.8G /var/log/journal"}
+            ],
+        )
+        fake_domain_agent = MagicMock(
+            return_value=(
+                DiagnosisResult(issue_detected=True, issue_type="disk_journal_bloat", severity="critical"),
+                ActionDecision(action="journal_vacuum", confidence=0.92),
+                "Journal logs consuming 4.8G on /",
+            )
+        )
+        orch = MultiDomainOrchestrator(
+            plugins=[plugin],
+            executor=executor,
+            audit=audit,
+            domain_agent=fake_domain_agent,
+            interval=0.0,
+            cooldown=0.0,
+            post_reset_sleep=0.0,
+            dry_run=True,
+        )
+        assert orch.run_once() == 1
+
+        records = [json.loads(line) for line in audit_file.read_text(encoding="utf-8").splitlines()]
+        intents = [r for r in records if r["event"] == "intent"]
+        verifications = [r for r in records if r["event"] == "verification"]
+        assert len(intents) == 1
+        assert intents[0]["action"] == "journal_vacuum"
+        assert verifications[0]["domain"] == "disk"
+        assert verifications[0]["recovered"] is True
+
+    def test_disk_data_growth_forces_escalation_without_vacuum(self, tmp_path):
+        audit_file = tmp_path / "disk_data_audit.jsonl"
+        audit = AuditLogger(str(audit_file))
+        executor = SecureExecutor(audit, dry_run=True)
+
+        plugin = DiskPlugin(
+            space_threshold=85.0,
+            max_failures=1,
+            simulate=True,
+            simulated_samples=[
+                {"mount": "/", "space_pct": 93.0, "inode_pct": 28.0, "logs": "42G /var/lib/postgresql/16/main"}
+            ],
+        )
+        fake_domain_agent = MagicMock(
+            return_value=(
+                DiagnosisResult(issue_detected=True, issue_type="disk_data_growth", severity="critical"),
+                ActionDecision(action="journal_vacuum", confidence=0.90),
+                "PostgreSQL data directory driving disk usage",
+            )
+        )
+        orch = MultiDomainOrchestrator(
+            plugins=[plugin],
+            executor=executor,
+            audit=audit,
+            domain_agent=fake_domain_agent,
+            interval=0.0,
+            cooldown=0.0,
+            post_reset_sleep=0.0,
+            dry_run=True,
+        )
+        assert orch.run_once() == 1
+
+        records = [json.loads(line) for line in audit_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+        intents = [r for r in records if r["event"] == "intent"]
+        escalations = [r for r in records if r["event"] == "escalation"]
+        assert len(intents) == 0
+        assert len(escalations) == 1
+        assert escalations[0]["target"] == "/"
+        assert "Issue Policy - disk_data_growth" in escalations[0]["reason"]
+
+    def test_whitelisted_service_config_error_forces_escalation(self, tmp_path):
+        audit_file = tmp_path / "nginx_cfg_audit.jsonl"
+        audit = AuditLogger(str(audit_file))
+        executor = SecureExecutor(audit, dry_run=True, allowed_services=["nginx.service"])
+
+        plugin = SystemdPlugin(
+            allowed_services=["nginx.service"],
+            max_failures=1,
+            simulate=True,
+            simulated_scenarios=[
+                {"failed": [{"unit": "nginx.service", "result": "exit-code", "logs": "nginx.conf syntax error"}]}
+            ],
+        )
+        fake_domain_agent = MagicMock(
+            return_value=(
+                DiagnosisResult(issue_detected=True, issue_type="service_config_error", severity="critical"),
+                ActionDecision(action="service_restart", confidence=0.95),
+                "Invalid nginx.conf directive",
+            )
+        )
+        orch = MultiDomainOrchestrator(
+            plugins=[plugin],
+            executor=executor,
+            audit=audit,
+            domain_agent=fake_domain_agent,
+            interval=0.0,
+            cooldown=0.0,
+            post_reset_sleep=0.0,
+            dry_run=True,
+        )
+        assert orch.run_once() == 1
+
+        records = [json.loads(line) for line in audit_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+        intents = [r for r in records if r["event"] == "intent"]
+        escalations = [r for r in records if r["event"] == "escalation"]
+        assert len(intents) == 0
+        assert len(escalations) == 1
+        assert escalations[0]["target"] == "nginx.service"
+        assert "Issue Policy - service_config_error" in escalations[0]["reason"]
+
+
+class _RaisingPlugin(DomainPlugin):
+    name = "broken"
+    known_issues = "broken"
+    remediation_tiers = ()
+    allowed_action_names = ()
+
+    def poll(self) -> list[IncidentEvent]:
+        raise RuntimeError("boom during poll")
+
+    def verify(self, target: str) -> PluginVerification:
+        raise RuntimeError("boom during verify")
+
+    def reset_target(self, target: str) -> None:
+        pass
+
+
+class _HealthyOneShotPlugin(DomainPlugin):
+    name = "disk"
+    known_issues = "disk"
+    remediation_tiers = ("journal_vacuum",)
+    allowed_action_names = ("journal_vacuum",)
+
+    def __init__(self, fail_verify: bool = False):
+        self.fail_verify = fail_verify
+        self.emitted = False
+
+    def poll(self) -> list[IncidentEvent]:
+        if self.emitted:
+            return []
+        self.emitted = True
+        return [
+            IncidentEvent(
+                domain="disk",
+                target="/",
+                metrics={"mount": "/", "space_pct": 92.0, "inode_pct": 15.0},
+                recent_logs="4.5G /var/log/journal",
+                auto_remediate_allowed=True,
+            )
+        ]
+
+    def verify(self, target: str) -> PluginVerification:
+        if self.fail_verify:
+            raise RuntimeError("verify crashed")
+        return PluginVerification(recovered=True, details={"mount": target, "space_pct": 60.0})
+
+    def reset_target(self, target: str) -> None:
+        pass
+
+
+class TestOrchestratorIsolationAndUnification:
+    def test_raising_plugin_does_not_halt_sibling_plugins(self, tmp_path):
+        audit_file = tmp_path / "audit.jsonl"
+        audit = AuditLogger(str(audit_file))
+        exe = SecureExecutor(audit, dry_run=True, automated=True)
+
+        sibling = _HealthyOneShotPlugin()
+        fake_diag = MagicMock(
+            return_value=DiagnosisResult(
+                issue_detected=True, issue_type="disk_journal_bloat", severity="critical"
+            )
+        )
+        orch = MultiDomainOrchestrator(
+            plugins=[_RaisingPlugin(), sibling],
+            executor=exe,
+            audit=audit,
+            diagnoser=fake_diag,
+            cooldown=0.0,
+            post_reset_sleep=0.0,
+            dry_run=True,
+        )
+        handled = orch.run_once()
+        assert handled == 1
+        assert fake_diag.call_count == 1
+
+        records = [json.loads(ln) for ln in audit_file.read_text(encoding="utf-8").splitlines()]
+        errors = [r for r in records if r["event"] == "error"]
+        intents = [r for r in records if r["event"] == "intent"]
+        assert len(errors) == 1
+        assert errors[0]["stage"] == "poll:broken"
+        assert len(intents) == 1
+        assert intents[0]["action"] == "journal_vacuum"
+
+    def test_verify_exception_is_isolated_and_logged(self, tmp_path):
+        audit_file = tmp_path / "audit.jsonl"
+        audit = AuditLogger(str(audit_file))
+        exe = SecureExecutor(audit, dry_run=True, automated=True)
+
+        plugin = _HealthyOneShotPlugin(fail_verify=True)
+        fake_diag = MagicMock(
+            return_value=DiagnosisResult(
+                issue_detected=True, issue_type="disk_journal_bloat", severity="critical"
+            )
+        )
+        orch = MultiDomainOrchestrator(
+            plugins=[plugin],
+            executor=exe,
+            audit=audit,
+            diagnoser=fake_diag,
+            cooldown=0.0,
+            post_reset_sleep=0.0,
+            dry_run=True,
+        )
+        assert orch.run_once() == 1
+        records = [json.loads(ln) for ln in audit_file.read_text(encoding="utf-8").splitlines()]
+        verify_errors = [r for r in records if r["event"] == "error" and r["stage"] == "verify:disk"]
+        assert len(verify_errors) == 1
+
+
+class TestAuditRotationAndMultiDomainCorrelation:
+    def test_audit_log_rotation_bounds_file_size(self, tmp_path):
+        audit_path = tmp_path / "audit.jsonl"
+        audit = AuditLogger(str(audit_path), max_bytes=250, backup_count=2)
+        for idx in range(15):
+            audit.log_error("rot", f"event-{idx}-" + ("x" * 60))
+
+        assert audit_path.exists()
+        assert (tmp_path / "audit.jsonl.1").exists()
+        assert (tmp_path / "audit.jsonl.2").exists()
+        assert not (tmp_path / "audit.jsonl.3").exists()
+
+    def test_interleaved_multidomain_correlation_by_incident_id_and_filters_sim_dryrun(self, tmp_path):
+        audit_path = tmp_path / "audit.jsonl"
+        prod_audit = AuditLogger(str(audit_path), mode="enforce", simulated=False)
+        sim_audit = AuditLogger(str(audit_path), mode="enforce", simulated=True)
+        dry_audit = AuditLogger(str(audit_path), mode="dry_run", simulated=False)
+
+        # Interleaved incident A (wifi), B (systemd), C (disk)
+        prod_audit.log_decision(
+            diag={"issue_detected": True, "issue_type": "wifi_rx_degraded", "severity": "critical"},
+            decision={"action": "wifi_reset", "confidence": 1.0},
+            reason="wifi",
+            metrics={"interface": "wlP9s9", "state": "up", "rx_mbps": 5.0, "tx_mbps": 300.0, "signal": -50},
+            domain="wifi",
+            target="wlP9s9",
+            incident_id="inc-wifi-1",
+        )
+        prod_audit.log_decision(
+            diag={"issue_detected": True, "issue_type": "service_crash", "severity": "critical"},
+            decision={"action": "service_restart", "confidence": 1.0},
+            reason="systemd",
+            metrics={"unit": "nginx.service", "active_state": "failed"},
+            domain="systemd",
+            target="nginx.service",
+            incident_id="inc-sys-1",
+        )
+        prod_audit.log_decision(
+            diag={"issue_detected": True, "issue_type": "disk_journal_bloat", "severity": "critical"},
+            decision={"action": "journal_vacuum", "confidence": 1.0},
+            reason="disk",
+            metrics={"mount": "/var", "space_pct": 91.0, "inode_pct": 12.0},
+            domain="disk",
+            target="/var",
+            incident_id="inc-disk-1",
+        )
+        # Simulated & dry-run entries that must be excluded by default
+        sim_audit.log_decision(
+            diag={"issue_detected": False, "issue_type": "none", "severity": "none"},
+            decision={"action": "none", "confidence": 1.0},
+            reason="sim healthy",
+            metrics={"mount": "/", "space_pct": 40.0},
+            domain="disk",
+            target="/",
+            incident_id="inc-sim-1",
+        )
+        dry_audit.log_decision(
+            diag={"issue_detected": False, "issue_type": "none", "severity": "none"},
+            decision={"action": "none", "confidence": 1.0},
+            reason="dry healthy",
+            metrics={"mount": "/", "space_pct": 40.0},
+            domain="disk",
+            target="/",
+            incident_id="inc-dry-1",
+        )
+
+        # Out-of-order verifications correlated strictly by incident_id
+        prod_audit.log_plugin_verification(
+            "disk", "/var", "journal_vacuum", True, {"space_pct": 61.0}, incident_id="inc-disk-1"
+        )
+        prod_audit.log_verification(
+            "wifi_reset", True, "up", 550.0, 560.0, -45, True, incident_id="inc-wifi-1", target="wlP9s9"
+        )
+        prod_audit.log_plugin_verification(
+            "systemd", "nginx.service", "service_restart", True, {"active_state": "active"}, incident_id="inc-sys-1"
+        )
+
+        incidents = extract_verified_incidents(audit_path, only_recovered=True)
+        assert len(incidents) == 3
+        by_id = {inc["incident_id"]: inc for inc in incidents}
+        assert by_id["inc-wifi-1"]["domain"] == "wifi"
+        assert by_id["inc-wifi-1"]["expected_action"] == "wifi_reset"
+        assert by_id["inc-sys-1"]["domain"] == "systemd"
+        assert by_id["inc-sys-1"]["expected_action"] == "service_restart"
+        assert by_id["inc-disk-1"]["domain"] == "disk"
+        assert by_id["inc-disk-1"]["expected_action"] == "journal_vacuum"
+
+        # Multi-domain incident DSPy examples parse cleanly without KeyError
+        inc_examples = audit_to_dspy_examples(audit_path, target="incident", only_recovered=True)
+        assert len(inc_examples) == 3
+
+        # Including simulated & dry_run exposes the extra 2 entries
+        with_all = extract_verified_incidents(
+            audit_path, only_recovered=True, include_simulated=True, include_dry_run=True
+        )
+        assert len(with_all) == 5
+
+
+class _StubServicePlugin(DomainPlugin):
+    name = "systemd"
+    known_issues = "systemd issues"
+    remediation_tiers = ("service_restart",)
+    allowed_action_names = ("service_restart",)
+
+    def __init__(
+        self,
+        *,
+        target: str = "nginx.service",
+        healthy: bool = False,
+        verify_recovered: bool = False,
+        auto_remediate_allowed: bool = True,
+        logs: str = "nginx worker segfault",
+    ):
+        self.target = target
+        self.healthy = healthy
+        self.verify_recovered = verify_recovered
+        self.auto_remediate_allowed = auto_remediate_allowed
+        self.logs = logs
+        self.collect_calls = 0
+
+    def check_health(self) -> list[HealthCandidate]:
+        if self.healthy:
+            return []
+        return [
+            HealthCandidate(
+                domain=self.name,
+                target=self.target,
+                metrics={"unit": self.target, "active_state": "failed", "sub_state": "failed"},
+                auto_remediate_allowed=self.auto_remediate_allowed,
+                precollected_logs=self.logs,
+            )
+        ]
+
+    def collect_context(self, candidate: HealthCandidate) -> IncidentEvent:
+        self.collect_calls += 1
+        return IncidentEvent(
+            domain=candidate.domain,
+            target=candidate.target,
+            metrics=dict(candidate.metrics),
+            recent_logs=candidate.precollected_logs or self.logs,
+            auto_remediate_allowed=candidate.auto_remediate_allowed,
+        )
+
+    def poll(self) -> list[IncidentEvent]:
+        return [self.collect_context(c) for c in self.check_health()]
+
+    def verify(self, target: str) -> PluginVerification:
+        return PluginVerification(
+            recovered=self.healthy or self.verify_recovered,
+            details={"unit": target, "active_state": "active" if (self.healthy or self.verify_recovered) else "failed"},
+        )
+
+    def reset_target(self, target: str) -> None:
+        pass
+
+
+class _StubDiskPlugin(DomainPlugin):
+    name = "disk"
+    known_issues = "disk issues"
+    remediation_tiers = ("journal_vacuum", "pkg_cache_clean")
+    allowed_action_names = ("journal_vacuum", "pkg_cache_clean")
+
+    def poll(self) -> list[IncidentEvent]:
+        return [
+            IncidentEvent(
+                domain="disk",
+                target="/",
+                metrics={"mount": "/", "space_pct": 93.0, "inode_pct": 20.0},
+                recent_logs="6.2G /var/log/journal",
+                auto_remediate_allowed=True,
+            )
+        ]
+
+    def verify(self, target: str) -> PluginVerification:
+        return PluginVerification(recovered=True, details={"mount": target, "space_pct": 58.0})
+
+    def reset_target(self, target: str) -> None:
+        pass
+
+
+class TestPersistentStateStatusAndAck:
+    def test_state_store_atomic_roundtrip_and_corrupt_recovery(self, tmp_path):
+        state_file = tmp_path / "state.json"
+        store = StateStore(state_file)
+        assert store.save({"active_plugins": ["systemd", "disk"], "mode": "enforce", "targets": {}}) is True
+        loaded = store.load()
+        assert loaded["active_plugins"] == ["systemd", "disk"]
+        assert loaded["updated_at"] is not None
+
+        # Corrupt JSON recovers cleanly without crashing
+        state_file.write_text("{corrupt json", encoding="utf-8")
+        recovered = store.load()
+        assert recovered["targets"] == {}
+
+        # Invalid target key rejected
+        with pytest.raises(ValueError, match="<domain>:<target>"):
+            parse_target_key("nginx.service")
+
+    def test_halt_survives_restart_stays_halted_past_30m_and_clears_on_ack_or_healthy(self, tmp_path):
+        state_path = tmp_path / "state.json"
+        audit_path = tmp_path / "audit.jsonl"
+        store = StateStore(state_path)
+        audit = AuditLogger(str(audit_path))
+        exe = SecureExecutor(audit, dry_run=True, allowed_services=["nginx.service"], automated=True)
+
+        now_box = [1000.0]
+        plugin1 = _StubServicePlugin(verify_recovered=False)
+        diag = MagicMock(
+            return_value=DiagnosisResult(issue_detected=True, issue_type="service_crash", severity="critical")
+        )
+
+        # Instance 1: exhaust max_escalation_attempts=1 -> halted and persisted to state.json
+        orch1 = MultiDomainOrchestrator(
+            plugins=[plugin1],
+            executor=exe,
+            audit=audit,
+            diagnoser=diag,
+            cooldown=0.0,
+            post_reset_sleep=0.0,
+            max_escalation_attempts=1,
+            escalation_cooldown=1800.0,
+            dry_run=True,
+            state_store=store,
+            halt_until_ack=True,
+            clock=lambda: now_box[0],
+        )
+        assert orch1.run_once() == 1
+        assert diag.call_count == 1
+
+        persisted = store.load()
+        assert persisted["targets"]["systemd:nginx.service"]["halted"] is True
+
+        # Instance 2 (simulated daemon restart) past 30 minutes (t = 1000 + 2000 = 3000):
+        # MUST remain halted (no re-execution, no LLM call), emits exponential-backoff reminder instead.
+        now_box[0] = 3000.0
+        plugin2 = _StubServicePlugin(verify_recovered=False)
+        diag2 = MagicMock(
+            return_value=DiagnosisResult(issue_detected=True, issue_type="service_crash", severity="critical")
+        )
+        orch2 = MultiDomainOrchestrator(
+            plugins=[plugin2],
+            executor=exe,
+            audit=audit,
+            diagnoser=diag2,
+            cooldown=0.0,
+            post_reset_sleep=0.0,
+            max_escalation_attempts=1,
+            escalation_cooldown=1800.0,
+            dry_run=True,
+            state_store=store,
+            halt_until_ack=True,
+            clock=lambda: now_box[0],
+        )
+        assert orch2.run_once() == 0
+        assert diag2.call_count == 0
+        assert store.load()["targets"]["systemd:nginx.service"]["reminder_count"] == 1
+
+        # External `sysadmin ack systemd:nginx.service` clears halt and re-enables remediation
+        ok, msg = store.ack("systemd:nginx.service")
+        assert ok is True
+        assert "Acknowledged" in msg
+        assert store.load()["targets"]["systemd:nginx.service"]["halted"] is False
+
+        now_box[0] = 3010.0
+        assert orch2.run_once() == 1
+        assert diag2.call_count == 1
+        assert store.load()["targets"]["systemd:nginx.service"]["halted"] is True
+
+        # Healthy observation automatically clears the halt without needing manual ack
+        plugin2.healthy = True
+        now_box[0] = 3020.0
+        assert orch2.run_once() == 0
+        assert store.load()["targets"]["systemd:nginx.service"]["halted"] is False
+
+    def test_cli_status_and_ack_commands(self, tmp_path, capsys):
+        state_path = tmp_path / "state.json"
+        audit_path = tmp_path / "audit.jsonl"
+        store = StateStore(state_path)
+        store.save(
+            {
+                "active_plugins": ["systemd", "disk"],
+                "mode": "enforce",
+                "targets": {
+                    "systemd:nginx.service": {
+                        "domain": "systemd",
+                        "target": "nginx.service",
+                        "halted": True,
+                        "halt_reason": "Exhausted attempts",
+                        "halted_at": 100.0,
+                        "escalated_until": 1900.0,
+                        "reminder_count": 1,
+                        "attempts": [{"ts": 100.0, "action": "service_restart", "executed": True, "recovered": False}],
+                        "last_action_ts": 0.0,
+                    }
+                },
+            }
+        )
+        AuditLogger(str(audit_path)).log_escalation(
+            iface="nginx.service", reason="Exhausted attempts", attempts=[], notified=True, domain="systemd"
+        )
+
+        # `sysadmin status --json`
+        with patch.object(
+            sys,
+            "argv",
+            ["sysadmin", "status", "--state-path", str(state_path), "--audit-path", str(audit_path), "--json"],
+        ):
+            cli.main()
+        out = json.loads(capsys.readouterr().out)
+        assert len(out["active_halts"]) == 1
+        assert out["active_halts"][0]["target"] == "systemd:nginx.service"
+        assert len(out["recent_incidents"]) == 1
+
+        # `sysadmin ack systemd:nginx.service` exits 0
+        with patch.object(
+            sys, "argv", ["sysadmin", "ack", "systemd:nginx.service", "--state-path", str(state_path)]
+        ):
+            with pytest.raises(SystemExit) as exc:
+                cli.main()
+        assert exc.value.code == 0
+        assert store.load()["targets"]["systemd:nginx.service"]["halted"] is False
+
+
+class TestShadowModeAndReport:
+    def test_shadow_mode_records_shadow_actions_with_zero_sudo_invocations(self, tmp_path):
+        audit_path = tmp_path / "audit.jsonl"
+        audit = AuditLogger(str(audit_path), mode="shadow", simulated=False)
+        exe = SecureExecutor(audit, dry_run=False, allowed_services=["nginx.service"], automated=True)
+        plugin = _StubServicePlugin(verify_recovered=False)
+        diag = MagicMock(
+            return_value=DiagnosisResult(issue_detected=True, issue_type="service_crash", severity="critical")
+        )
+
+        orch = MultiDomainOrchestrator(
+            plugins=[plugin],
+            executor=exe,
+            audit=audit,
+            diagnoser=diag,
+            cooldown=0.0,
+            post_reset_sleep=0.0,
+            dry_run=False,
+            shadow=True,
+        )
+
+        with patch("sysadmin.executor.subprocess.run") as mock_subproc:
+            assert orch.run_once() == 1
+            mock_subproc.assert_not_called()
+
+        records = [json.loads(ln) for ln in audit_path.read_text(encoding="utf-8").splitlines()]
+        assert [r["event"] for r in records] == ["decision", "shadow_action"]
+        assert records[0]["mode"] == "shadow"
+        assert records[1]["mode"] == "shadow"
+        assert records[1]["would_execute"] == "service_restart"
+        assert "would have executed service_restart" in records[1]["message"]
+
+        # Shadow records must NOT pollute training dataset extraction by default
+        assert extract_verified_incidents(audit_path, only_recovered=True) == []
+
+    def test_report_summarizes_window_modes_and_targets(self, tmp_path, capsys):
+        audit_path = tmp_path / "audit.jsonl"
+        now = datetime(2026, 12, 19, 12, 0, tzinfo=timezone.utc)
+        old_ts = (now - timedelta(days=10)).isoformat()
+        recent_ts = (now - timedelta(days=1)).isoformat()
+
+        entries = [
+            # Outside 7-day window -> ignored
+            {
+                "ts": old_ts,
+                "event": "decision",
+                "mode": "shadow",
+                "domain": "disk",
+                "target": "/",
+                "diag": {"issue_detected": True, "issue_type": "disk_journal_bloat", "severity": "critical"},
+                "decision": {"action": "journal_vacuum", "confidence": 1.0},
+            },
+            # Inside 7-day window: shadow decision + shadow_action
+            {
+                "ts": recent_ts,
+                "event": "decision",
+                "mode": "shadow",
+                "domain": "systemd",
+                "target": "nginx.service",
+                "diag": {"issue_detected": True, "issue_type": "service_crash", "severity": "critical"},
+                "decision": {"action": "service_restart", "confidence": 1.0},
+            },
+            {
+                "ts": recent_ts,
+                "event": "shadow_action",
+                "mode": "shadow",
+                "domain": "systemd",
+                "target": "nginx.service",
+                "action": "service_restart",
+                "would_execute": "service_restart",
+            },
+            # Inside 7-day window: enforce escalation
+            {
+                "ts": recent_ts,
+                "event": "escalation",
+                "mode": "enforce",
+                "domain": "disk",
+                "target": "/",
+                "reason": "database growth",
+            },
+        ]
+        audit_path.write_text("\n".join(json.dumps(e) for e in entries) + "\n", encoding="utf-8")
+
+        summary = generate_report(audit_path, days=7.0, now=now)
+        assert summary["total_records"] == 3
+        assert summary["decisions"]["total"] == 1
+        assert summary["decisions"]["issues_detected"] == 1
+        assert summary["shadow_would_execute"] == {"service_restart": 1}
+        assert summary["escalations"] == 1
+        assert "systemd:nginx.service" in summary["targets"]
+
+        rendered = format_report(summary)
+        assert "Shadow would-run:  service_restart=1" in rendered
+        assert "systemd:nginx.service" in rendered
+
+        # CLI smoke test for `sysadmin report`
+        with patch.object(
+            sys, "argv", ["sysadmin", "report", "--audit-path", str(audit_path), "--days", "0", "--json"]
+        ):
+            cli.main()
+        cli_json = json.loads(capsys.readouterr().out)
+        assert cli_json["total_records"] == 4
+
+
+class TestLLMUnavailableResilience:
+    def test_consecutive_llm_failures_emit_rate_limited_alert_without_spam(self, tmp_path):
+        audit_path = tmp_path / "audit.jsonl"
+        audit = AuditLogger(str(audit_path))
+        exe = SecureExecutor(audit, dry_run=True, allowed_services=["nginx.service"], automated=True)
+        plugin = _StubServicePlugin()
+        now_box = [100.0]
+
+        failing_diag = MagicMock(side_effect=ConnectionError("Ollama connection refused"))
+        orch = MultiDomainOrchestrator(
+            plugins=[plugin],
+            executor=exe,
+            audit=audit,
+            diagnoser=failing_diag,
+            cooldown=0.0,
+            post_reset_sleep=0.0,
+            webhook_url="https://hooks.example.com/alert",
+            dry_run=True,
+            llm_failure_threshold=2,
+            llm_alert_cooldown=600.0,
+            clock=lambda: now_box[0],
+        )
+
+        with patch("sysadmin.orchestrator.send_escalation_alert_detailed") as mock_alert:
+            mock_alert.return_value = SimpleNamespace(notified=True, webhook_notified=True, desktop_notified=False)
+            # Failure 1: below threshold (2) -> no llm_unavailable alert yet
+            orch.run_once()
+            assert mock_alert.call_count == 0
+            # Failure 2: threshold reached -> 1 llm_unavailable alert + audit record
+            now_box[0] = 110.0
+            orch.run_once()
+            assert mock_alert.call_count == 1
+            assert mock_alert.call_args.kwargs["domain"] == "llm"
+            # Failure 3 within 600s cooldown -> NO spam
+            now_box[0] = 120.0
+            orch.run_once()
+            assert mock_alert.call_count == 1
+            # Failure 4 after 600s cooldown -> sends second alert
+            now_box[0] = 750.0
+            orch.run_once()
+            assert mock_alert.call_count == 2
+
+        records = [json.loads(ln) for ln in audit_path.read_text(encoding="utf-8").splitlines()]
+        unavail = [r for r in records if r["event"] == "llm_unavailable"]
+        assert len(unavail) == 2
+        assert unavail[0]["consecutive_failures"] == 2
+        assert unavail[1]["consecutive_failures"] == 4
+
+    def test_opt_in_deterministic_fallback_remediates_clear_crash_but_escalates_config_error(self, tmp_path):
+        audit_path = tmp_path / "audit.jsonl"
+        audit = AuditLogger(str(audit_path))
+        exe = SecureExecutor(audit, dry_run=True, allowed_services=["nginx.service"], automated=True)
+
+        # Case 1: clear systemd crash -> service_restart executes via deterministic fallback
+        plugin_crash = _StubServicePlugin(verify_recovered=True, logs="worker process exited on signal 11")
+        orch = MultiDomainOrchestrator(
+            plugins=[plugin_crash],
+            executor=exe,
+            audit=audit,
+            diagnoser=MagicMock(side_effect=TimeoutError("Ollama timed out")),
+            cooldown=0.0,
+            post_reset_sleep=0.0,
+            dry_run=True,
+            llm_failure_threshold=1,
+            deterministic_fallback=True,
+        )
+        assert orch.run_once() == 1
+        records = [json.loads(ln) for ln in audit_path.read_text(encoding="utf-8").splitlines()]
+        assert any(r["event"] == "intent" and r["action"] == "service_restart" for r in records)
+
+        # Case 2: config error in logs -> deterministic fallback classifies as service_config_error -> escalate!
+        audit_path2 = tmp_path / "audit2.jsonl"
+        audit2 = AuditLogger(str(audit_path2))
+        exe2 = SecureExecutor(audit2, dry_run=True, allowed_services=["nginx.service"], automated=True)
+        plugin_cfg = _StubServicePlugin(logs="nginx: configuration file /etc/nginx/nginx.conf test failed")
+        orch2 = MultiDomainOrchestrator(
+            plugins=[plugin_cfg],
+            executor=exe2,
+            audit=audit2,
+            diagnoser=MagicMock(side_effect=TimeoutError("Ollama timed out")),
+            cooldown=0.0,
+            post_reset_sleep=0.0,
+            dry_run=True,
+            llm_failure_threshold=1,
+            deterministic_fallback=True,
+        )
+        assert orch2.run_once() == 1
+        records2 = [json.loads(ln) for ln in audit_path2.read_text(encoding="utf-8").splitlines()]
+        assert not any(r["event"] == "intent" for r in records2)
+        assert any(r["event"] == "escalation" for r in records2)
+
+
+class TestForensicSnapshot:
+    def test_forensic_snapshot_linked_by_incident_id_and_enforces_retention(self, tmp_path):
+        forensics_dir = tmp_path / "forensics"
+        collector = ForensicCollector(output_dir=forensics_dir, max_snapshots=3, simulate=True)
+
+        # Create 5 snapshots -> retention keeps only the 3 newest
+        for idx in range(5):
+            path = collector.capture(
+                incident_id=f"inc-{idx:02d}",
+                domain="systemd",
+                target="nginx.service",
+                action="service_restart",
+                metrics={"unit": "nginx.service"},
+                recent_logs="segfault",
+            )
+            assert path is not None and path.exists()
+
+        remaining = sorted(p.name for p in forensics_dir.glob("*.json"))
+        assert len(remaining) == 3
+
+        # End-to-end orchestrator links forensic_snapshot to incident_id before executing action
+        audit_path = tmp_path / "audit.jsonl"
+        audit = AuditLogger(str(audit_path))
+        exe = SecureExecutor(audit, dry_run=True, allowed_services=["nginx.service"], automated=True)
+        plugin = _StubServicePlugin(verify_recovered=True)
+        diag = MagicMock(
+            return_value=DiagnosisResult(issue_detected=True, issue_type="service_crash", severity="critical")
+        )
+        orch = MultiDomainOrchestrator(
+            plugins=[plugin],
+            executor=exe,
+            audit=audit,
+            diagnoser=diag,
+            cooldown=0.0,
+            post_reset_sleep=0.0,
+            dry_run=True,
+            forensics=ForensicCollector(output_dir=tmp_path / "orch_forensics", max_snapshots=5, simulate=True),
+        )
+        assert orch.run_once() == 1
+
+        records = [json.loads(ln) for ln in audit_path.read_text(encoding="utf-8").splitlines()]
+        snaps = [r for r in records if r["event"] == "forensic_snapshot"]
+        intents = [r for r in records if r["event"] == "intent"]
+        assert len(snaps) == 1
+        assert len(intents) == 1
+        assert snaps[0]["incident_id"] == intents[0]["incident_id"]
+        snap_file = Path(snaps[0]["snapshot_path"])
+        assert snap_file.is_file()
+        snap_data = json.loads(snap_file.read_text(encoding="utf-8"))
+        assert snap_data["incident_id"] == intents[0]["incident_id"]
+        assert snap_data["planned_action"] == "service_restart"
+
+    def test_forensic_enospc_failure_never_blocks_remediation(self, tmp_path):
+        audit_path = tmp_path / "audit.jsonl"
+        audit = AuditLogger(str(audit_path))
+        exe = SecureExecutor(audit, dry_run=True, automated=True)
+        forensics = ForensicCollector(output_dir=tmp_path / "full_disk", simulate=True)
+        diag = MagicMock(
+            return_value=DiagnosisResult(issue_detected=True, issue_type="disk_journal_bloat", severity="critical")
+        )
+        orch = MultiDomainOrchestrator(
+            plugins=[_StubDiskPlugin()],
+            executor=exe,
+            audit=audit,
+            diagnoser=diag,
+            cooldown=0.0,
+            post_reset_sleep=0.0,
+            dry_run=True,
+            forensics=forensics,
+        )
+
+        with patch.object(
+            ForensicCollector,
+            "capture",
+            side_effect=OSError(errno.ENOSPC, "No space left on device"),
+        ):
+            assert orch.run_once() == 1
+
+        records = [json.loads(ln) for ln in audit_path.read_text(encoding="utf-8").splitlines()]
+        assert any(r["event"] == "intent" and r["action"] == "journal_vacuum" for r in records)
