@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Any
 
 from .constants import (
     ALLOWED_ACTIONS,
@@ -64,6 +65,7 @@ class PolicyEngine:
         tiers: Sequence[str] | None = None,
         max_attempts: int = DEFAULT_MAX_ESCALATION_ATTEMPTS,
         policy_note: str = "",
+        config_drift: Any | None = None,
     ) -> ActionPlan:
         """Map a structured DiagnosisResult and attempt history to an ActionPlan."""
         # 1. Healthy diagnosis -> no action
@@ -78,6 +80,21 @@ class PolicyEngine:
                 reason=(
                     f"[Hybrid Policy - Monitor Only] {domain}:{target} "
                     f"({diagnosis.issue_type}/{diagnosis.severity}){suffix}"
+                ),
+                escalate=True,
+                tier=4,
+            )
+
+        # 2b. Config-Drift Gate (P3-1): block auto-restart when watched service config recently changed
+        if domain == "systemd" and config_drift is not None and getattr(config_drift, "drifted", False):
+            summary_fn = getattr(config_drift, "summary", None)
+            drift_detail = summary_fn() if callable(summary_fn) else str(config_drift)
+            return ActionPlan(
+                action="escalate",
+                reason=(
+                    f"[Config-Drift Gate] {domain}:{target} "
+                    f"({diagnosis.issue_type}/{diagnosis.severity}): {drift_detail} — "
+                    "blocking auto-restart as likely config/deployment regression"
                 ),
                 escalate=True,
                 tier=4,

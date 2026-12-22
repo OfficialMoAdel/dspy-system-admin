@@ -10,7 +10,11 @@ from pydantic import BaseModel, Field
 
 from .constants import (
     DEFAULT_ALLOWED_SERVICES,
+    DEFAULT_CHATOPS_SNOOZE_SEC,
+    DEFAULT_CHATOPS_TICKET_TTL,
+    DEFAULT_CONFIG_DRIFT_WINDOW,
     DEFAULT_COOLDOWN,
+    DEFAULT_CORRELATION_WINDOW,
     DEFAULT_DISK_INODE_THRESHOLD,
     DEFAULT_DISK_MOUNTS,
     DEFAULT_DISK_SPACE_THRESHOLD,
@@ -103,6 +107,18 @@ class AppConfig(BaseModel):
     disk_space_threshold: float = DEFAULT_DISK_SPACE_THRESHOLD
     disk_inode_threshold: float = DEFAULT_DISK_INODE_THRESHOLD
     pkg_manager: str | None = None
+    config_drift_window: float = DEFAULT_CONFIG_DRIFT_WINDOW
+    config_drift_paths: list[str] = Field(default_factory=list)
+    correlation_window: float = DEFAULT_CORRELATION_WINDOW
+    telegram_bot_token: str = ""
+    telegram_chat_id: str = ""
+    telegram_allowed_users: list[str] = Field(default_factory=list)
+    slack_webhook_url: str = ""
+    slack_bot_token: str = ""
+    slack_channel: str = ""
+    slack_signing_secret: str = ""
+    chatops_snooze_seconds: float = DEFAULT_CHATOPS_SNOOZE_SEC
+    chatops_ticket_ttl: float = DEFAULT_CHATOPS_TICKET_TTL
 
     # Runtime, verification & escalation
     poll_interval: float = DEFAULT_POLL_INTERVAL
@@ -116,6 +132,7 @@ class AppConfig(BaseModel):
     audit_path: str | None = None
     state_path: str | None = None
     forensics_dir: str | None = None
+    metrics_path: str | None = None
     llm_failure_threshold: int = DEFAULT_LLM_FAILURE_THRESHOLD
     llm_alert_cooldown: float = DEFAULT_LLM_ALERT_COOLDOWN
     deterministic_fallback: bool = False
@@ -245,6 +262,34 @@ class AppConfig(BaseModel):
                 "inode_threshold", "SYSADMIN_DISK_INODE_THRESHOLD", DEFAULT_DISK_INODE_THRESHOLD
             ),
             pkg_manager=pick_opt_str("pkg_manager", "SYSADMIN_PKG_MANAGER"),
+            config_drift_window=pick_float(
+                "config_drift_window",
+                "SYSADMIN_CONFIG_DRIFT_WINDOW",
+                DEFAULT_CONFIG_DRIFT_WINDOW,
+            ),
+            config_drift_paths=pick_list("config_drift_paths", "SYSADMIN_CONFIG_DRIFT_PATHS", []),
+            correlation_window=pick_float(
+                "correlation_window",
+                "SYSADMIN_CORRELATION_WINDOW",
+                DEFAULT_CORRELATION_WINDOW,
+            ),
+            telegram_bot_token=pick_str("telegram_bot_token", "SYSADMIN_TELEGRAM_BOT_TOKEN", ""),
+            telegram_chat_id=pick_str("telegram_chat_id", "SYSADMIN_TELEGRAM_CHAT_ID", ""),
+            telegram_allowed_users=pick_list("telegram_allowed_users", "SYSADMIN_TELEGRAM_ALLOWED_USERS", []),
+            slack_webhook_url=pick_str("slack_webhook_url", "SYSADMIN_SLACK_WEBHOOK_URL", ""),
+            slack_bot_token=pick_str("slack_bot_token", "SYSADMIN_SLACK_BOT_TOKEN", ""),
+            slack_channel=pick_str("slack_channel", "SYSADMIN_SLACK_CHANNEL", ""),
+            slack_signing_secret=pick_str("slack_signing_secret", "SYSADMIN_SLACK_SIGNING_SECRET", ""),
+            chatops_snooze_seconds=pick_float(
+                "chatops_snooze_seconds",
+                "SYSADMIN_CHATOPS_SNOOZE_SECONDS",
+                DEFAULT_CHATOPS_SNOOZE_SEC,
+            ),
+            chatops_ticket_ttl=pick_float(
+                "chatops_ticket_ttl",
+                "SYSADMIN_CHATOPS_TICKET_TTL",
+                DEFAULT_CHATOPS_TICKET_TTL,
+            ),
             poll_interval=pick_float("interval", "SYSADMIN_POLL_INTERVAL", DEFAULT_POLL_INTERVAL),
             cooldown=pick_float("cooldown", "SYSADMIN_COOLDOWN", DEFAULT_COOLDOWN),
             max_failures=pick_int("max_failures", "SYSADMIN_MAX_FAILURES", DEFAULT_MAX_FAILURES),
@@ -266,6 +311,7 @@ class AppConfig(BaseModel):
             audit_path=pick_opt_str("audit_path", "SYSADMIN_AUDIT_PATH"),
             state_path=pick_opt_str("state_path", "SYSADMIN_STATE_PATH"),
             forensics_dir=pick_opt_str("forensics_dir", "SYSADMIN_FORENSICS_DIR"),
+            metrics_path=pick_opt_str("metrics_path", "SYSADMIN_METRICS_PATH"),
             llm_failure_threshold=pick_int(
                 "llm_failure_threshold",
                 "SYSADMIN_LLM_FAILURE_THRESHOLD",

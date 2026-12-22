@@ -1,0 +1,190 @@
+---
+- name: Ensure prerequisite packages are installed (Debian/Ubuntu)
+  ansible.builtin.apt:
+    name:
+      - python3
+      - python3-venv
+      - python3-pip
+      - sudo
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+  when: ansible_os_family == "Debian"
+
+- name: Ensure prerequisite packages are installed (RHEL/Rocky/Alma/Fedora)
+  ansible.builtin.dnf:
+    name:
+      - python3
+      - python3-pip
+      - sudo
+      - policycoreutils-python-utils
+    state: present
+  when: ansible_os_family == "RedHat"
+
+- name: Create dedicated least-privilege service group
+  ansible.builtin.group:
+    name: "{{ sysadmin_agent_group }}"
+    system: true
+    state: present
+
+- name: Create dedicated least-privilege service user in systemd-journal group
+  ansible.builtin.user:
+    name: "{{ sysadmin_agent_user }}"
+    group: "{{ sysadmin_agent_group }}"
+    groups:
+      - systemd-journal
+    append: true
+    system: true
+    home: "{{ sysadmin_agent_install_dir }}"
+    shell: /usr/sbin/nologin
+    create_home: false
+    state: present
+
+- name: Create application and artifacts directories with restricted permissions
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: "{{ sysadmin_agent_user }}"
+    group: "{{ sysadmin_agent_group }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: "{{ sysadmin_agent_install_dir }}", mode: "0755" }
+    - { path: "{{ sysadmin_agent_artifacts_dir }}", mode: "0750" }
+    - { path: "{{ sysadmin_agent_artifacts_dir }}/forensics", mode: "0750" }
+
+- name: Ensure Prometheus textfile collector directory exists when enabled
+  ansible.builtin.file:
+    path: "{{ sysadmin_agent_metrics_dir }}"
+    state: directory
+    owner: "{{ sysadmin_agent_user }}"
+    group: "{{ sysadmin_agent_group }}"
+    mode: "0755"
+  when: sysadmin_agent_prometheus_enabled | bool
+
+- name: Copy local project source when install_method is local_copy
+  ansible.builtin.copy:
+    src: "{{ sysadmin_agent_local_src }}/"
+    dest: "{{ sysadmin_agent_install_dir }}/src/"
+    owner: "{{ sysadmin_agent_user }}"
+    group: "{{ sysadmin_agent_group }}"
+    mode: preserve
+  when: sysadmin_agent_install_method == "local_copy"
+
+- name: Create isolated Python virtual environment
+  ansible.builtin.command:
+    cmd: "{{ sysadmin_agent_python_bin }} -m venv {{ sysadmin_agent_venv_dir }}"
+    creates: "{{ sysadmin_agent_venv_dir }}/bin/python"
+  become: true
+  become_user: "{{ sysadmin_agent_user }}"
+
+- name: Install dspy-system-admin into isolated virtualenv
+  ansible.builtin.pip:
+    name: >-
+      {{
+        (sysadmin_agent_install_dir ~ '/src')
+        if sysadmin_agent_install_method == 'local_copy'
+        else sysadmin_agent_pip_spec
+      }}
+    virtualenv: "{{ sysadmin_agent_venv_dir }}"
+    state: present
+  become: true
+  become_user: "{{ sysadmin_agent_user }}"
+  notify: Restart sysadmin service
+
+- name: Render locked-down 0600 .env configuration file
+  ansible.builtin.template:
+    src: env.j2
+    dest: "{{ sysadmin_agent_env_file }}"
+    owner: "{{ sysadmin_agent_user }}"
+    group: "{{ sysadmin_agent_group }}"
+    mode: "0600"
+  no_log: true
+  notify: Restart sysadmin service
+
+- name: Generate distro-aware least-privilege sudoers staging file
+  ansible.builtin.command:
+    cmd: >-
+      {{ sysadmin_agent_venv_dir }}/bin/sysadmin generate-sudoers
+      --user {{ sysadmin_agent_user }}
+      --domains {{ sysadmin_agent_domains | join(',') }}
+      --allowed-services {{ sysadmin_agent_allowed_services | join(',') }}
+      {% if sysadmin_agent_pkg_manager %}--pkg-manager {{ sysadmin_agent_pkg_manager }}{% endif %}
+      --output /tmp/sysadmin-agent.sudoers.staging
+  changed_when: false
+
+- name: Validate and install least-privilege sudoers file via visudo
+  ansible.builtin.copy:
+    src: /tmp/sysadmin-agent.sudoers.staging
+    dest: "{{ sysadmin_agent_sudoers_file }}"
+    remote_src: true
+    owner: root
+    group: root
+    mode: "0440"
+    validate: "/usr/sbin/visudo -cf %s"
+
+- name: Remove temporary sudoers staging file
+  ansible.builtin.file:
+    path: /tmp/sysadmin-agent.sudoers.staging
+    state: absent
+
+- name: Label virtualenv binaries with SELinux bin_t when SELinux is enabled
+  when:
+    - ansible_selinux is defined
+    - ansible_selinux.status is defined
+    - ansible_selinux.status == "enabled"
+  block:
+    - name: Register SELinux fcontext bin_t for sysadmin virtualenv binaries
+      ansible.builtin.command:
+        cmd: "semanage fcontext -a -t bin_t '{{ sysadmin_agent_venv_dir }}/bin(/.*)?'"
+      register: _semanage_add
+      changed_when: _semanage_add.rc == 0
+      failed_when:
+        - _semanage_add.rc != 0
+        - "'already defined' not in (_semanage_add.stderr | default(''))"
+
+    - name: Apply SELinux restorecon on sysadmin virtualenv binaries
+      ansible.builtin.command:
+        cmd: "restorecon -Rv {{ sysadmin_agent_venv_dir }}/bin"
+      register: _restorecon
+      changed_when: (_restorecon.stdout | default('') | length) > 0
+
+- name: Install hardened systemd service unit
+  ansible.builtin.template:
+    src: sysadmin.service.j2
+    dest: "/etc/systemd/system/{{ sysadmin_agent_service_name }}.service"
+    owner: root
+    group: root
+    mode: "0644"
+  notify:
+    - Reload systemd daemon
+    - Restart sysadmin service
+
+- name: Flush handlers before enabling service
+  ansible.builtin.meta: flush_handlers
+
+- name: Ensure sysadmin systemd service is enabled and running
+  ansible.builtin.systemd:
+    name: "{{ sysadmin_agent_service_name }}.service"
+    enabled: true
+    state: started
+
+- name: Run read-only sysadmin doctor preflight verification
+  ansible.builtin.command:
+    cmd: >-
+      {{ sysadmin_agent_venv_dir }}/bin/sysadmin doctor
+      --user {{ sysadmin_agent_user }}
+      --env-file {{ sysadmin_agent_env_file }}
+      --json
+  become: true
+  become_user: "{{ sysadmin_agent_user }}"
+  register: _sysadmin_doctor
+  changed_when: false
+  failed_when: false
+  when: sysadmin_agent_run_doctor | bool
+
+- name: Display sysadmin doctor summary
+  ansible.builtin.debug:
+    var: _sysadmin_doctor.stdout
+  when:
+    - sysadmin_agent_run_doctor | bool
+    - _sysadmin_doctor is defined

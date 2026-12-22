@@ -3,11 +3,14 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+from sysadmin import cli
 from sysadmin import optimize as opt_mod
 from sysadmin.audit import AuditLogger
 from sysadmin.audit_dataset import (
@@ -449,3 +452,151 @@ class TestEvalHygieneAndWatchdog:
         repo_root = Path(__file__).resolve().parent.parent
         assert not (repo_root / "deploy" / "wifi-watchdog.service").exists()
         assert not (repo_root / "deploy" / "wifi-watchdog-fast.service").exists()
+
+
+class TestOptimizationMarkdownReport:
+    def test_report_md_includes_metadata_splits_per_domain_and_saved_verdict(self, tmp_path):
+        out_file = tmp_path / "compiled_incident.json"
+        report_file = tmp_path / "reports" / "opt_report.md"
+        fixed_now = datetime(2026, 12, 23, 0, 30, 0, tzinfo=timezone.utc)
+
+        # Baseline module: always predicts healthy/none (partial/zero accuracy on faults)
+        baseline_mod = MagicMock(
+            side_effect=lambda **_kw: DiagnosisResult(
+                issue_detected=False, issue_type="none", severity="none"
+            )
+        )
+        # Optimized module: always returns exact match by looking up testset expected diagnosis
+        _, _, testset = build_three_way_splits(target="incident")
+        expected_by_logs = {ex.recent_logs: ex.diagnosis for ex in testset}
+
+        optimized_mod = MagicMock(
+            side_effect=lambda **kw: expected_by_logs[kw["recent_logs"]]
+        )
+        fake_opt = MagicMock()
+        fake_opt.compile.return_value = optimized_mod
+
+        with (
+            patch("sysadmin.optimize.configure_lm", return_value=SimpleNamespace(model="ollama_chat/qwen3:1.7b")),
+            patch("sysadmin.optimize.IncidentDiagnoser", return_value=baseline_mod),
+            patch("sysadmin.optimize.dspy.BootstrapFewShot", return_value=fake_opt),
+        ):
+            res = run_optimization(
+                model="ollama_chat/qwen3:1.7b",
+                target="incident",
+                optimizer_name="bootstrap",
+                output_path=str(out_file),
+                report_md_path=str(report_file),
+                now=fixed_now,
+            )
+
+        assert res["saved"] is True
+        assert res["verdict"] == "SAVED"
+        assert res["report_md_path"] == str(report_file)
+        assert set(res["per_domain"].keys()) == {"disk", "systemd", "wifi"}
+        assert all(info["optimized_score"] == 1.0 for info in res["per_domain"].values())
+
+        md = report_file.read_text(encoding="utf-8")
+        assert "# DSPy Optimization Evaluation Report" in md
+        assert "`2026-12-23T00:30:00+00:00`" in md
+        assert "`incident`" in md
+        assert "`bootstrap`" in md
+        assert "`ollama_chat/qwen3:1.7b`" in md
+        assert f"`{res['train_size']} / {res['val_size']} / {res['test_size']}` (audit added: `0`)" in md
+        assert "**SAVED**" in md
+        assert "| `disk` |" in md
+        assert "| `systemd` |" in md
+        assert "| `wifi` |" in md
+        assert "100.00%" in md
+
+    def test_report_md_records_gepa_reflection_model_and_skipped_regression_verdict(self, tmp_path):
+        out_file = tmp_path / "compiled_gepa.json"
+        report_file = tmp_path / "gepa_regressed.md"
+        fake_gepa = MagicMock()
+        fake_gepa.compile.return_value = MagicMock()
+
+        with (
+            patch("sysadmin.optimize.configure_lm", return_value=MagicMock()),
+            patch("sysadmin.optimize.build_lm", return_value=(MagicMock(), "gemini/gemini-2.5-pro")),
+            patch("sysadmin.optimize.dspy.GEPA", return_value=fake_gepa),
+            patch("sysadmin.optimize.evaluate_module", side_effect=[0.90, 0.75]),
+        ):
+            res = run_optimization(
+                model="gemini/gemini-2.5-flash",
+                reflection_model="gemini/gemini-2.5-pro",
+                target="incident",
+                optimizer_name="gepa",
+                gepa_max_metric_calls=15,
+                output_path=str(out_file),
+                report_md_path=str(report_file),
+            )
+
+        assert res["saved"] is False
+        assert res["verdict"] == "SKIPPED (below baseline)"
+        assert not out_file.exists()
+
+        md = report_file.read_text(encoding="utf-8")
+        assert "| **Reflection Model** | `gemini/gemini-2.5-pro` |" in md
+        assert "**SKIPPED (below baseline)**" in md
+        assert "90.00%" in md
+        assert "75.00%" in md
+        assert "-15.00%" in md
+
+    def test_cli_optimize_report_md_flag_and_unchanged_default_stdout(self, tmp_path, capsys):
+        out_file = tmp_path / "compiled.json"
+        report_file = tmp_path / "eval_report.md"
+        fake_opt = MagicMock()
+        fake_opt.compile.return_value = MagicMock()
+
+        # 1. Without --report-md: default stdout has no Markdown report line
+        with (
+            patch("sysadmin.optimize.configure_lm", return_value=MagicMock()),
+            patch("sysadmin.optimize.dspy.BootstrapFewShot", return_value=fake_opt),
+            patch("sysadmin.optimize.evaluate_module", side_effect=[0.80, 0.90]),
+            patch.object(
+                sys,
+                "argv",
+                [
+                    "sysadmin",
+                    "optimize",
+                    "--model",
+                    "ollama_chat/qwen3:1.7b",
+                    "--target",
+                    "incident",
+                    "--output",
+                    str(out_file),
+                ],
+            ),
+        ):
+            cli.main()
+        default_out = capsys.readouterr().out
+        assert "Optimization complete:" in default_out
+        assert "Markdown report:" not in default_out
+
+        # 2. With --report-md: writes Markdown file and reports path
+        with (
+            patch("sysadmin.optimize.configure_lm", return_value=MagicMock()),
+            patch("sysadmin.optimize.dspy.BootstrapFewShot", return_value=fake_opt),
+            patch("sysadmin.optimize.evaluate_module", side_effect=[0.80, 0.90]),
+            patch.object(
+                sys,
+                "argv",
+                [
+                    "sysadmin",
+                    "optimize",
+                    "--model",
+                    "ollama_chat/qwen3:1.7b",
+                    "--target",
+                    "incident",
+                    "--output",
+                    str(out_file),
+                    "--report-md",
+                    str(report_file),
+                ],
+            ),
+        ):
+            cli.main()
+        with_md_out = capsys.readouterr().out
+        assert f"Markdown report:     {report_file}" in with_md_out
+        assert report_file.is_file()
+        assert "# DSPy Optimization Evaluation Report" in report_file.read_text(encoding="utf-8")

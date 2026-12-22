@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import logging
 import time
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 import dspy
 
@@ -200,6 +202,100 @@ def gepa_agent_feedback_metric(
 metric = diagnoser_metric
 
 
+def _example_domain(ex: Any) -> str:
+    dom = getattr(ex, "domain", None)
+    if dom:
+        return str(dom)
+    inputs_fn = getattr(ex, "inputs", None)
+    if callable(inputs_fn):
+        try:
+            inp = inputs_fn()
+            if isinstance(inp, dict) and inp.get("domain"):
+                return str(inp["domain"])
+        except Exception:
+            pass
+    return "wifi"
+
+
+def _fmt_pct(score: float | None) -> str:
+    if score is None:
+        return "N/A"
+    return f"{score * 100:.2f}%"
+
+
+def _fmt_delta_pct(delta: float | None) -> str:
+    if delta is None:
+        return "N/A"
+    sign = "+" if delta >= 0 else ""
+    return f"{sign}{delta * 100:.2f}%"
+
+
+def format_optimization_report_md(result: dict[str, Any]) -> str:
+    """Render a dated Markdown evaluation report for a `run_optimization()` result."""
+    lines: list[str] = [
+        "# DSPy Optimization Evaluation Report",
+        "",
+        "## Run Metadata",
+        "",
+        "| Field | Value |",
+        "| :--- | :--- |",
+        f"| **Timestamp (UTC)** | `{result.get('evaluated_at', 'unknown')}` |",
+        f"| **Target Module** | `{result.get('target', 'unknown')}` |",
+        f"| **Optimizer** | `{result.get('optimizer', 'unknown')}` |",
+        f"| **LLM Model** | `{result.get('model', 'unknown')}` |",
+    ]
+    if result.get("reflection_model"):
+        lines.append(f"| **Reflection Model** | `{result['reflection_model']}` |")
+    lines.extend(
+        [
+            f"| **Splits (Train / Val / Test)** | `{result.get('train_size', 0)} / {result.get('val_size', 0)} / {result.get('test_size', 0)}` (audit added: `{result.get('audit_examples_added', 0)}`) |",
+            f"| **Artifact Path** | `{result.get('output_path', '')}` |",
+            f"| **Regression Guard / Status** | **{result.get('verdict', 'SAVED' if result.get('saved') else 'SKIPPED')}** |",
+            "",
+            "## Held-Out Test Summary",
+            "",
+        ]
+    )
+
+    base = result.get("baseline_score")
+    opt = result.get("optimized_score")
+    delta = round(opt - base, 4) if (base is not None and opt is not None) else None
+    lines.extend(
+        [
+            "| Metric | Score |",
+            "| :--- | :---: |",
+            f"| **Baseline** | {_fmt_pct(base)} |",
+            f"| **Optimized** | {_fmt_pct(opt)} |",
+            f"| **Delta** | {_fmt_delta_pct(delta)} |",
+            "",
+            "## Per-Domain Test Breakdown",
+            "",
+        ]
+    )
+
+    per_domain = result.get("per_domain") or {}
+    if per_domain:
+        lines.extend(
+            [
+                "| Domain | Cases | Baseline | Optimized | Delta |",
+                "| :--- | :---: | :---: | :---: | :---: |",
+            ]
+        )
+        for dom in sorted(per_domain):
+            info = per_domain[dom]
+            lines.append(
+                f"| `{dom}` | {info.get('count', 0)} | "
+                f"{_fmt_pct(info.get('baseline_score'))} | "
+                f"{_fmt_pct(info.get('optimized_score'))} | "
+                f"{_fmt_delta_pct(info.get('delta'))} |"
+            )
+    else:
+        lines.append("_Per-domain breakdown unavailable (evaluation skipped or mocked)._")
+
+    lines.append("")
+    return "\n".join(lines)
+
+
 def evaluate_module(
     module: dspy.Module,
     dataset: list,
@@ -207,13 +303,19 @@ def evaluate_module(
     request_delay: float = 0.0,
     max_retries: int = 2,
     retry_backoff: float = 5.0,
+    *,
+    details_out: dict[str, Any] | None = None,
 ) -> float:
     """Evaluate a module sequentially with retry + exponential backoff for transient API errors."""
     if not dataset:
+        if details_out is not None:
+            details_out["total"] = 0
+            details_out["by_domain"] = {}
         return 0.0
 
     attempts_allowed = max(1, int(max_retries) + 1)
     scores: list[float] = []
+    domain_scores: dict[str, list[float]] = {}
 
     for idx, ex in enumerate(dataset):
         if idx > 0 and request_delay > 0:
@@ -247,6 +349,18 @@ def evaluate_module(
                     )
                     score = 0.0
         scores.append(score)
+        domain_scores.setdefault(_example_domain(ex), []).append(score)
+
+    if details_out is not None:
+        details_out["total"] = len(scores)
+        details_out["by_domain"] = {
+            dom: {
+                "count": len(vals),
+                "score": round(sum(vals) / len(vals), 4),
+                "exact_matches": sum(1 for v in vals if v >= 1.0),
+            }
+            for dom, vals in sorted(domain_scores.items())
+        }
 
     return round(sum(scores) / len(scores), 4)
 
@@ -271,9 +385,13 @@ def run_optimization(
     gepa_budget: str = "light",
     gepa_max_metric_calls: int | None = None,
     num_threads: int = 1,
+    report_md_path: str | None = None,
+    now: datetime | None = None,
 ) -> dict:
     """Configure LM, optimize on train/val, and evaluate regression guard on strictly disjoint testset."""
     base_lm = configure_lm(model=model, env_path=env_path)
+    resolved_model = model or getattr(base_lm, "model", None) or "configured-default"
+    resolved_reflection_model: str | None = None
 
     trainset, valset, testset = build_three_way_splits(
         target=target,
@@ -311,10 +429,16 @@ def run_optimization(
         raise ValueError(f"Unsupported target: {target}. Choose 'agent', 'diagnoser', or 'incident'.")
 
     baseline_score = None
+    baseline_details: dict[str, Any] = {}
     if not skip_eval:
         log.info("Evaluating uncompiled %s on %d held-out test examples...", target, len(testset))
         baseline_score = evaluate_module(
-            module, testset, metric_fn, request_delay=request_delay, max_retries=eval_retries
+            module,
+            testset,
+            metric_fn,
+            request_delay=request_delay,
+            max_retries=eval_retries,
+            details_out=baseline_details,
         )
         log.info("Baseline held-out test score: %.2f%%", baseline_score * 100)
 
@@ -340,9 +464,11 @@ def run_optimization(
             refl_lm, refl_name = build_lm(
                 model=reflection_model, temp=1.0, env_path=env_path
             )
+            resolved_reflection_model = refl_name
             log.info("Using dedicated GEPA reflection LM: %s", refl_name)
         else:
             refl_lm = base_lm
+            resolved_reflection_model = str(resolved_model)
             log.info("Using primary LM as GEPA reflection LM")
 
         gepa_kwargs: dict = {
@@ -377,10 +503,16 @@ def run_optimization(
         )
 
     optimized_score = None
+    optimized_details: dict[str, Any] = {}
     if not skip_eval:
         log.info("Evaluating compiled %s on %d held-out test examples...", target, len(testset))
         optimized_score = evaluate_module(
-            optimized, testset, metric_fn, request_delay=request_delay, max_retries=eval_retries
+            optimized,
+            testset,
+            metric_fn,
+            request_delay=request_delay,
+            max_retries=eval_retries,
+            details_out=optimized_details,
         )
         log.info("Optimized held-out test score: %.2f%%", optimized_score * 100)
 
@@ -399,25 +531,66 @@ def run_optimization(
             optimized_score * 100,
             baseline_score * 100,
         )
+        verdict = "SKIPPED (below baseline)"
     else:
         out.parent.mkdir(parents=True, exist_ok=True)
         optimized.save(str(out))
         saved = True
         log.info("Saved compiled %s to %s", target, out)
+        if skip_eval:
+            verdict = "SAVED (eval skipped)"
+        elif regressed and force_save:
+            verdict = "SAVED (force-save override)"
+        else:
+            verdict = "SAVED"
 
-    return {
+    base_domains = baseline_details.get("by_domain") or {}
+    opt_domains = optimized_details.get("by_domain") or {}
+    all_domains = sorted(set(base_domains) | set(opt_domains))
+    per_domain: dict[str, dict[str, Any]] = {}
+    for dom in all_domains:
+        b_info = base_domains.get(dom)
+        o_info = opt_domains.get(dom)
+        b_score = b_info["score"] if b_info is not None else None
+        o_score = o_info["score"] if o_info is not None else None
+        cnt = (o_info or b_info or {}).get("count", 0)
+        per_domain[dom] = {
+            "count": cnt,
+            "baseline_score": b_score,
+            "optimized_score": o_score,
+            "delta": round(o_score - b_score, 4) if (b_score is not None and o_score is not None) else None,
+        }
+
+    evaluated_at = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
+    result = {
+        "evaluated_at": evaluated_at,
         "target": target,
         "optimizer": optimizer_name,
+        "model": str(resolved_model),
+        "reflection_model": resolved_reflection_model,
         "output_path": str(out),
         "saved": saved,
+        "regressed": regressed,
+        "verdict": verdict,
         "audit_examples_added": audit_added,
         "train_size": len(trainset),
         "val_size": len(valset),
         "test_size": len(testset),
         "baseline_score": baseline_score,
         "optimized_score": optimized_score,
+        "per_domain": per_domain,
+        "report_md_path": None,
         "module": optimized,
     }
+
+    if report_md_path:
+        md_path = Path(report_md_path).expanduser()
+        md_path.parent.mkdir(parents=True, exist_ok=True)
+        md_path.write_text(format_optimization_report_md(result), encoding="utf-8", newline="\n")
+        result["report_md_path"] = str(md_path)
+        log.info("Wrote optimization Markdown report to %s", md_path)
+
+    return result
 
 
 def optimize(model: str | None = None, n: int = 1, output_path: str = DEFAULT_DIAGNOSER_ARTIFACT):

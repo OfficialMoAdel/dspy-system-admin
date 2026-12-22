@@ -179,6 +179,8 @@ class AuditLogger:
         target: str | None = None,
         *,
         incident_id: str | None = None,
+        llm_latency_ms: float | None = None,
+        correlation_id: str | None = None,
     ):
         record = {
             "event": "decision",
@@ -196,6 +198,10 @@ class AuditLogger:
             record["recent_logs"] = recent_logs[:MAX_LOG_SNIPPET_LEN]
         if previous_attempts:
             record["previous_attempts"] = previous_attempts[:MAX_STDERR_LEN]
+        if llm_latency_ms is not None and llm_latency_ms >= 0:
+            record["llm_latency_ms"] = round(float(llm_latency_ms), 2)
+        if correlation_id:
+            record["correlation_id"] = correlation_id
         self._write(record, incident_id=incident_id)
 
     def log_verification(
@@ -266,6 +272,7 @@ class AuditLogger:
         desktop_notified: bool | None = None,
         *,
         incident_id: str | None = None,
+        correlation_id: str | None = None,
     ):
         """Log escalation event when automated remediation is halted."""
         record: dict = {
@@ -282,6 +289,8 @@ class AuditLogger:
             record["webhook_notified"] = webhook_notified
         if desktop_notified is not None:
             record["desktop_notified"] = desktop_notified
+        if correlation_id:
+            record["correlation_id"] = correlation_id
         self._write(record, incident_id=incident_id)
 
     def log_error(self, stage: str, error: str, *, incident_id: str | None = None):
@@ -299,21 +308,22 @@ class AuditLogger:
         reason: str,
         *,
         incident_id: str | None = None,
+        correlation_id: str | None = None,
     ):
         """Log what action would have been executed in --shadow mode without calling sudo."""
-        self._write(
-            {
-                "event": "shadow_action",
-                "mode": "shadow",
-                "domain": domain,
-                "target": target,
-                "action": action,
-                "would_execute": action,
-                "message": f"would have executed {action} on {domain}:{target}",
-                "reason": reason[:MAX_STDERR_LEN],
-            },
-            incident_id=incident_id,
-        )
+        record: dict = {
+            "event": "shadow_action",
+            "mode": "shadow",
+            "domain": domain,
+            "target": target,
+            "action": action,
+            "would_execute": action,
+            "message": f"would have executed {action} on {domain}:{target}",
+            "reason": reason[:MAX_STDERR_LEN],
+        }
+        if correlation_id:
+            record["correlation_id"] = correlation_id
+        self._write(record, incident_id=incident_id)
 
     def log_llm_unavailable(
         self,
@@ -378,3 +388,84 @@ class AuditLogger:
             },
             incident_id=incident_id,
         )
+
+    def log_config_drift(
+        self,
+        domain: str,
+        target: str,
+        changed_files: list[dict],
+        window_sec: float,
+        *,
+        incident_id: str | None = None,
+    ):
+        """Log a Config-Drift Gate trigger blocking auto-remediation after recent config changes."""
+        self._write(
+            {
+                "event": "config_drift",
+                "domain": domain,
+                "target": target,
+                "window_sec": float(window_sec),
+                "changed_files": list(changed_files),
+            },
+            incident_id=incident_id,
+        )
+
+    def log_correlated_hold(
+        self,
+        domain: str,
+        target: str,
+        held_by: list[str],
+        reason: str,
+        *,
+        incident_id: str | None = None,
+        correlation_id: str | None = None,
+    ):
+        """Log a cross-domain correlation hold deferring downstream remediation while a root cause is active."""
+        record: dict = {
+            "event": "correlated_hold",
+            "domain": domain,
+            "target": target,
+            "held_by": list(held_by),
+            "reason": reason[:MAX_STDERR_LEN],
+        }
+        if correlation_id:
+            record["correlation_id"] = correlation_id
+        self._write(record, incident_id=incident_id)
+
+    def log_human_resolution(
+        self,
+        domain: str,
+        target: str,
+        resolution: str,
+        reason: str,
+        *,
+        actor: str = "operator",
+        verified_issue_type: str | None = None,
+        verified_severity: str | None = None,
+        verified_action: str | None = None,
+        recovered: bool = True,
+        ticket_token: str | None = None,
+        incident_id: str | None = None,
+        correlation_id: str | None = None,
+    ):
+        """Log verified human-in-the-loop resolution (ChatOps or CLI) for audit & DSPy ground-truth feedback."""
+        record: dict = {
+            "event": "human_resolution",
+            "domain": domain,
+            "target": target,
+            "resolution": str(resolution),
+            "reason": str(reason)[:MAX_STDERR_LEN],
+            "actor": str(actor),
+            "recovered": bool(recovered),
+        }
+        if verified_issue_type is not None:
+            record["verified_issue_type"] = verified_issue_type
+        if verified_severity is not None:
+            record["verified_severity"] = verified_severity
+        if verified_action is not None:
+            record["verified_action"] = verified_action
+        if ticket_token:
+            record["ticket_token"] = ticket_token
+        if correlation_id:
+            record["correlation_id"] = correlation_id
+        self._write(record, incident_id=incident_id)

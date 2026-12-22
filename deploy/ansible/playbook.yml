@@ -1,0 +1,12 @@
+---
+# Example multi-host playbook deploying dspy-system-admin with least-privilege sudoers,
+# SELinux bin_t labeling, systemd unit, and optional Prometheus textfile metrics.
+#
+# Usage:
+#   ansible-playbook -i inventory.ini deploy/ansible/playbook.yml
+
+- name: Deploy DSPy System Admin Agent
+  hosts: linux_servers
+  become: true
+  roles:
+    - role: sysadmin_agent

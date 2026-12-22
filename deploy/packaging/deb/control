@@ -1,0 +1,13 @@
+Package: dspy-system-admin
+Version: 2.0.0
+Section: admin
+Priority: optional
+Architecture: all
+Depends: python3 (>= 3.10), python3-venv, python3-pip, sudo, systemd
+Maintainer: OfficialMoAdel <noreply@github.com>
+Homepage: https://github.com/OfficialMoAdel/dspy-system-admin
+Description: DSPy-based least-privilege self-healing Linux administration agent
+ A server-first, zero-port, least-privilege Linux administration daemon built
+ with DSPy, Pydantic v2, deterministic PolicyEngine safety gates, pre-action
+ forensic snapshots, Config-Drift Gate, Cross-Domain Event Correlation,
+ two-way ChatOps escalation, and Prometheus textfile collector metrics.

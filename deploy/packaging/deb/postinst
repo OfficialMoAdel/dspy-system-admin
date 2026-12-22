@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+APP_DIR="/opt/dspy-system-admin"
+VENV_DIR="${APP_DIR}/.venv"
+SERVICE_USER="sysadmin-agent"
+
+if ! getent group "${SERVICE_USER}" >/dev/null 2>&1; then
+    groupadd --system "${SERVICE_USER}"
+fi
+
+if ! id -u "${SERVICE_USER}" >/dev/null 2>&1; then
+    useradd --system \
+        --gid "${SERVICE_USER}" \
+        --home-dir "${APP_DIR}" \
+        --shell /usr/sbin/nologin \
+        "${SERVICE_USER}"
+fi
+
+if getent group systemd-journal >/dev/null 2>&1; then
+    usermod -aG systemd-journal "${SERVICE_USER}" || true
+fi
+
+mkdir -p "${APP_DIR}/artifacts/forensics"
+chown -R "${SERVICE_USER}:${SERVICE_USER}" "${APP_DIR}"
+chmod 0750 "${APP_DIR}/artifacts" "${APP_DIR}/artifacts/forensics"
+
+if [ ! -f "${APP_DIR}/.env" ] && [ -f "${APP_DIR}/.env.example" ]; then
+    cp "${APP_DIR}/.env.example" "${APP_DIR}/.env"
+    chown "${SERVICE_USER}:${SERVICE_USER}" "${APP_DIR}/.env"
+    chmod 0600 "${APP_DIR}/.env"
+fi
+
+if [ ! -x "${VENV_DIR}/bin/python" ]; then
+    su -s /bin/sh "${SERVICE_USER}" -c "python3 -m venv '${VENV_DIR}'"
+fi
+
+su -s /bin/sh "${SERVICE_USER}" -c "'${VENV_DIR}/bin/pip' install --no-cache-dir -e '${APP_DIR}'"
+
+if [ ! -f /etc/sudoers.d/sysadmin ]; then
+    TMP_SUDOERS="$(mktemp /tmp/sysadmin.sudoers.XXXXXX)"
+    trap 'rm -f "${TMP_SUDOERS}"' EXIT
+    "${VENV_DIR}/bin/sysadmin" generate-sudoers \
+        --user "${SERVICE_USER}" \
+        --domains systemd,disk \
+        --allowed-services nginx.service,postgresql.service,docker.service \
+        --output "${TMP_SUDOERS}"
+    visudo -cf "${TMP_SUDOERS}"
+    install -m 0440 -o root -g root "${TMP_SUDOERS}" /etc/sudoers.d/sysadmin
+fi
+
+if command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload || true
+fi
+
+cat <<'EOF'
+dspy-system-admin installed under /opt/dspy-system-admin.
+Next steps:
+  1. Edit /opt/dspy-system-admin/.env (keep mode 0600).
+  2. Verify host readiness:
+     sudo -u sysadmin-agent /opt/dspy-system-admin/.venv/bin/sysadmin doctor --env-file /opt/dspy-system-admin/.env
+  3. Validate in shadow mode before enabling enforcement:
+     sudo systemctl enable --now sysadmin.service
+EOF

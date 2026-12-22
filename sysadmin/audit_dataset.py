@@ -62,6 +62,9 @@ def _build_incident_record(
     *,
     expected_action: str,
     recovered: bool,
+    diagnosis_override: dict[str, Any] | None = None,
+    human_verified: bool = False,
+    resolution_reason: str | None = None,
 ) -> dict[str, Any]:
     metrics = decision_rec.get("metrics") or {}
     domain = _infer_domain(decision_rec, metrics)
@@ -96,7 +99,11 @@ def _build_incident_record(
             "previous_attempts": previous_attempts,
         }
 
-    return {
+    diag_payload = dict(decision_rec.get("diag") or {})
+    if diagnosis_override:
+        diag_payload.update(diagnosis_override)
+
+    rec_out: dict[str, Any] = {
         "incident_id": decision_rec.get("incident_id"),
         "domain": domain,
         "target": target,
@@ -104,13 +111,17 @@ def _build_incident_record(
         "recent_logs": recent_logs,
         "known_issues": KNOWN_ISSUES_BY_DOMAIN.get(domain, ""),
         "inputs": wifi_inputs,
-        "diagnosis": decision_rec.get("diag") or {},
+        "diagnosis": diag_payload,
         "expected_action": expected_action,
         "recovered": recovered,
+        "human_verified": bool(human_verified),
         "mode": decision_rec.get("mode", "enforce"),
         "simulated": bool(decision_rec.get("simulated", False)),
         "ts": decision_rec.get("ts", ""),
     }
+    if resolution_reason:
+        rec_out["resolution_reason"] = resolution_reason
+    return rec_out
 
 
 def _should_skip_record(
@@ -142,6 +153,8 @@ def extract_verified_incidents(
     records = load_audit_records(audit_path)
     incidents: list[dict[str, Any]] = []
     pending_by_id: dict[str, dict[str, Any]] = {}
+    decisions_by_id: dict[str, dict[str, Any]] = {}
+    emitted_index_by_id: dict[str, int] = {}
     legacy_pending: dict[str, Any] | None = None
 
     for rec in records:
@@ -163,10 +176,14 @@ def extract_verified_incidents(
                     legacy_pending = None
                 continue
 
+            if inc_id is not None:
+                decisions_by_id[str(inc_id)] = rec
+
             if not diag.get("issue_detected", False):
-                incidents.append(
-                    _build_incident_record(rec, expected_action="none", recovered=True)
-                )
+                built = _build_incident_record(rec, expected_action="none", recovered=True)
+                if inc_id is not None:
+                    emitted_index_by_id[str(inc_id)] = len(incidents)
+                incidents.append(built)
                 if inc_id is None:
                     legacy_pending = None
             else:
@@ -193,13 +210,65 @@ def extract_verified_incidents(
             expected_action = rec.get("action") or (
                 matched_decision.get("decision") or {}
             ).get("action", "none")
-            incidents.append(
-                _build_incident_record(
-                    matched_decision,
-                    expected_action=expected_action,
-                    recovered=recovered,
-                )
+            built = _build_incident_record(
+                matched_decision,
+                expected_action=expected_action,
+                recovered=recovered,
             )
+            if inc_id is not None:
+                emitted_index_by_id[str(inc_id)] = len(incidents)
+            incidents.append(built)
+
+        elif event == "human_resolution":
+            # Feed verified human resolution labels back as clean ground truth for DSPy optimization
+            resolution = str(rec.get("resolution", "")).strip().lower()
+            if resolution == "snoozed" or inc_id is None:
+                continue
+            inc_key = str(inc_id)
+            matched_decision = pending_by_id.pop(inc_key, None) or decisions_by_id.get(inc_key)
+            if matched_decision is None:
+                continue
+
+            recovered = bool(rec.get("recovered", True))
+            if only_recovered and not recovered:
+                continue
+
+            diag_override: dict[str, Any] = {}
+            if rec.get("verified_issue_type"):
+                v_itype = str(rec["verified_issue_type"])
+                diag_override["issue_type"] = v_itype
+                diag_override["issue_detected"] = v_itype != "none"
+                if v_itype == "none" and not rec.get("verified_severity"):
+                    diag_override["severity"] = "none"
+            if rec.get("verified_severity"):
+                diag_override["severity"] = str(rec["verified_severity"])
+
+            if rec.get("verified_action"):
+                expected_action = str(rec["verified_action"])
+            elif diag_override.get("issue_detected") is False:
+                expected_action = "none"
+            elif resolution == "resolved_manually":
+                expected_action = "escalate"
+            else:
+                expected_action = str(
+                    (matched_decision.get("decision") or {}).get("action", "escalate")
+                )
+
+            built = _build_incident_record(
+                matched_decision,
+                expected_action=expected_action,
+                recovered=recovered,
+                diagnosis_override=diag_override or None,
+                human_verified=True,
+                resolution_reason=str(rec.get("reason") or "") or None,
+            )
+            # If the incident was previously emitted (e.g. button click followed by detailed /resolve),
+            # replace it in-place with the latest human-verified ground truth.
+            if inc_key in emitted_index_by_id:
+                incidents[emitted_index_by_id[inc_key]] = built
+            else:
+                emitted_index_by_id[inc_key] = len(incidents)
+                incidents.append(built)
 
     return incidents
 

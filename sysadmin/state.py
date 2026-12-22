@@ -44,6 +44,7 @@ def _default_state() -> dict[str, Any]:
         "active_plugins": [],
         "mode": "enforce",
         "targets": {},
+        "chatops": {"telegram_offset": 0, "tickets": {}},
     }
 
 
@@ -80,6 +81,9 @@ class StateStore:
         targets = data.get("targets")
         if isinstance(targets, dict):
             state["targets"] = targets
+        chatops = data.get("chatops")
+        if isinstance(chatops, dict):
+            state["chatops"] = chatops
         return state
 
     def save(self, data: dict[str, Any]) -> bool:

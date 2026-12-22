@@ -1,0 +1,65 @@
+---
+# Service account & filesystem layout
+sysadmin_agent_user: sysadmin-agent
+sysadmin_agent_group: sysadmin-agent
+sysadmin_agent_install_dir: /opt/dspy-system-admin
+sysadmin_agent_venv_dir: "{{ sysadmin_agent_install_dir }}/.venv"
+sysadmin_agent_artifacts_dir: "{{ sysadmin_agent_install_dir }}/artifacts"
+sysadmin_agent_env_file: "{{ sysadmin_agent_install_dir }}/.env"
+sysadmin_agent_sudoers_file: /etc/sudoers.d/sysadmin
+sysadmin_agent_service_name: sysadmin
+
+# Installation source: local repo path synced to hosts, or pip spec/git URL
+sysadmin_agent_install_method: pip  # "pip" | "local_copy"
+sysadmin_agent_pip_spec: "git+https://github.com/OfficialMoAdel/dspy-system-admin.git@main"
+sysadmin_agent_local_src: "{{ playbook_dir }}/../.."
+sysadmin_agent_python_bin: python3
+
+# Runtime mode & domains (v2.0.0 server-first default; start with shadow=true on new hosts)
+sysadmin_agent_shadow_mode: true
+sysadmin_agent_domains:
+  - systemd
+  - disk
+sysadmin_agent_allowed_services:
+  - nginx.service
+  - postgresql.service
+  - docker.service
+sysadmin_agent_ignored_services:
+  - apt-daily.service
+  - fwupd.service
+sysadmin_agent_disk_mounts:
+  - /
+sysadmin_agent_disk_space_threshold: 85
+sysadmin_agent_disk_inode_threshold: 85
+sysadmin_agent_pkg_manager: ""
+
+# LLM provider settings (local Ollama recommended for zero external dependency)
+sysadmin_agent_llm_model: "ollama_chat/qwen3:1.7b"
+sysadmin_agent_ollama_host: "http://localhost:11434"
+sysadmin_agent_llm_api_key: ""
+sysadmin_agent_openrouter_api_key: ""
+sysadmin_agent_gemini_api_key: ""
+
+# Safety & Phase 3 features
+sysadmin_agent_config_drift_window: 900
+sysadmin_agent_config_drift_paths: []
+sysadmin_agent_correlation_window: 12
+sysadmin_agent_deterministic_fallback: false
+sysadmin_agent_escalation_webhook_url: ""
+
+# Optional ChatOps (two-way outbound Telegram / Slack)
+sysadmin_agent_telegram_bot_token: ""
+sysadmin_agent_telegram_chat_id: ""
+sysadmin_agent_telegram_allowed_users: []
+sysadmin_agent_slack_webhook_url: ""
+sysadmin_agent_slack_bot_token: ""
+sysadmin_agent_slack_channel: ""
+sysadmin_agent_slack_signing_secret: ""
+
+# Optional Prometheus node_exporter textfile collector (.prom, zero open ports)
+sysadmin_agent_prometheus_enabled: false
+sysadmin_agent_metrics_dir: /var/lib/node_exporter/textfile_collector
+sysadmin_agent_metrics_path: "{{ sysadmin_agent_metrics_dir }}/sysadmin.prom"
+
+# Run read-only `sysadmin doctor` check at end of playbook
+sysadmin_agent_run_doctor: true

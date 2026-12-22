@@ -214,7 +214,7 @@ def _check_sudoers(
     gen_fix = (
         f"sysadmin generate-sudoers --user {service_user} --domains {domains_csv} "
         f"--output /tmp/sysadmin.sudoers && sudo visudo -cf /tmp/sysadmin.sudoers && "
-        f"sudo install -m 0440 /tmp/sysadmin.sudoers /etc/sudoers.d/sysadmin-agent"
+        f"sudo install -m 0440 /tmp/sysadmin.sudoers /etc/sudoers.d/sysadmin"
     )
     if not is_linux:
         return CheckResult(

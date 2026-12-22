@@ -170,6 +170,13 @@ class RemediationTracker:
         self._escalated_until = ts + backoff
         return backoff
 
+    def snooze(self, now: float | None = None, seconds: float = 3600.0) -> float:
+        """Snooze reminders and automated remediation for `seconds` without re-executing actions."""
+        ts = time.time() if now is None else float(now)
+        dur = max(60.0, float(seconds))
+        self._escalated_until = max(self._escalated_until, ts + dur)
+        return self._escalated_until
+
     def clear_halt(self) -> None:
         """Clear escalation halt, reminder state, and failed attempt history."""
         self._attempts.clear()

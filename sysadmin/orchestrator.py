@@ -10,6 +10,8 @@ from typing import Any
 
 from .agent import IncidentDiagnoser
 from .audit import AuditLogger
+from .chatops import ChatOpsManager, ChatOpsOutcome, ChatOpsTicket, OperatorAction
+from .config_drift import ConfigDriftGate, ConfigDriftResult
 from .constants import (
     CONFIDENCE_THRESHOLD,
     DEFAULT_COOLDOWN,
@@ -22,9 +24,11 @@ from .constants import (
     DEFAULT_POLL_INTERVAL,
     DEFAULT_POST_RESET_SLEEP,
 )
+from .correlation import EventCorrelator, ScheduledCandidate
 from .escalation import RemediationTracker, send_escalation_alert_detailed
 from .executor import SecureExecutor
 from .forensics import ForensicCollector
+from .metrics import PrometheusTextfileExporter
 from .plugins.base import DomainPlugin, HealthCandidate, IncidentEvent
 from .policy import PolicyEngine
 from .signatures import ActionDecision, DiagnosisResult
@@ -129,6 +133,12 @@ class MultiDomainOrchestrator:
         llm_failure_threshold: int = DEFAULT_LLM_FAILURE_THRESHOLD,
         llm_alert_cooldown: float = DEFAULT_LLM_ALERT_COOLDOWN,
         deterministic_fallback: bool = False,
+        config_drift_gate: ConfigDriftGate | None = None,
+        correlator: EventCorrelator | None = None,
+        correlation_window: float = 0.0,
+        enable_correlation: bool = True,
+        chatops: ChatOpsManager | None = None,
+        metrics_exporter: PrometheusTextfileExporter | None = None,
         clock: Callable[[], float] | None = None,
     ):
         self.plugins = {p.name: p for p in plugins}
@@ -155,6 +165,18 @@ class MultiDomainOrchestrator:
         self.llm_failure_threshold = max(1, int(llm_failure_threshold))
         self.llm_alert_cooldown = max(0.0, float(llm_alert_cooldown))
         self.deterministic_fallback = bool(deterministic_fallback)
+        self.config_drift_gate = config_drift_gate
+        self.chatops = chatops
+        self.metrics_exporter = metrics_exporter
+        self.correlator = (
+            correlator
+            if correlator is not None
+            else EventCorrelator(
+                window_sec=correlation_window,
+                enabled_domains=self.plugins.keys(),
+                enabled=enable_correlation,
+            )
+        )
         self._clock = clock or time.time
 
         self._trackers: dict[tuple[str, str], RemediationTracker] = {}
@@ -164,9 +186,19 @@ class MultiDomainOrchestrator:
         self._running = False
         self._stop_event = threading.Event()
 
+        if self.config_drift_gate is not None and "systemd" in self.plugins:
+            systemd_plugin = self.plugins["systemd"]
+            watched_svcs = sorted(getattr(systemd_plugin, "allowed_services", ()) or ())
+            try:
+                self.config_drift_gate.prime(watched_svcs or None)
+            except Exception as e:
+                log.warning("ConfigDriftGate startup prime failed (%s); continuing", e)
+
         if self.state_store is not None:
             self._load_persisted_state()
             self._persist_state(self._now())
+        if self.metrics_exporter is not None:
+            self.metrics_exporter.export()
 
     def _now(self) -> float:
         return float(self._clock())
@@ -209,6 +241,8 @@ class MultiDomainOrchestrator:
             last_ts = float(entry.get("last_action_ts", 0.0) or 0.0)
             if last_ts > 0.0:
                 self._last_action_ts[(domain, target)] = last_ts
+        if self.chatops is not None and isinstance(data.get("chatops"), dict):
+            self.chatops.load_state_dict(data["chatops"])
 
     def _persist_state(self, now: float) -> None:
         if self.state_store is None:
@@ -225,10 +259,16 @@ class MultiDomainOrchestrator:
             entry["last_action_ts"] = float(self._last_action_ts.get((domain, target), 0.0))
             targets_map[canonical] = entry
 
+        chatops_state = (
+            self.chatops.to_state_dict()
+            if self.chatops is not None
+            else existing.get("chatops", {"telegram_offset": 0, "tickets": {}})
+        )
         payload = {
             "active_plugins": sorted(self.plugins.keys()),
             "mode": self._mode_name(),
             "targets": targets_map,
+            "chatops": chatops_state,
         }
         self.state_store.save(payload)
 
@@ -292,6 +332,20 @@ class MultiDomainOrchestrator:
             return True
         return False
 
+    def _suggest_hitl_action(
+        self,
+        event: IncidentEvent,
+        diag: DiagnosisResult | None,
+    ) -> str | None:
+        """Select a safe, whitelisted action to offer for human Approve & Execute (or None when unsafe)."""
+        if not event.auto_remediate_allowed:
+            return None
+        if diag is not None and diag.issue_type in ("disk_data_growth", "disk_inode_exhaustion"):
+            return None
+        plugin = self.plugins.get(event.domain)
+        tiers = getattr(plugin, "remediation_tiers", ()) if plugin is not None else ()
+        return str(tiers[0]) if tiers else None
+
     def _escalate_target(
         self,
         event: IncidentEvent,
@@ -299,6 +353,11 @@ class MultiDomainOrchestrator:
         esc_reason: str,
         now: float,
         incident_id: str,
+        *,
+        correlation_id: str | None = None,
+        diag: DiagnosisResult | None = None,
+        forensic_path: Any | None = None,
+        proposed_action: str | None = None,
     ) -> None:
         alert = send_escalation_alert_detailed(
             iface=event.target,
@@ -307,18 +366,160 @@ class MultiDomainOrchestrator:
             dry_run=self.dry_run or self.shadow,
             domain=event.domain,
         )
+
+        chatops_notified = False
+        if self.chatops is not None and self.chatops.enabled:
+            snap_ref = forensic_path
+            if snap_ref is None and self.forensics is not None and diag is not None:
+                snap_ref = self._capture_forensics(
+                    incident_id=incident_id,
+                    event=event,
+                    action="escalate",
+                    diag=diag,
+                )
+            hitl_action = (
+                proposed_action
+                if proposed_action is not None
+                else self._suggest_hitl_action(event, diag)
+            )
+            chatops_res = self.chatops.notify_escalation(
+                incident_id=incident_id,
+                domain=event.domain,
+                target=event.target,
+                diagnosis=diag.model_dump() if diag is not None else {},
+                proposed_action=hitl_action,
+                reason=esc_reason,
+                forensic_snapshot=snap_ref,
+                recent_logs=event.recent_logs,
+                correlation_id=correlation_id,
+            )
+            chatops_notified = chatops_res.notified
+
         self.audit.log_escalation(
             iface=event.target,
             reason=esc_reason,
             attempts=tracker.to_audit_list(now),
-            notified=alert.notified,
+            notified=alert.notified or chatops_notified,
             domain=event.domain,
-            webhook_notified=alert.webhook_notified,
+            webhook_notified=alert.webhook_notified or chatops_notified,
             desktop_notified=alert.desktop_notified,
             incident_id=incident_id,
+            correlation_id=correlation_id,
         )
         tracker.mark_escalated(now, reason=esc_reason)
         self._persist_state(now)
+
+    def process_chatops_action(self, op: OperatorAction) -> ChatOpsOutcome:
+        """Apply a single operator ChatOps decision (from Telegram poll or Slack interaction)."""
+        if self.chatops is None:
+            return ChatOpsOutcome(
+                ok=False,
+                verb=op.verb,
+                token=op.token,
+                incident_id=None,
+                domain=None,
+                target=None,
+                message="ChatOps manager is not configured.",
+            )
+
+        def _on_approve(ticket: ChatOpsTicket) -> tuple[bool, bool]:
+            action_name = str(ticket.proposed_action or "")
+            executed = self.executor.execute_for_target(
+                action_name,
+                ticket.target,
+                f"[ChatOps Approved by {op.actor}] {ticket.reason}",
+                incident_id=ticket.incident_id,
+            )
+            exec_now = self._now()
+            self._last_action_ts[(ticket.domain, ticket.target)] = exec_now
+
+            recovered = False
+            plugin = self.plugins.get(ticket.domain)
+            if executed and plugin is not None:
+                if self.skip_verify:
+                    recovered = True
+                else:
+                    if self.post_reset_sleep > 0 and not self._stop_event.is_set():
+                        self._stop_event.wait(timeout=self.post_reset_sleep)
+                    try:
+                        ver = plugin.verify(ticket.target)
+                        recovered = bool(ver.recovered)
+                        self.audit.log_plugin_verification(
+                            domain=ticket.domain,
+                            target=ticket.target,
+                            action=action_name,
+                            recovered=recovered,
+                            details=ver.details,
+                            attempt=1,
+                            incident_id=ticket.incident_id,
+                        )
+                    except Exception as e:
+                        log.exception("ChatOps post-approval verify failed for %s:%s", ticket.domain, ticket.target)
+                        self.audit.log_error(f"verify:{ticket.domain}", str(e), incident_id=ticket.incident_id)
+                        recovered = False
+
+            tracker = self._get_tracker(ticket.domain, ticket.target)
+            if recovered:
+                tracker.clear_halt()
+                self.audit.log_halt_cleared(
+                    ticket.domain,
+                    ticket.target,
+                    f"Recovered after ChatOps approval by {op.actor}",
+                    incident_id=ticket.incident_id,
+                )
+                self.correlator.mark_root_resolved(
+                    ticket.domain,
+                    ticket.target,
+                    exec_now,
+                    correlation_id=ticket.correlation_id,
+                )
+            else:
+                tracker.record(action_name, executed=executed, recovered=False, now=exec_now)
+            return executed, recovered
+
+        def _on_snooze(ticket: ChatOpsTicket, seconds: float) -> None:
+            now = self._now()
+            tracker = self._get_tracker(ticket.domain, ticket.target)
+            tracker.snooze(now, seconds)
+            self._last_action_ts[(ticket.domain, ticket.target)] = now
+
+        def _on_resolve(ticket: ChatOpsTicket, reason: str) -> None:
+            now = self._now()
+            tracker = self._get_tracker(ticket.domain, ticket.target)
+            tracker.clear_halt()
+            self._last_action_ts.pop((ticket.domain, ticket.target), None)
+            self.audit.log_halt_cleared(
+                ticket.domain,
+                ticket.target,
+                f"Resolved manually by {op.actor}: {reason}",
+                incident_id=ticket.incident_id,
+            )
+            self.correlator.mark_root_resolved(
+                ticket.domain,
+                ticket.target,
+                now,
+                correlation_id=ticket.correlation_id,
+            )
+
+        outcome = self.chatops.apply_operator_action(
+            op,
+            on_approve=_on_approve,
+            on_snooze=_on_snooze,
+            on_resolve=_on_resolve,
+            audit=self.audit,
+        )
+        self._persist_state(self._now())
+        return outcome
+
+    def poll_chatops(self) -> list[ChatOpsOutcome]:
+        """Poll outbound Telegram updates and process any authorized operator interactions."""
+        if self.chatops is None or not self.chatops.telegram_enabled:
+            return []
+        actions = self.chatops.poll_telegram()
+        outcomes = [self.process_chatops_action(op) for op in actions]
+        if actions or outcomes:
+            self._persist_state(self._now())
+        return outcomes
 
     def _handle_llm_failure(
         self,
@@ -327,6 +528,8 @@ class MultiDomainOrchestrator:
         tracker: RemediationTracker,
         error: Exception,
         incident_id: str,
+        *,
+        config_drift: ConfigDriftResult | None = None,
     ) -> tuple[DiagnosisResult, ActionDecision, str, bool] | None:
         """Track consecutive LLM errors, emit rate-limited `llm_unavailable` alert, and run opt-in fallback."""
         now = self._now()
@@ -346,6 +549,7 @@ class MultiDomainOrchestrator:
                 tiers=list(plugin.remediation_tiers),
                 max_attempts=self.max_escalation_attempts,
                 policy_note=event.policy_note,
+                config_drift=config_drift,
             )
 
         if self._consecutive_llm_failures >= self.llm_failure_threshold:
@@ -387,6 +591,8 @@ class MultiDomainOrchestrator:
         plugin: DomainPlugin,
         tracker: RemediationTracker,
         prev_summary: str,
+        *,
+        config_drift: ConfigDriftResult | None = None,
     ) -> tuple[DiagnosisResult, ActionDecision, str, bool]:
         """Run single-LLM diagnosis + PolicyEngine (or legacy tuple agent if explicitly supplied).
 
@@ -412,6 +618,7 @@ class MultiDomainOrchestrator:
                 tiers=list(plugin.remediation_tiers),
                 max_attempts=self.max_escalation_attempts,
                 policy_note=event.policy_note,
+                config_drift=config_drift,
             )
             return diag, plan.to_action_decision(), plan.reason, True
 
@@ -449,9 +656,9 @@ class MultiDomainOrchestrator:
         event: IncidentEvent,
         action: str,
         diag: DiagnosisResult,
-    ) -> None:
+    ) -> Any | None:
         if self.forensics is None:
-            return
+            return None
         try:
             snap_path = self.forensics.capture(
                 incident_id=incident_id,
@@ -470,36 +677,76 @@ class MultiDomainOrchestrator:
                     snapshot_path=str(snap_path),
                     incident_id=incident_id,
                 )
+            return snap_path
         except Exception as e:
             log.warning("Forensic capture failed for %s:%s (%s); continuing", event.domain, event.target, e)
+            return None
 
-    def handle_event(self, event: IncidentEvent) -> None:
+    def handle_event(
+        self,
+        event: IncidentEvent,
+        *,
+        correlation_id: str | None = None,
+    ) -> str:
         plugin = self.plugins[event.domain]
         key = (event.domain, event.target)
         tracker = self._get_tracker(event.domain, event.target)
         now = self._now()
 
         if self._is_throttled(event.domain, event.target, now):
-            return
+            return "throttled"
 
         incident_id = str(uuid.uuid4())
         prev_summary = tracker.summary(now)
         if event.policy_note:
             prev_summary = f"{prev_summary} | POLICY: {event.policy_note}"
 
+        config_drift: ConfigDriftResult | None = None
+        if event.domain == "systemd" and self.config_drift_gate is not None:
+            try:
+                config_drift = self.config_drift_gate.check(event.target)
+                if config_drift.drifted:
+                    log.warning(
+                        "Config-Drift Gate triggered for %s:%s — %s",
+                        event.domain,
+                        event.target,
+                        config_drift.summary(),
+                    )
+                    self.audit.log_config_drift(
+                        domain=event.domain,
+                        target=event.target,
+                        changed_files=[f.to_dict() for f in config_drift.changed_files],
+                        window_sec=config_drift.window_sec,
+                        incident_id=incident_id,
+                    )
+            except Exception as e:
+                log.warning("ConfigDriftGate check failed for %s:%s (%s); continuing", event.domain, event.target, e)
+                config_drift = None
+
+        llm_latency_ms: float | None = None
+        diag_start = time.perf_counter()
         try:
             diag, dec, reason, used_policy = self._diagnose_and_plan(
                 event=event,
                 plugin=plugin,
                 tracker=tracker,
                 prev_summary=prev_summary,
+                config_drift=config_drift,
             )
+            llm_latency_ms = round((time.perf_counter() - diag_start) * 1000.0, 2)
             self._consecutive_llm_failures = 0
         except Exception as e:
             log.exception("Agent failed during %s:%s diagnosis", event.domain, event.target)
-            fallback_result = self._handle_llm_failure(event, plugin, tracker, e, incident_id)
+            fallback_result = self._handle_llm_failure(
+                event,
+                plugin,
+                tracker,
+                e,
+                incident_id,
+                config_drift=config_drift,
+            )
             if fallback_result is None:
-                return
+                return "llm_failed"
             diag, dec, reason, used_policy = fallback_result
 
         post_llm_now = self._now()
@@ -513,19 +760,30 @@ class MultiDomainOrchestrator:
             domain=event.domain,
             target=event.target,
             incident_id=incident_id,
+            llm_latency_ms=llm_latency_ms,
+            correlation_id=correlation_id,
         )
 
         # 1. Healthy diagnosis: clear transient counter and return
         if not diag.issue_detected:
             log.info("Diagnosis healthy for %s:%s; no action needed", event.domain, event.target)
             plugin.reset_target(event.target)
-            return
+            return "healthy"
 
         # 2. Deterministic safety gates MUST run before `dec.action == "none"` or confidence checks
         force_escalate_by_issue = diag.issue_type in ESCALATE_ONLY_ISSUE_TYPES
-        if not event.auto_remediate_allowed or force_escalate_by_issue:
+        force_escalate_by_drift = bool(
+            event.domain == "systemd" and config_drift is not None and config_drift.drifted
+        )
+        if not event.auto_remediate_allowed or force_escalate_by_issue or force_escalate_by_drift:
             if used_policy:
                 esc_reason = reason
+            elif force_escalate_by_drift and config_drift is not None:
+                esc_reason = (
+                    f"[Config-Drift Gate] {event.domain}:{event.target} "
+                    f"({diag.issue_type}/{diag.severity}): {config_drift.summary()} — "
+                    "blocking auto-restart as likely config/deployment regression"
+                )
             else:
                 policy_tag = (
                     "[Hybrid Policy - Monitor Only]"
@@ -544,16 +802,25 @@ class MultiDomainOrchestrator:
                     action="escalate",
                     reason=esc_reason,
                     incident_id=incident_id,
+                    correlation_id=correlation_id,
                 )
                 self._last_action_ts[key] = post_llm_now
                 self._persist_state(post_llm_now)
                 plugin.reset_target(event.target)
-                return
+                return "shadow"
 
             log.warning("Escalating %s:%s: %s", event.domain, event.target, esc_reason)
-            self._escalate_target(event, tracker, esc_reason, post_llm_now, incident_id)
+            self._escalate_target(
+                event,
+                tracker,
+                esc_reason,
+                post_llm_now,
+                incident_id,
+                correlation_id=correlation_id,
+                diag=diag,
+            )
             plugin.reset_target(event.target)
-            return
+            return "escalated"
 
         # 3. Confirmed issue on auto-remediable target, but action is none or low confidence:
         #    apply cooldown & track attempt to prevent infinite LLM burn loops.
@@ -575,8 +842,17 @@ class MultiDomainOrchestrator:
                     f"({diag.issue_type}, last action={dec.action}, confidence={dec.confidence:.2f})"
                 )
                 log.error("Escalating %s:%s: %s", event.domain, event.target, esc_reason)
-                self._escalate_target(event, tracker, esc_reason, post_llm_now, incident_id)
-            return
+                self._escalate_target(
+                    event,
+                    tracker,
+                    esc_reason,
+                    post_llm_now,
+                    incident_id,
+                    correlation_id=correlation_id,
+                    diag=diag,
+                )
+                return "escalated"
+            return "no_action"
 
         resolved_action = dec.action if used_policy else tracker.resolve_action(dec.action, post_llm_now)
         if resolved_action == "escalate":
@@ -588,16 +864,25 @@ class MultiDomainOrchestrator:
                     action="escalate",
                     reason=reason,
                     incident_id=incident_id,
+                    correlation_id=correlation_id,
                 )
                 self._last_action_ts[key] = post_llm_now
                 self._persist_state(post_llm_now)
                 plugin.reset_target(event.target)
-                return
+                return "shadow"
 
             log.error("Escalating %s:%s: %s", event.domain, event.target, reason)
-            self._escalate_target(event, tracker, reason, post_llm_now, incident_id)
+            self._escalate_target(
+                event,
+                tracker,
+                reason,
+                post_llm_now,
+                incident_id,
+                correlation_id=correlation_id,
+                diag=diag,
+            )
             plugin.reset_target(event.target)
-            return
+            return "escalated"
 
         # 4. Shadow Mode: log what WOULD have been executed without calling SecureExecutor / sudo
         if self.shadow:
@@ -614,14 +899,15 @@ class MultiDomainOrchestrator:
                 action=resolved_action,
                 reason=reason,
                 incident_id=incident_id,
+                correlation_id=correlation_id,
             )
             self._last_action_ts[key] = post_llm_now
             self._persist_state(post_llm_now)
             plugin.reset_target(event.target)
-            return
+            return "shadow"
 
         # 5. Pre-action forensic snapshot (fast, bounded, ENOSPC-safe — never blocks remediation)
-        self._capture_forensics(
+        snap_path = self._capture_forensics(
             incident_id=incident_id,
             event=event,
             action=resolved_action,
@@ -659,8 +945,18 @@ class MultiDomainOrchestrator:
                 f"{exec_result.stderr}"
             )
             log.error("Escalating %s:%s: %s", event.domain, event.target, esc_reason)
-            self._escalate_target(event, tracker, esc_reason, post_exec_now, incident_id)
-            return
+            self._escalate_target(
+                event,
+                tracker,
+                esc_reason,
+                post_exec_now,
+                incident_id,
+                correlation_id=correlation_id,
+                diag=diag,
+                forensic_path=snap_path,
+                proposed_action="",
+            )
+            return "escalated"
 
         if executed and self.post_reset_sleep > 0 and not self._stop_event.is_set():
             self._stop_event.wait(timeout=self.post_reset_sleep)
@@ -668,7 +964,7 @@ class MultiDomainOrchestrator:
         if self.skip_verify:
             tracker.record(resolved_action, executed=executed, recovered=executed, now=post_exec_now)
             self._persist_state(post_exec_now)
-            return
+            return "recovered" if executed else "unrecovered"
 
         ver = None
         if executed:
@@ -717,7 +1013,20 @@ class MultiDomainOrchestrator:
                 f"Exhausted {self.max_escalation_attempts} unrecovered remediation attempts "
                 f"for {event.domain}:{event.target}"
             )
-            self._escalate_target(event, tracker, esc_reason, esc_now, incident_id)
+            self._escalate_target(
+                event,
+                tracker,
+                esc_reason,
+                esc_now,
+                incident_id,
+                correlation_id=correlation_id,
+                diag=diag,
+                forensic_path=snap_path,
+                proposed_action=resolved_action,
+            )
+            return "escalated"
+
+        return "recovered" if recovered else "unrecovered"
 
     def _check_halted_targets_recovered(
         self,
@@ -739,10 +1048,46 @@ class MultiDomainOrchestrator:
                 tracker.clear_halt()
                 self._last_action_ts.pop((domain, target), None)
                 self.audit.log_halt_cleared(domain, target, "Observed healthy during poll cycle")
-                self._persist_state(self._now())
+                now = self._now()
+                self.correlator.mark_root_resolved(domain, target, now)
+                self._persist_state(now)
+
+    def _collect_and_handle(self, scheduled: ScheduledCandidate) -> tuple[bool, str]:
+        """Gate throttling, lazily collect context, and handle a single scheduled candidate.
+
+        Returns `(handled_flag, outcome_status)`.
+        """
+        candidate = scheduled.candidate
+        plugin = self.plugins[candidate.domain]
+        if self._is_throttled(candidate.domain, candidate.target, self._now()):
+            return False, "throttled"
+        try:
+            event = plugin.collect_context(candidate)
+        except Exception as e:
+            log.exception(
+                "Plugin '%s' failed collecting context for %s",
+                plugin.name,
+                candidate.target,
+            )
+            self.audit.log_error(f"collect:{plugin.name}", str(e))
+            return False, "collect_error"
+
+        outcome = self.handle_event(event, correlation_id=scheduled.correlation_id)
+        return True, outcome
 
     def run_once(self) -> int:
         handled = 0
+        # Step 0: Process any pending two-way ChatOps operator actions (Approve / Snooze / Resolve)
+        if not self._stop_event.is_set() and self.chatops is not None:
+            try:
+                self.poll_chatops()
+            except Exception as e:
+                log.warning("ChatOps poll failed (%s); continuing monitoring cycle", e)
+
+        all_candidates: list[HealthCandidate] = []
+        polled_ok_domains: set[str] = set()
+
+        # Step 1: Cheap check_health() across ALL plugins first so cross-domain correlation sees every domain
         for plugin in self.plugins.values():
             if self._stop_event.is_set():
                 break
@@ -753,28 +1098,98 @@ class MultiDomainOrchestrator:
                 self.audit.log_error(f"poll:{plugin.name}", str(e))
                 continue
 
+            polled_ok_domains.add(plugin.name)
             unhealthy_targets = {c.target for c in candidates}
             self._check_halted_targets_recovered(plugin, unhealthy_targets)
 
-            for candidate in candidates:
-                if self._stop_event.is_set():
-                    break
-                # Gate cooldown/escalation BEFORE expensive collect_context() (journalctl/systemctl show/du)
-                if self._is_throttled(candidate.domain, candidate.target, self._now()):
+            # Sync external acks for halted root-cause targets before checking root-cause health
+            halted_targets: set[str] = set()
+            for (dom, tgt), tracker in list(self._trackers.items()):
+                if dom != plugin.name:
                     continue
-                try:
-                    event = plugin.collect_context(candidate)
-                except Exception as e:
-                    log.exception(
-                        "Plugin '%s' failed collecting context for %s",
-                        plugin.name,
-                        candidate.target,
-                    )
-                    self.audit.log_error(f"collect:{plugin.name}", str(e))
-                    continue
+                self._sync_external_ack_if_needed(dom, tgt)
+                if tracker.halted:
+                    halted_targets.add(tgt)
 
-                self.handle_event(event)
+            self.correlator.sync_root_health(plugin.name, unhealthy_targets, halted_targets, self._now())
+            all_candidates.extend(candidates)
+
+        if self._stop_event.is_set():
+            return handled
+
+        # Step 2: Partition into causal Phase A (root-cause / independent: disk -> wifi) and Phase B (downstream: systemd)
+        phase_a, phase_b_raw = self.correlator.partition_and_prioritize(all_candidates, self._now())
+
+        # Step 3: Phase A — Remediate root-cause & independent domains first
+        for scheduled in phase_a:
+            if self._stop_event.is_set():
+                break
+            cand = scheduled.candidate
+            did_handle, outcome = self._collect_and_handle(scheduled)
+            if did_handle:
                 handled += 1
+
+            now = self._now()
+            if self.correlator.is_root_cause_domain(cand.domain):
+                if outcome in ("recovered", "healthy"):
+                    self.correlator.mark_root_resolved(
+                        cand.domain,
+                        cand.target,
+                        now,
+                        correlation_id=scheduled.correlation_id,
+                    )
+                else:
+                    self.correlator.mark_root_active(
+                        cand.domain,
+                        cand.target,
+                        now,
+                        reason=outcome,
+                        correlation_id=scheduled.correlation_id,
+                    )
+
+        if self._stop_event.is_set():
+            return handled
+
+        # Step 4: Phase B — Evaluate downstream candidates (hold while root cause active, or buffer in window)
+        ready_b, held_b, buffering_b = self.correlator.evaluate_downstream(
+            phase_b_raw,
+            self._now(),
+            polled_healthy_domains=polled_ok_domains,
+        )
+
+        for pending in buffering_b:
+            log.debug(
+                "Buffering downstream %s:%s inside %.1fs correlation window",
+                pending.candidate.domain,
+                pending.candidate.target,
+                self.correlator.window_sec,
+            )
+
+        for held in held_b:
+            cand = held.candidate
+            if self._is_throttled(cand.domain, cand.target, self._now()):
+                continue
+            log.warning("%s", held.reason)
+            if held.should_audit:
+                self.audit.log_correlated_hold(
+                    domain=cand.domain,
+                    target=cand.target,
+                    held_by=list(held.held_by),
+                    reason=held.reason,
+                    incident_id=str(uuid.uuid4()),
+                    correlation_id=held.correlation_id,
+                )
+
+        for scheduled in ready_b:
+            if self._stop_event.is_set():
+                break
+            did_handle, _outcome = self._collect_and_handle(scheduled)
+            if did_handle:
+                handled += 1
+
+        if self.metrics_exporter is not None:
+            self.metrics_exporter.export()
+
         return handled
 
     def run_loop(self, max_cycles: int = 0) -> None:

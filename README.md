@@ -14,6 +14,10 @@ By default (`v2.0.0`), the agent monitors **`systemd` services** and **disk spac
 * **Preflight Self-Diagnostics (`sysadmin doctor`):** Read-only host check verifying the service user & `systemd-journal` group, `journalctl -k` access, `.env` `0600` permissions, `sudo -n -l` alignment, Ollama/LLM endpoint reachability, detected package manager, and SELinux `bin_t` labels — printing copy-paste fix commands for every `[FAIL]` or `[WARN]`.
 * **LLM-Unavailable Resilience:** Detects consecutive LLM outages (Ollama down, OOM-killed, API timeout/auth failure) and emits rate-limited `llm_unavailable` webhook alerts, with an opt-in `--deterministic-fallback` flag for unambiguous high-severity crashes.
 * **Pre-Action Forensic Snapshots:** Before live remediation, captures a fast, bounded, `ENOSPC`-safe read-only snapshot under `artifacts/forensics/<incident_id>.json` (`0600`, retention-capped at 50 files) linked by `incident_id` in `audit.jsonl`.
+* **Config-Drift Gate:** Tracks SHA-256 checksums and mtimes of watched service config paths (e.g., `/etc/nginx`, `/etc/postgresql`). If a watched config file changed within the recent window (default 15 minutes) before a service failure, `PolicyEngine` deterministically blocks auto-restart and escalates immediately as a likely config/deployment regression.
+* **Cross-Domain Event Correlation:** Aggregates simultaneous or near-simultaneous incidents over a short configurable window (default `12s`) and enforces causal domain priority (`disk` remediation before `systemd` restarts), holding downstream service restarts while an upstream root-cause domain remains active or halted and linking related events via `correlation_id`.
+* **Human-in-the-Loop ChatOps Escalation:** Zero-port outbound Telegram & Slack interactive escalation alerts displaying diagnosis, sanitized forensic snapshot excerpt, and action buttons (**Approve & Execute**, **Snooze 1h**, **Resolved Manually + Reason**), plus `sysadmin resolve` CLI — feeding verified human resolution labels directly back into `audit_dataset.py` as clean ground truth for DSPy optimization.
+* **Production Packaging, Ansible Role & Prometheus Textfile Metrics:** Ships a multi-host Ansible role (`deploy/ansible/`) handling `sysadmin-agent`, `0600` `.env`, `visudo`-validated `sudoers`, SELinux `bin_t`, and `systemd`, native `.deb`/`.rpm` packaging (`deploy/packaging/`), and zero-port Prometheus `.prom` textfile export (`sysadmin metrics` / `--metrics-path`).
 * **Prompt-Injection Hardening:** Strips ANSI/control characters from collected logs and wraps `recent_logs` inside explicit untrusted-data boundaries (`<<<BEGIN_UNTRUSTED_SYSTEM_LOGS ...>>>`).
 * **Multi-Distro Least-Privilege `sudoers`:** `sysadmin generate-sudoers` resolves absolute binary paths and detects `apt`, `dnf`, `yum`, `zypper`, or `pacman` automatically.
 * **Bounded Rotating Audit Trail & DSPy Optimization:** Writes `0600` UTC JSONL (`10 MiB × 5` rotation) correlated by `incident_id`, and supports leak-free 3-way split optimization (`BootstrapFewShot`, `SIMBA`, `dspy.GEPA`).
@@ -145,12 +149,15 @@ After validating decisions with `sysadmin report --mode shadow --days 7`, enable
 | `sysadmin daemon [options]` | Run the monitor daemon (default `--domains systemd,disk`; supports `--shadow`, `--dry-run`, `--simulate`, `--state-path`, `--forensics-dir`, `--deterministic-fallback`). |
 | `sysadmin status [--json]` | Show active plugins, cooldowns, active escalation halts, and recent incidents. |
 | `sysadmin ack <domain>:<target>\|all` | Acknowledge and clear an active escalation halt in `state.json`. |
-| `sysadmin report [--days 7] [--mode shadow]` | Summarize diagnoses, shadow would-have-executed actions, verifications, and escalations. |
+| `sysadmin resolve <ref> --reason "..."` | Record a verified human manual resolution label (feeds `audit_dataset.py` for DSPy optimization) and clear any active halt. |
+| `sysadmin report [--days 7] [--mode shadow]` | Summarize diagnoses, shadow would-have-executed actions, verifications, MTTR, LLM latency (`p95`), and escalations. |
+| `sysadmin incidents [--domain ...] [--json]` | Read-only constrained query over correlated `audit.jsonl` incident timelines and optional forensic snapshots (`--with-forensics`). |
+| `sysadmin metrics [--output <file.prom>]` | Export zero-port Prometheus `node_exporter` textfile collector metrics from `audit.jsonl` and `state.json`. |
 | `sysadmin doctor [--user ...] [--json]` | Run read-only host preflight diagnostics (`[OK]/[WARN]/[FAIL]` with exact fix commands). |
 | `sysadmin generate-sudoers [options]` | Generate distro-aware least-privilege `sudoers` rules with absolute binary paths. |
 | `sysadmin action <name> [--target ...]` | Manually execute a whitelisted action. |
 | `sysadmin list-actions` | List all whitelisted actions, tiers, domains, and targets. |
-| `sysadmin optimize [options]` | Optimize `IncidentDiagnoser` (`bootstrap`, `simba`, or `gepa`) with leak-free 3-way splits and regression guard. |
+| `sysadmin optimize [options]` | Optimize `IncidentDiagnoser` (`bootstrap`, `simba`, or `gepa`) with leak-free 3-way splits, regression guard, and optional dated `--report-md` summary. |
 | `sysadmin export-dataset` | Export correlated `decision` + `verification` incidents from `audit.jsonl` (excludes simulated/dry-run/shadow by default). |
 | `sysadmin export-traces` | *[Experimental]* Export verified ChatML teacher traces for offline SFT. |
 | `sysadmin watchdog [options]` | Lightweight ping-only WiFi fallback watchdog (no LLM required). |
@@ -169,8 +176,13 @@ After validating decisions with `sysadmin report --mode shadow --days 7`, enable
 │   ├── state.py               # Atomic persistent state store (state.json) & ack handling
 │   ├── escalation.py          # Tiered remediation tracker, persistent halts & webhook alerts
 │   ├── forensics.py           # Bounded, ENOSPC-safe pre-action forensic snapshots
+│   ├── config_drift.py        # Deterministic Config-Drift Gate (mtime + SHA-256 checksum tracking)
+│   ├── correlation.py         # Cross-domain event correlation, aggregation window & causal priority
+│   ├── chatops.py             # Two-way Telegram/Slack HITL escalation alerts & operator approval manager
+│   ├── metrics.py             # Zero-port Prometheus textfile collector exporter (`.prom` for `node_exporter`)
 │   ├── doctor.py              # Read-only preflight host diagnostics (`sysadmin doctor`)
-│   ├── report.py              # Audit & shadow-mode accuracy report generator (`sysadmin report`)
+│   ├── report.py              # Audit & shadow-mode accuracy/MTTR/p95 report generator (`sysadmin report`)
+│   ├── incidents.py           # Read-only constrained incident query engine (`sysadmin incidents`)
 │   ├── audit.py               # 0600 rotating JSONL audit logger with incident_id correlation
 │   ├── audit_dataset.py       # Multi-domain audit -> DSPy dataset extractor
 │   ├── config.py              # Post-CLI typed AppConfig (CLI > OS env > --env-file > defaults)
@@ -186,6 +198,8 @@ After validating decisions with `sysadmin report --mode shadow --days 7`, enable
 │   ├── cli.py                 # Unified CLI entrypoint (`sysadmin`)
 │   └── plugins/               # Modular domain plugins (base, systemd, disk, wifi)
 ├── deploy/
+│   ├── ansible/               # Multi-host Ansible role (`sysadmin_agent`) + example playbook
+│   ├── packaging/             # Native `.deb` & `.rpm` packaging specs + build script
 │   ├── sysadmin.service
 │   └── sysadmin.sudoers
 ├── tests/                     # Comprehensive offline pytest suite

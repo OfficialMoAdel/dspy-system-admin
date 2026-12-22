@@ -100,6 +100,10 @@ DEFAULT_IGNORED_SERVICES: list[str] = []
 DEFAULT_DISK_MOUNTS = ["/"]
 DEFAULT_DISK_SPACE_THRESHOLD = 85.0
 DEFAULT_DISK_INODE_THRESHOLD = 85.0
+DEFAULT_CONFIG_DRIFT_WINDOW = 900.0  # 15 minutes
+DEFAULT_CORRELATION_WINDOW = 12.0  # 10-15s cross-domain aggregation window
+DEFAULT_CHATOPS_SNOOZE_SEC = 3600.0  # 1 hour operator snooze
+DEFAULT_CHATOPS_TICKET_TTL = 3600.0  # 1 hour approval ticket TTL
 
 # Tiered remediation order (safest -> most intrusive)
 REMEDIATION_TIERS = ["wifi_reset", "nmcli_reconnect", "driver_reload"]

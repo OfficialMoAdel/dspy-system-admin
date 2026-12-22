@@ -1,0 +1,10 @@
+---
+- name: Reload systemd daemon
+  ansible.builtin.systemd:
+    daemon_reload: true
+
+- name: Restart sysadmin service
+  ansible.builtin.systemd:
+    name: "{{ sysadmin_agent_service_name }}.service"
+    state: restarted
+    enabled: true

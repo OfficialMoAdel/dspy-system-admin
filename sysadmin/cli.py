@@ -73,6 +73,7 @@ def _load_app_config(args) -> AppConfig:
         "audit_path": getattr(args, "audit_path", None),
         "state_path": getattr(args, "state_path", None),
         "forensics_dir": getattr(args, "forensics_dir", None),
+        "metrics_path": getattr(args, "metrics_path", None),
         "compiled_model": getattr(args, "compiled_model", None),
         "cooldown": getattr(args, "cooldown", None),
         "max_failures": getattr(args, "max_failures", None),
@@ -84,6 +85,18 @@ def _load_app_config(args) -> AppConfig:
         "llm_failure_threshold": getattr(args, "llm_failure_threshold", None),
         "llm_alert_cooldown": getattr(args, "llm_alert_cooldown", None),
         "deterministic_fallback": getattr(args, "deterministic_fallback", None),
+        "config_drift_window": getattr(args, "config_drift_window", None),
+        "config_drift_paths": getattr(args, "config_drift_paths", None),
+        "correlation_window": getattr(args, "correlation_window", None),
+        "telegram_bot_token": getattr(args, "telegram_bot_token", None),
+        "telegram_chat_id": getattr(args, "telegram_chat_id", None),
+        "telegram_allowed_users": getattr(args, "telegram_allowed_users", None),
+        "slack_webhook_url": getattr(args, "slack_webhook_url", None),
+        "slack_bot_token": getattr(args, "slack_bot_token", None),
+        "slack_channel": getattr(args, "slack_channel", None),
+        "slack_signing_secret": getattr(args, "slack_signing_secret", None),
+        "chatops_snooze_seconds": getattr(args, "chatops_snooze_seconds", None),
+        "chatops_ticket_ttl": getattr(args, "chatops_ticket_ttl", None),
     }
     try:
         return AppConfig.load(env_path=getattr(args, "env_file", None), cli_overrides=cli_overrides)
@@ -96,8 +109,11 @@ def cmd_daemon(args):
     """Unified daemon entrypoint routing ALL domain combinations through MultiDomainOrchestrator."""
     from .agent import IncidentDiagnoser, configure_lm
     from .audit import AuditLogger
+    from .chatops import ChatOpsManager
+    from .config_drift import ConfigDriftGate
     from .executor import SecureExecutor
     from .forensics import DEFAULT_FORENSICS_DIR, ForensicCollector
+    from .metrics import PrometheusTextfileExporter
     from .orchestrator import MultiDomainOrchestrator
     from .plugins import DiskPlugin, SystemdPlugin, WiFiPlugin, normalize_unit_name
     from .policy import PolicyEngine
@@ -210,6 +226,57 @@ def cmd_daemon(args):
             simulate=is_simulate,
         )
 
+    config_drift_gate = None
+    no_config_drift = bool(getattr(args, "no_config_drift", False))
+    if (
+        "systemd" in domains
+        and not no_config_drift
+        and cfg.config_drift_window > 0
+        and (not is_simulate or bool(cfg.config_drift_paths))
+    ):
+        config_drift_gate = ConfigDriftGate(
+            service_paths=cfg.config_drift_paths or None,
+            window_sec=cfg.config_drift_window,
+            include_defaults=not is_simulate,
+        )
+
+    no_correlation = bool(getattr(args, "no_correlation", False))
+    explicit_corr_window = getattr(args, "correlation_window", None)
+    if no_correlation:
+        effective_correlation_window = 0.0
+    elif is_simulate and explicit_corr_window is None:
+        # In fast --simulate CLI smoke runs, keep causal ordering + root-cause holding active without multi-tick sleep
+        effective_correlation_window = 0.0
+    else:
+        effective_correlation_window = cfg.correlation_window
+
+    chatops = None
+    if not getattr(args, "no_chatops", False):
+        candidate_chatops = ChatOpsManager(
+            telegram_bot_token=cfg.telegram_bot_token,
+            telegram_chat_id=cfg.telegram_chat_id,
+            telegram_allowed_users=cfg.telegram_allowed_users,
+            slack_webhook_url=cfg.slack_webhook_url,
+            slack_bot_token=cfg.slack_bot_token,
+            slack_channel=cfg.slack_channel,
+            slack_signing_secret=cfg.slack_signing_secret,
+            snooze_seconds=cfg.chatops_snooze_seconds,
+            ticket_ttl=cfg.chatops_ticket_ttl,
+            dry_run=is_dry_run,
+            shadow=is_shadow,
+        )
+        if candidate_chatops.enabled:
+            chatops = candidate_chatops
+
+    metrics_exporter = None
+    if cfg.metrics_path:
+        metrics_exporter = PrometheusTextfileExporter(
+            output_path=cfg.metrics_path,
+            audit_path=audit.path,
+            state_store=state_store,
+            include_simulated=is_simulate,
+        )
+
     diagnoser = IncidentDiagnoser(compiled_path=cfg.compiled_agent_path or None)
     orch = MultiDomainOrchestrator(
         plugins=plugins,
@@ -233,6 +300,11 @@ def cmd_daemon(args):
         llm_failure_threshold=cfg.llm_failure_threshold,
         llm_alert_cooldown=cfg.llm_alert_cooldown,
         deterministic_fallback=cfg.deterministic_fallback,
+        config_drift_gate=config_drift_gate,
+        correlation_window=effective_correlation_window,
+        enable_correlation=not no_correlation,
+        chatops=chatops,
+        metrics_exporter=metrics_exporter,
     )
     prev_handlers = _install_signal_handlers(orch.stop)
     try:
@@ -367,6 +439,103 @@ def cmd_ack(args):
     sys.exit(0 if ok else 1)
 
 
+def cmd_resolve(args):
+    """Record a verified human manual resolution label (for DSPy training) and clear any active halt."""
+    from .audit import DEFAULT_PATH as DEFAULT_AUDIT_PATH
+    from .audit import AuditLogger
+    from .chatops import ChatOpsManager, validate_human_labels
+    from .incidents import query_incidents
+    from .state import DEFAULT_STATE_PATH, StateStore, make_target_key
+
+    cfg = _load_app_config(args)
+    try:
+        v_itype, v_sev, v_act = validate_human_labels(
+            issue_type=args.issue_type,
+            severity=args.severity,
+            action=args.action,
+        )
+    except ValueError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(2)
+
+    audit_path = args.audit_path or cfg.audit_path or DEFAULT_AUDIT_PATH
+    state_path = args.state_path or cfg.state_path or DEFAULT_STATE_PATH
+    store = StateStore(state_path)
+    state = store.load()
+
+    # 1. Try matching a persisted ChatOps ticket by token or incident_id
+    chatops = ChatOpsManager()
+    chatops.load_state_dict(state.get("chatops"))
+    ticket = chatops.get_ticket(args.ref)
+
+    incident_id: str | None = None
+    domain: str | None = None
+    target: str | None = None
+    ticket_token: str | None = None
+    correlation_id: str | None = None
+
+    if ticket is not None:
+        incident_id = ticket.incident_id
+        domain = ticket.domain
+        target = ticket.target
+        ticket_token = ticket.token
+        correlation_id = ticket.correlation_id
+    else:
+        # 2. Fallback: look up incident directly in audit.jsonl by exact incident_id
+        try:
+            q = query_incidents(audit_path=audit_path, days=0, limit=1, incident_id=args.ref)
+        except (ValueError, TypeError) as e:
+            print(f"Error: {e}", file=sys.stderr)
+            sys.exit(2)
+        if q["incidents"]:
+            inc = q["incidents"][0]
+            incident_id = inc["incident_id"]
+            domain = inc["domain"]
+            target = inc["target"]
+            correlation_id = inc.get("correlation_id")
+
+    if not incident_id or not domain or not target:
+        print(f"Error: No matching ticket or incident found for '{args.ref}'.", file=sys.stderr)
+        sys.exit(1)
+
+    audit = AuditLogger(audit_path, mode="enforce", simulated=False)
+    audit.log_human_resolution(
+        domain=domain,
+        target=target,
+        resolution="resolved_manually",
+        reason=args.reason,
+        actor=f"cli:{args.actor}",
+        verified_issue_type=v_itype,
+        verified_severity=v_sev,
+        verified_action=v_act or "escalate",
+        recovered=True,
+        ticket_token=ticket_token,
+        incident_id=incident_id,
+        correlation_id=correlation_id,
+    )
+
+    if ticket is not None:
+        ticket.status = "resolved"
+        ticket.resolved_by = f"cli:{args.actor}"
+        ticket.resolution_reason = args.reason
+        if v_itype is not None:
+            ticket.verified_issue_type = v_itype
+        if v_sev is not None:
+            ticket.verified_severity = v_sev
+        if v_act is not None:
+            ticket.verified_action = v_act
+        ticket.recovered = True
+        state["chatops"] = chatops.to_state_dict()
+        store.save(state)
+
+    canonical = make_target_key(domain, target)
+    ack_ok, _ack_msg = store.ack(canonical)
+    print(
+        f"Recorded verified human resolution for {canonical} (incident={incident_id}, "
+        f"halt_cleared={ack_ok}): {args.reason}"
+    )
+
+
 def cmd_report(args):
     """Summarize decisions, shadow would-have-executed actions, and escalations from audit.jsonl."""
     from .audit import DEFAULT_PATH as DEFAULT_AUDIT_PATH
@@ -385,6 +554,68 @@ def cmd_report(args):
         print(json.dumps(summary, ensure_ascii=False, indent=2))
     else:
         print(format_report(summary))
+
+
+def cmd_metrics(args):
+    """Export Prometheus textfile collector metrics (`.prom` for `node_exporter`)."""
+    from .audit import DEFAULT_PATH as DEFAULT_AUDIT_PATH
+    from .metrics import PrometheusTextfileExporter
+    from .state import DEFAULT_STATE_PATH, StateStore
+
+    cfg = _load_app_config(args)
+    audit_path = args.audit_path or cfg.audit_path or DEFAULT_AUDIT_PATH
+    state_path = args.state_path or cfg.state_path or DEFAULT_STATE_PATH
+    store = StateStore(state_path)
+    out_path = args.output or cfg.metrics_path
+
+    exporter = PrometheusTextfileExporter(
+        output_path=out_path or "sysadmin.prom",
+        audit_path=audit_path,
+        state_store=store,
+        window_days=args.days,
+        include_simulated=args.include_simulated,
+    )
+    if out_path:
+        ok = exporter.export()
+        if not ok:
+            print(f"Error: Failed to write Prometheus metrics to {out_path}", file=sys.stderr)
+            sys.exit(1)
+        print(f"Exported Prometheus metrics to {out_path}")
+    else:
+        print(exporter.render(), end="")
+
+
+def cmd_incidents(args):
+    """Query correlated audit.jsonl incidents and optional forensic snapshots (read-only)."""
+    from .audit import DEFAULT_PATH as DEFAULT_AUDIT_PATH
+    from .forensics import DEFAULT_FORENSICS_DIR
+    from .incidents import format_incidents, query_incidents
+
+    cfg = _load_app_config(args)
+    audit_path = args.audit_path or cfg.audit_path or DEFAULT_AUDIT_PATH
+    forensics_dir = args.forensics_dir or cfg.forensics_dir or DEFAULT_FORENSICS_DIR
+    try:
+        result = query_incidents(
+            audit_path=audit_path,
+            days=args.days,
+            limit=args.limit,
+            domain=args.domain,
+            target=args.target,
+            incident_id=args.incident_id,
+            event=args.event,
+            mode=args.mode,
+            include_simulated=not args.exclude_simulated,
+            with_forensics=args.with_forensics,
+            forensics_dir=forensics_dir,
+        )
+    except (ValueError, TypeError) as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(2)
+
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        print(format_incidents(result))
 
 
 def cmd_doctor(args):
@@ -524,6 +755,7 @@ def cmd_optimize(args):
         gepa_budget=args.gepa_budget,
         gepa_max_metric_calls=args.gepa_max_calls,
         num_threads=args.num_threads,
+        report_md_path=args.report_md,
     )
     print("\nOptimization complete:")
     print(f"  Target:              {res['target']}")
@@ -537,6 +769,8 @@ def cmd_optimize(args):
     if res["optimized_score"] is not None:
         print(f"  Optimized test score:{res['optimized_score'] * 100:.1f}%")
     print(f"  Saved artifact:      {res['output_path'] if res['saved'] else 'SKIPPED (below baseline)'}")
+    if res.get("report_md_path"):
+        print(f"  Markdown report:     {res['report_md_path']}")
 
 
 def cmd_export_dataset(args):
@@ -606,6 +840,11 @@ def main():
     p.add_argument("--no-state", action="store_true", help="Disable state.json persistence")
     p.add_argument("--forensics-dir", default=None, help="Directory for pre-action forensic snapshots")
     p.add_argument("--no-forensics", action="store_true", help="Disable pre-action forensic snapshots")
+    p.add_argument(
+        "--metrics-path",
+        default=None,
+        help="Optional Prometheus node_exporter textfile collector .prom output path",
+    )
     p.add_argument("--compiled-model", default=None)
     p.add_argument("--cooldown", type=float, default=None)
     p.add_argument("--max-failures", type=int, default=None)
@@ -622,6 +861,47 @@ def main():
         default=None,
         help="Opt-in: allow safe deterministic fallback remediation when LLM is unreachable",
     )
+    p.add_argument(
+        "--config-drift-window",
+        type=float,
+        default=None,
+        help="Seconds window for Config-Drift Gate (default: 900s / 15m; 0 disables)",
+    )
+    p.add_argument(
+        "--config-drift-paths",
+        default=None,
+        help="Comma-separated service=/path mappings (e.g. nginx.service=/etc/nginx,postgresql.service=/etc/postgresql)",
+    )
+    p.add_argument(
+        "--no-config-drift",
+        action="store_true",
+        help="Disable Config-Drift Gate for systemd services",
+    )
+    p.add_argument(
+        "--correlation-window",
+        type=float,
+        default=None,
+        help="Seconds aggregation window for cross-domain event correlation (default: 12s; 0 = same-tick only)",
+    )
+    p.add_argument(
+        "--no-correlation",
+        action="store_true",
+        help="Disable cross-domain causal priority & root-cause holding",
+    )
+    p.add_argument("--telegram-bot-token", default=None, help="Telegram Bot API token for two-way ChatOps alerts")
+    p.add_argument("--telegram-chat-id", default=None, help="Authorized Telegram chat ID for ChatOps alerts")
+    p.add_argument(
+        "--telegram-allowed-users",
+        default=None,
+        help="Optional comma-separated Telegram user IDs allowed to click action buttons",
+    )
+    p.add_argument("--slack-webhook-url", default=None, help="Slack Incoming Webhook URL for Block Kit alerts")
+    p.add_argument("--slack-bot-token", default=None, help="Slack Bot token for chat.postMessage interactive alerts")
+    p.add_argument("--slack-channel", default=None, help="Slack channel ID/name (used with --slack-bot-token)")
+    p.add_argument("--slack-signing-secret", default=None, help="Slack signing secret for interaction verification")
+    p.add_argument("--chatops-snooze-seconds", type=float, default=None, help="Snooze duration in seconds (default: 3600)")
+    p.add_argument("--chatops-ticket-ttl", type=float, default=None, help="Approval ticket TTL in seconds (default: 3600)")
+    p.add_argument("--no-chatops", action="store_true", help="Disable Telegram/Slack ChatOps integration")
     p.add_argument("--skip-verify", action="store_true")
     p.add_argument("--shadow", action="store_true", help="Shadow mode: collect & diagnose real telemetry without running sudo")
     p.add_argument("--dry-run", action="store_true")
@@ -645,6 +925,22 @@ def main():
     p.add_argument("--state-path", default=None)
     p.set_defaults(func=cmd_ack)
 
+    # resolve
+    p = sub.add_parser(
+        "resolve",
+        help="Record a verified human manual resolution label (feeds DSPy audit_dataset) and clear halt",
+    )
+    p.add_argument("ref", help="ChatOps ticket token or exact incident_id from audit.jsonl")
+    p.add_argument("--reason", required=True, help="Human root-cause / resolution explanation")
+    p.add_argument("--issue-type", default=None, help="Optional verified IssueType label override")
+    p.add_argument("--severity", choices=["critical", "warning", "none"], default=None)
+    p.add_argument("--action", default=None, help="Optional verified expected action label (default: escalate)")
+    p.add_argument("--actor", default="operator", help="Operator identifier recorded in audit.jsonl")
+    p.add_argument("--audit-path", default=None)
+    p.add_argument("--state-path", default=None)
+    p.add_argument("--env-file", default=None)
+    p.set_defaults(func=cmd_resolve)
+
     # report
     p = sub.add_parser("report", help="Summarize diagnoses, shadow would-have-run actions, and escalations from audit.jsonl")
     p.add_argument("--audit-path", default=None)
@@ -655,6 +951,39 @@ def main():
     p.add_argument("--exclude-simulated", action="store_true")
     p.add_argument("--json", action="store_true", help="Emit JSON output")
     p.set_defaults(func=cmd_report)
+
+    # metrics
+    p = sub.add_parser(
+        "metrics",
+        help="Render or atomically write Prometheus textfile collector metrics (.prom for node_exporter)",
+    )
+    p.add_argument("--audit-path", default=None)
+    p.add_argument("--state-path", default=None)
+    p.add_argument("--env-file", default=None)
+    p.add_argument("--days", type=float, default=0.0, help="Lookback window in days (0 = all time, default for counters)")
+    p.add_argument("--include-simulated", action="store_true")
+    p.add_argument("--output", default=None, help="Write .prom atomically to path instead of stdout")
+    p.set_defaults(func=cmd_metrics)
+
+    # incidents
+    p = sub.add_parser(
+        "incidents",
+        help="Query correlated audit.jsonl incident timelines and optional forensic snapshots (read-only)",
+    )
+    p.add_argument("--audit-path", default=None)
+    p.add_argument("--forensics-dir", default=None)
+    p.add_argument("--env-file", default=None)
+    p.add_argument("--domain", default=None, help="Filter by domain (systemd, disk, wifi)")
+    p.add_argument("--target", default=None, help="Filter by target (e.g. nginx.service, /, wlP9s9)")
+    p.add_argument("--incident-id", default=None, help="Filter by exact incident_id")
+    p.add_argument("--event", default=None, help="Require at least one event of this type")
+    p.add_argument("--mode", default=None, help="Filter by mode (shadow, enforce, dry_run)")
+    p.add_argument("--days", type=float, default=7.0, help="Rolling lookback window in days (0 = all time)")
+    p.add_argument("--limit", type=int, default=20, help="Maximum incidents to return (1..200)")
+    p.add_argument("--exclude-simulated", action="store_true")
+    p.add_argument("--with-forensics", action="store_true", help="Attach linked forensic snapshot excerpts")
+    p.add_argument("--json", action="store_true", help="Emit JSON output")
+    p.set_defaults(func=cmd_incidents)
 
     # doctor
     p = sub.add_parser("doctor", help="Run read-only preflight host diagnostics with exact fix commands")
@@ -735,6 +1064,7 @@ def main():
     p.add_argument("--num-threads", type=int, default=1)
     p.add_argument("--audit-dataset", default=None)
     p.add_argument("--output", default=None)
+    p.add_argument("--report-md", default=None, help="Optional path to write a dated Markdown evaluation report")
     p.add_argument("--skip-eval", action="store_true")
     p.add_argument("--force-save", action="store_true")
     p.add_argument("--request-delay", type=float, default=1.0)
