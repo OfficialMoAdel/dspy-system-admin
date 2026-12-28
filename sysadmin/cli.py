@@ -107,39 +107,23 @@ def _load_app_config(args) -> AppConfig:
 
 def cmd_daemon(args):
     """Unified daemon entrypoint routing ALL domain combinations through MultiDomainOrchestrator."""
-    from .agent import IncidentDiagnoser, configure_lm
-    from .audit import AuditLogger
-    from .chatops import ChatOpsManager
-    from .config_drift import ConfigDriftGate
-    from .executor import SecureExecutor
-    from .forensics import DEFAULT_FORENSICS_DIR, ForensicCollector
-    from .metrics import PrometheusTextfileExporter
-    from .orchestrator import MultiDomainOrchestrator
-    from .plugins import DiskPlugin, SystemdPlugin, WiFiPlugin
-    from .policy import PolicyEngine
-    from .shared.units import normalize_unit_name
-    from .state import DEFAULT_STATE_PATH, StateStore
+    from sysadmin import agent
+
+    from .config.wiring import (
+        DaemonOptions,
+        build_daemon_orchestrator,
+        validate_daemon_config,
+    )
 
     cfg = _load_app_config(args)
-    domains = cfg.domains
-    if not domains:
-        log.error("At least one domain must be specified. Valid: %s", VALID_DOMAINS)
-        sys.exit(2)
-    invalid = [d for d in domains if d not in VALID_DOMAINS]
-    if invalid:
-        log.error("Unsupported domain(s): %s. Valid: %s", invalid, VALID_DOMAINS)
-        sys.exit(2)
-
-    if "wifi" in domains and cfg.wifi_interface not in cfg.allowed_interfaces:
-        log.error(
-            "Interface '%s' is not in allowed_interfaces whitelist (%s)",
-            cfg.wifi_interface,
-            sorted(cfg.allowed_interfaces),
-        )
+    try:
+        validate_daemon_config(cfg)
+    except ValueError as e:
+        log.error("%s", e)
         sys.exit(2)
 
     try:
-        configure_lm(
+        agent.configure_lm(
             model=cfg.llm_model,
             temp=cfg.llm_temperature,
             max_tokens=cfg.llm_max_tokens,
@@ -150,163 +134,19 @@ def cmd_daemon(args):
         log.error("Failed to configure LLM: %s", e)
         sys.exit(1)
 
-    allowed_services = [normalize_unit_name(s) for s in cfg.allowed_services]
-    ignored_services = [normalize_unit_name(s) for s in cfg.ignored_services]
-
-    is_shadow = bool(getattr(args, "shadow", False))
-    is_dry_run = bool(getattr(args, "dry_run", False))
-    is_simulate = bool(getattr(args, "simulate", False))
-
-    if is_shadow:
-        audit_mode = "shadow"
-    elif is_dry_run:
-        audit_mode = "dry_run"
-    else:
-        audit_mode = "enforce"
-
-    audit = (
-        AuditLogger(cfg.audit_path, mode=audit_mode, simulated=is_simulate)
-        if cfg.audit_path
-        else AuditLogger(mode=audit_mode, simulated=is_simulate)
-    )
-    executor = SecureExecutor(
-        audit,
-        dry_run=is_dry_run or is_shadow,
-        allowed_services=allowed_services,
-        allowed_interfaces=cfg.allowed_interfaces,
-        wifi_driver=cfg.wifi_driver,
-        pkg_manager=cfg.pkg_manager,
-        automated=True,
-    )
-
-    plugins = []
-    if "wifi" in domains:
-        plugins.append(
-            WiFiPlugin(
-                iface=cfg.wifi_interface,
-                gateway=cfg.gateway,
-                max_failures=cfg.max_failures,
-                simulate=is_simulate,
-            )
-        )
-    if "systemd" in domains:
-        plugins.append(
-            SystemdPlugin(
-                allowed_services=allowed_services,
-                ignored_units=ignored_services,
-                max_failures=cfg.max_failures,
-                simulate=is_simulate,
-            )
-        )
-    if "disk" in domains:
-        plugins.append(
-            DiskPlugin(
-                mounts=cfg.disk_mounts,
-                space_threshold=cfg.disk_space_threshold,
-                inode_threshold=cfg.disk_inode_threshold,
-                max_failures=cfg.max_failures,
-                simulate=is_simulate,
-                pkg_manager=cfg.pkg_manager,
-            )
-        )
-
-    state_store = None
-    if not getattr(args, "no_state", False):
-        resolved_state_path = cfg.state_path
-        if not resolved_state_path and cfg.audit_path:
-            resolved_state_path = str(Path(cfg.audit_path).expanduser().parent / "state.json")
-        state_store = StateStore(resolved_state_path or DEFAULT_STATE_PATH)
-
-    forensics = None
-    if not getattr(args, "no_forensics", False) and not is_shadow:
-        resolved_forensics_dir = cfg.forensics_dir
-        if not resolved_forensics_dir and cfg.audit_path:
-            resolved_forensics_dir = str(Path(cfg.audit_path).expanduser().parent / "forensics")
-        forensics = ForensicCollector(
-            output_dir=resolved_forensics_dir or DEFAULT_FORENSICS_DIR,
-            simulate=is_simulate,
-        )
-
-    config_drift_gate = None
-    no_config_drift = bool(getattr(args, "no_config_drift", False))
-    if (
-        "systemd" in domains
-        and not no_config_drift
-        and cfg.config_drift_window > 0
-        and (not is_simulate or bool(cfg.config_drift_paths))
-    ):
-        config_drift_gate = ConfigDriftGate(
-            service_paths=cfg.config_drift_paths or None,
-            window_sec=cfg.config_drift_window,
-            include_defaults=not is_simulate,
-        )
-
-    no_correlation = bool(getattr(args, "no_correlation", False))
-    explicit_corr_window = getattr(args, "correlation_window", None)
-    if no_correlation:
-        effective_correlation_window = 0.0
-    elif is_simulate and explicit_corr_window is None:
-        # In fast --simulate CLI smoke runs, keep causal ordering + root-cause holding active without multi-tick sleep
-        effective_correlation_window = 0.0
-    else:
-        effective_correlation_window = cfg.correlation_window
-
-    chatops = None
-    if not getattr(args, "no_chatops", False):
-        candidate_chatops = ChatOpsManager(
-            telegram_bot_token=cfg.telegram_bot_token,
-            telegram_chat_id=cfg.telegram_chat_id,
-            telegram_allowed_users=cfg.telegram_allowed_users,
-            slack_webhook_url=cfg.slack_webhook_url,
-            slack_bot_token=cfg.slack_bot_token,
-            slack_channel=cfg.slack_channel,
-            slack_signing_secret=cfg.slack_signing_secret,
-            snooze_seconds=cfg.chatops_snooze_seconds,
-            ticket_ttl=cfg.chatops_ticket_ttl,
-            dry_run=is_dry_run,
-            shadow=is_shadow,
-        )
-        if candidate_chatops.enabled:
-            chatops = candidate_chatops
-
-    metrics_exporter = None
-    if cfg.metrics_path:
-        metrics_exporter = PrometheusTextfileExporter(
-            output_path=cfg.metrics_path,
-            audit_path=audit.path,
-            state_store=state_store,
-            include_simulated=is_simulate,
-        )
-
-    diagnoser = IncidentDiagnoser(compiled_path=cfg.compiled_agent_path or None)
-    orch = MultiDomainOrchestrator(
-        plugins=plugins,
-        executor=executor,
-        audit=audit,
-        diagnoser=diagnoser,
-        policy_engine=PolicyEngine(),
-        interval=cfg.poll_interval,
-        cooldown=cfg.cooldown,
-        post_reset_sleep=cfg.post_reset_sleep,
-        escalation_window=cfg.escalation_window,
-        max_escalation_attempts=cfg.max_escalation_attempts,
-        escalation_cooldown=cfg.escalation_cooldown,
-        webhook_url=cfg.escalation_webhook_url,
+    options = DaemonOptions(
+        shadow=bool(getattr(args, "shadow", False)),
+        dry_run=bool(getattr(args, "dry_run", False)),
+        simulate=bool(getattr(args, "simulate", False)),
+        no_state=bool(getattr(args, "no_state", False)),
+        no_forensics=bool(getattr(args, "no_forensics", False)),
+        no_config_drift=bool(getattr(args, "no_config_drift", False)),
+        no_correlation=bool(getattr(args, "no_correlation", False)),
+        explicit_correlation_window=getattr(args, "correlation_window", None),
+        no_chatops=bool(getattr(args, "no_chatops", False)),
         skip_verify=bool(getattr(args, "skip_verify", False)),
-        dry_run=is_dry_run,
-        shadow=is_shadow,
-        state_store=state_store,
-        halt_until_ack=True,
-        forensics=forensics,
-        llm_failure_threshold=cfg.llm_failure_threshold,
-        llm_alert_cooldown=cfg.llm_alert_cooldown,
-        deterministic_fallback=cfg.deterministic_fallback,
-        config_drift_gate=config_drift_gate,
-        correlation_window=effective_correlation_window,
-        enable_correlation=not no_correlation,
-        chatops=chatops,
-        metrics_exporter=metrics_exporter,
     )
+    orch = build_daemon_orchestrator(cfg, options)
     prev_handlers = _install_signal_handlers(orch.stop)
     try:
         orch.run_loop(max_cycles=args.max_cycles)
