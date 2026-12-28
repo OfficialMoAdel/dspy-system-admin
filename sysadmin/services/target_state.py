@@ -21,11 +21,11 @@ from ..escalation import RemediationTracker
 from ..storage.state import StateStore, make_target_key, parse_target_key
 
 if TYPE_CHECKING:
-    from ..chatops import ChatOpsManager
     from ..clients.notifier import EscalationNotifier
     from ..correlation import EventCorrelator
     from ..plugins.base import DomainPlugin
     from ..storage.audit import AuditLogger
+    from .chatops_service import ChatOpsManager
 
 log = logging.getLogger(__name__)
 

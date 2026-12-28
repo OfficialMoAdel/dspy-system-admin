@@ -9,7 +9,8 @@ from collections.abc import Callable
 from typing import Any
 
 from .agent import IncidentDiagnoser
-from .chatops import ChatOpsManager, ChatOpsOutcome, OperatorAction
+from .clients.chatops import ChatOpsOutcome, OperatorAction
+from .clients.executor import SecureExecutor
 from .clients.notifier import EscalationNotifier
 from .config.constants import (
     CONFIDENCE_THRESHOLD,
@@ -26,11 +27,11 @@ from .config.constants import (
 from .config_drift import ConfigDriftGate, ConfigDriftResult
 from .correlation import EventCorrelator, ScheduledCandidate
 from .escalation import RemediationTracker
-from .executor import SecureExecutor
 from .metrics import PrometheusTextfileExporter
 from .plugins.base import DomainPlugin, HealthCandidate, IncidentEvent, PluginVerification
 from .policy import PolicyEngine, format_config_drift_escalation_reason
 from .services.chatops_bridge import ChatOpsActionBridge
+from .services.chatops_service import ChatOpsManager
 from .services.fallback import FallbackDiagnoser, LlmHealthGuard
 from .services.target_state import OrchestratorRuntimeConfig, TargetStateCoordinator
 from .signatures import ActionDecision, DiagnosisResult

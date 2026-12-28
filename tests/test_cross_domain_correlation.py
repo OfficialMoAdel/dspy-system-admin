@@ -8,9 +8,9 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from sysadmin import cli
+from sysadmin.clients.executor import SecureExecutor
 from sysadmin.config import AppConfig
 from sysadmin.correlation import DEFAULT_CORRELATION_WINDOW, EventCorrelator
-from sysadmin.executor import SecureExecutor
 from sysadmin.incidents import query_incidents
 from sysadmin.orchestrator import MultiDomainOrchestrator
 from sysadmin.plugins.base import DomainPlugin, HealthCandidate, IncidentEvent, PluginVerification

@@ -60,12 +60,12 @@ def build_daemon_orchestrator(
     """Assemble plugins, storage, safety gates, and ``MultiDomainOrchestrator``."""
     from sysadmin import agent, orchestrator
 
-    from ..chatops import ChatOpsManager
+    from ..clients.executor import SecureExecutor
     from ..config_drift import ConfigDriftGate
-    from ..executor import SecureExecutor
     from ..metrics import PrometheusTextfileExporter
     from ..plugins import DiskPlugin, SystemdPlugin, WiFiPlugin
     from ..policy import PolicyEngine
+    from ..services.chatops_service import ChatOpsManager
     from ..storage.audit import AuditLogger
     from ..storage.forensics import DEFAULT_FORENSICS_DIR, ForensicCollector
     from ..storage.state import DEFAULT_STATE_PATH, StateStore

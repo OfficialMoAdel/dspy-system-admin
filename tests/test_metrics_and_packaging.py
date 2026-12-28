@@ -14,8 +14,8 @@ except ModuleNotFoundError:  # pragma: no cover - Python 3.10 fallback
     import tomli as tomllib  # type: ignore[no-redef]
 
 from sysadmin import cli
+from sysadmin.clients.executor import SecureExecutor
 from sysadmin.config import AppConfig
-from sysadmin.executor import SecureExecutor
 from sysadmin.metrics import (
     PrometheusTextfileExporter,
     render_prometheus_metrics,

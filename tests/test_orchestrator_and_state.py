@@ -16,13 +16,13 @@ import pytest
 
 from sysadmin import cli
 from sysadmin.audit_dataset import audit_to_dspy_examples, extract_verified_incidents
+from sysadmin.clients.executor import SecureExecutor
 from sysadmin.escalation import (
     RemediationTracker,
     send_escalation_alert,
     send_escalation_alert_detailed,
     validate_webhook_url,
 )
-from sysadmin.executor import SecureExecutor
 from sysadmin.orchestrator import MultiDomainOrchestrator
 from sysadmin.plugins import DiskPlugin, SystemdPlugin
 from sysadmin.plugins.base import DomainPlugin, HealthCandidate, IncidentEvent, PluginVerification
@@ -1014,7 +1014,7 @@ class TestShadowModeAndReport:
             shadow=True,
         )
 
-        with patch("sysadmin.executor.subprocess.run") as mock_subproc:
+        with patch("sysadmin.clients.executor.subprocess.run") as mock_subproc:
             assert orch.run_once() == 1
             mock_subproc.assert_not_called()
 

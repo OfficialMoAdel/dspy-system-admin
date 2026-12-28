@@ -10,7 +10,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from sysadmin import cli
-from sysadmin.executor import SecureExecutor
+from sysadmin.clients.executor import SecureExecutor
 from sysadmin.incidents import format_incidents, query_incidents, validate_query_params
 from sysadmin.orchestrator import MultiDomainOrchestrator
 from sysadmin.plugins.base import DomainPlugin, IncidentEvent, PluginVerification

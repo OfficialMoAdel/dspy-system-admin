@@ -4,11 +4,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-from ..chatops import ChatOpsManager, validate_human_labels
 from ..incidents import query_incidents
 from ..storage.audit import DEFAULT_PATH as DEFAULT_AUDIT_PATH
 from ..storage.audit import AuditLogger
 from ..storage.state import DEFAULT_STATE_PATH, StateStore, make_target_key
+from .chatops_service import ChatOpsManager, validate_human_labels
 
 
 @dataclass(frozen=True)

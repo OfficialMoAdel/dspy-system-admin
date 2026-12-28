@@ -13,20 +13,20 @@ import pytest
 
 from sysadmin import cli
 from sysadmin.audit_dataset import audit_to_dspy_examples, extract_verified_incidents
-from sysadmin.chatops import (
-    ChatOpsManager,
+from sysadmin.clients.chatops import (
     build_slack_alert_payload,
     build_telegram_alert_payload,
     parse_resolve_command,
     parse_slack_interaction,
     verify_slack_signature,
 )
+from sysadmin.clients.executor import SecureExecutor
 from sysadmin.config import AppConfig
-from sysadmin.executor import SecureExecutor
 from sysadmin.incidents import query_incidents
 from sysadmin.orchestrator import MultiDomainOrchestrator
 from sysadmin.plugins.base import DomainPlugin, IncidentEvent, PluginVerification
 from sysadmin.report import format_report, generate_report
+from sysadmin.services.chatops_service import ChatOpsManager
 from sysadmin.signatures import DiagnosisResult
 from sysadmin.storage.audit import AuditLogger
 from sysadmin.storage.forensics import ForensicCollector

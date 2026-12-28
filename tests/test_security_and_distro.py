@@ -10,9 +10,9 @@ import pytest
 from pydantic import ValidationError
 
 from sysadmin import cli
+from sysadmin.clients.executor import SecureExecutor
 from sysadmin.config.constants import get_automated_actions
 from sysadmin.escalation import RemediationTracker
-from sysadmin.executor import SecureExecutor
 from sysadmin.orchestrator import MultiDomainOrchestrator
 from sysadmin.plugins.base import DomainPlugin, IncidentEvent, PluginVerification
 from sysadmin.plugins.disk_plugin import DiskPlugin
@@ -72,7 +72,7 @@ class TestTieredWhitelist:
 
 
 class TestExecute:
-    @patch("sysadmin.executor.time.sleep")
+    @patch("sysadmin.clients.executor.time.sleep")
     @patch("subprocess.run")
     def test_real_exec_with_step_delay_and_stderr_on_failure(self, mock_run, mock_sleep, audit_file):
         mock_run.return_value = MagicMock(returncode=1, stderr="modprobe: Module in use")
@@ -171,7 +171,7 @@ class TestPairedRecoveryAndSudoPermissionSeparation:
             subprocess.CompletedProcess(["up"], 0, stdout="", stderr=""),
         ]
 
-        with patch("sysadmin.executor.subprocess.run", side_effect=results) as mock_run:
+        with patch("sysadmin.clients.executor.subprocess.run", side_effect=results) as mock_run:
             ok = exe.execute_for_target("wifi_reset", "wlP9s9", "stuck rx")
 
         assert ok is True
@@ -193,7 +193,7 @@ class TestPairedRecoveryAndSudoPermissionSeparation:
             stdout="",
             stderr="sudo: a password is required",
         )
-        with patch("sysadmin.executor.subprocess.run", return_value=denied):
+        with patch("sysadmin.clients.executor.subprocess.run", return_value=denied):
             ok = exe.execute_for_target("wifi_reset", "wlP9s9", "stuck rx")
 
         assert ok is False

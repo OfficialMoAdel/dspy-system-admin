@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from sysadmin import cli
+from sysadmin.clients.executor import SecureExecutor
 from sysadmin.config import AppConfig
 from sysadmin.config_drift import (
     ChangedConfigFile,
@@ -16,7 +17,6 @@ from sysadmin.config_drift import (
     ConfigDriftResult,
     parse_config_drift_paths,
 )
-from sysadmin.executor import SecureExecutor
 from sysadmin.incidents import query_incidents
 from sysadmin.orchestrator import MultiDomainOrchestrator
 from sysadmin.plugins.base import DomainPlugin, IncidentEvent, PluginVerification

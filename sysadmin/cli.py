@@ -315,7 +315,7 @@ def cmd_doctor(args):
 
 
 def cmd_action(args):
-    from .executor import SecureExecutor
+    from .clients.executor import SecureExecutor
     from .shared.units import normalize_unit_name
     from .storage.audit import AuditLogger
 

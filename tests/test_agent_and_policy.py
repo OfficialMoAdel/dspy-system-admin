@@ -9,8 +9,8 @@ from pydantic import ValidationError
 
 from sysadmin import optimize as opt_mod
 from sysadmin.agent import IncidentDiagnoser, SysAdminAgent, configure_lm
+from sysadmin.clients.executor import SecureExecutor
 from sysadmin.escalation import AttemptRecord
-from sysadmin.executor import SecureExecutor
 from sysadmin.policy import PolicyEngine
 from sysadmin.shared.log_collector import (
     UNTRUSTED_LOGS_END,

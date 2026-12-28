@@ -6,7 +6,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from sysadmin.executor import SecureExecutor
+from sysadmin.clients.executor import SecureExecutor
 from sysadmin.monitor import Metrics, NetworkMonitor, SimulatedNetworkMonitor
 from sysadmin.orchestrator import MultiDomainOrchestrator
 from sysadmin.plugins import DiskPlugin, SystemdPlugin, normalize_unit_name
@@ -399,7 +399,7 @@ class TestCollectorsMonitorVerifier:
     def test_executor_resolves_sudo_binary(self, tmp_path):
         audit = AuditLogger(str(tmp_path / "audit.jsonl"))
         exe = SecureExecutor(audit, dry_run=True)
-        with patch("sysadmin.executor.resolve_binary", return_value="/sbin/sudo"):
+        with patch("sysadmin.clients.executor.resolve_binary", return_value="/sbin/sudo"):
             built = exe._build_cmds_for_target("journal_vacuum", "/")
         assert built is not None
         assert built[1][0][0] == "/sbin/sudo"

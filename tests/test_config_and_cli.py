@@ -20,9 +20,9 @@ except ModuleNotFoundError:  # pragma: no cover - Python 3.10 fallback
 import sysadmin
 from sysadmin import cli
 from sysadmin.cli import cmd_daemon
+from sysadmin.clients.executor import SecureExecutor
 from sysadmin.config import AppConfig
 from sysadmin.doctor import format_doctor_report, has_failures, run_doctor
-from sysadmin.executor import SecureExecutor
 from sysadmin.monitor import Metrics
 from sysadmin.plugins.disk_plugin import DiskPlugin
 from sysadmin.plugins.systemd_plugin import SystemdPlugin
@@ -357,7 +357,7 @@ from pathlib import Path
 from unittest.mock import patch
 from sysadmin.storage.audit import AuditLogger
 from sysadmin.cli import _install_signal_handlers, _restore_signal_handlers
-from sysadmin.executor import SecureExecutor
+from sysadmin.clients.executor import SecureExecutor
 from sysadmin.orchestrator import MultiDomainOrchestrator
 from sysadmin.plugins.base import DomainPlugin, IncidentEvent, PluginVerification
 from sysadmin.signatures import ActionDecision, DiagnosisResult
@@ -417,7 +417,7 @@ def fake_run(cmd, **_kw):
 
 prev = _install_signal_handlers(orch.stop)
 try:
-    with patch("sysadmin.executor.subprocess.run", side_effect=fake_run):
+    with patch("sysadmin.clients.executor.subprocess.run", side_effect=fake_run):
         orch.run_loop(max_cycles=10)
 finally:
     _restore_signal_handlers(prev)

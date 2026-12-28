@@ -6,11 +6,12 @@ import threading
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
-from ..chatops import ChatOpsManager, ChatOpsOutcome, ChatOpsTicket, OperatorAction
+from ..clients.chatops import ChatOpsOutcome, ChatOpsTicket, OperatorAction
+from .chatops_service import ChatOpsManager
 
 if TYPE_CHECKING:
+    from ..clients.executor import SecureExecutor
     from ..correlation import EventCorrelator
-    from ..executor import SecureExecutor
     from ..plugins.base import DomainPlugin, IncidentEvent
     from ..signatures import DiagnosisResult
     from ..storage.audit import AuditLogger
