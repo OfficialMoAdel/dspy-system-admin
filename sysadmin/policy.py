@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING
 
 from .constants import (
     DEFAULT_MAX_ESCALATION_ATTEMPTS,
@@ -12,6 +12,24 @@ from .constants import (
 )
 from .escalation import AttemptRecord
 from .signatures import ActionDecision, AllowedActionName, DiagnosisResult
+
+if TYPE_CHECKING:
+    from .config_drift import ConfigDriftResult
+
+
+def format_config_drift_escalation_reason(
+    domain: str,
+    target: str,
+    issue_type: str,
+    severity: str,
+    drift_detail: str,
+) -> str:
+    """Format canonical Config-Drift Gate escalation reason shared across PolicyEngine and orchestrator."""
+    return (
+        f"[Config-Drift Gate] {domain}:{target} "
+        f"({issue_type}/{severity}): {drift_detail} — "
+        "blocking auto-restart as likely config/deployment regression"
+    )
 
 # Explicit per-domain mapping from issue_type to initial automated action (None = always escalate)
 DOMAIN_ISSUE_TO_ACTION: dict[str, dict[str, AllowedActionName | None]] = {
@@ -65,7 +83,7 @@ class PolicyEngine:
         tiers: Sequence[str] | None = None,
         max_attempts: int = DEFAULT_MAX_ESCALATION_ATTEMPTS,
         policy_note: str = "",
-        config_drift: Any | None = None,
+        config_drift: ConfigDriftResult | None = None,
     ) -> ActionPlan:
         """Map a structured DiagnosisResult and attempt history to an ActionPlan."""
         # 1. Healthy diagnosis -> no action
@@ -86,15 +104,15 @@ class PolicyEngine:
             )
 
         # 2b. Config-Drift Gate (P3-1): block auto-restart when watched service config recently changed
-        if domain == "systemd" and config_drift is not None and getattr(config_drift, "drifted", False):
-            summary_fn = getattr(config_drift, "summary", None)
-            drift_detail = summary_fn() if callable(summary_fn) else str(config_drift)
+        if domain == "systemd" and config_drift is not None and config_drift.drifted:
             return ActionPlan(
                 action="escalate",
-                reason=(
-                    f"[Config-Drift Gate] {domain}:{target} "
-                    f"({diagnosis.issue_type}/{diagnosis.severity}): {drift_detail} — "
-                    "blocking auto-restart as likely config/deployment regression"
+                reason=format_config_drift_escalation_reason(
+                    domain=domain,
+                    target=target,
+                    issue_type=diagnosis.issue_type,
+                    severity=diagnosis.severity,
+                    drift_detail=config_drift.summary(),
                 ),
                 escalate=True,
                 tier=4,
