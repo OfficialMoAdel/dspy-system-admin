@@ -378,8 +378,8 @@ class TestCollectorsMonitorVerifier:
     def test_verifier_passes_interface_pin_on_linux_and_autodetects_gateway(self):
         mon = NetworkMonitor("wlP9s9")
         with (
-            patch("sysadmin.verifier.platform.system", return_value="Linux"),
-            patch("sysadmin.verifier.subprocess.run") as mock_run,
+            patch("sysadmin.shared.net.platform.system", return_value="Linux"),
+            patch("subprocess.run") as mock_run,
         ):
             mock_run.side_effect = [
                 subprocess.CompletedProcess(["ip"], 0, stdout="default via 10.0.0.1 dev wlP9s9 proto dhcp\n", stderr=""),

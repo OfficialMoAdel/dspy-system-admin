@@ -8,8 +8,6 @@ import logging
 import re
 import socket
 import time
-import urllib.parse
-import urllib.request
 import uuid
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
@@ -17,8 +15,8 @@ from pathlib import Path
 from typing import Any, get_args
 
 from .constants import ALLOWED_ACTIONS, DEFAULT_CHATOPS_SNOOZE_SEC, DEFAULT_CHATOPS_TICKET_TTL
-from .escalation import validate_webhook_url
 from .log_collector import sanitize_untrusted_logs
+from .shared.http import http_json_post, validate_http_url
 from .signatures import AllowedActionName, IssueType, SeverityLevel
 
 log = logging.getLogger(__name__)
@@ -475,28 +473,6 @@ def build_slack_alert_payload(
     return payload
 
 
-def _default_http_post(
-    url: str,
-    payload: dict[str, Any],
-    headers: dict[str, str] | None = None,
-    timeout: float = 5.0,
-) -> tuple[int, dict[str, Any]]:
-    req_headers = {"Content-Type": "application/json"}
-    if headers:
-        req_headers.update(headers)
-    encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    req = urllib.request.Request(url, data=encoded, headers=req_headers, method="POST")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = resp.read().decode("utf-8", errors="replace")
-        try:
-            body = json.loads(raw) if raw.strip() else {}
-            if not isinstance(body, dict):
-                body = {"raw": raw}
-        except json.JSONDecodeError:
-            body = {"raw": raw}
-        return int(resp.status), body
-
-
 class ChatOpsManager:
     """Zero-port, outbound-only two-way ChatOps coordinator for Telegram & Slack HITL escalations."""
 
@@ -531,7 +507,7 @@ class ChatOpsManager:
         self.dry_run = bool(dry_run)
         self.shadow = bool(shadow)
         self._clock = clock or time.time
-        self._http_post = http_post or _default_http_post
+        self._http_post = http_post or http_json_post
 
         self._tickets: dict[str, ChatOpsTicket] = {}
         self._telegram_offset: int = 0
@@ -543,7 +519,7 @@ class ChatOpsManager:
     @property
     def slack_enabled(self) -> bool:
         return bool(
-            validate_webhook_url(self.slack_webhook_url)
+            validate_http_url(self.slack_webhook_url)
             or (self.slack_bot_token and self.slack_channel)
         )
 
@@ -711,7 +687,7 @@ class ChatOpsManager:
                     slack_ok = 200 <= status < 300 and bool(body.get("ok", False))
                     if slack_ok and body.get("ts"):
                         ticket.slack_ts = str(body["ts"])
-                elif validate_webhook_url(self.slack_webhook_url):
+                elif validate_http_url(self.slack_webhook_url):
                     slack_payload = build_slack_alert_payload(ticket)
                     status, _body = self._http_post(self.slack_webhook_url, slack_payload, None, 5.0)
                     slack_ok = 200 <= status < 300

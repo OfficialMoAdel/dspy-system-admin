@@ -436,7 +436,7 @@ class TestEvalHygieneAndWatchdog:
 
     def test_watchdog_enforces_subprocess_timeouts_and_stale_units_removed(self):
         with patch(
-            "sysadmin.watchdog.subprocess.run",
+            "sysadmin.shared.net.subprocess.run",
             side_effect=subprocess.TimeoutExpired(cmd=["ping"], timeout=5),
         ):
             assert watchdog_ping("192.168.8.1", iface="wlP9s9", timeout=2) is False

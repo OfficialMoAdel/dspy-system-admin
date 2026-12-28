@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import logging
-import platform
 import subprocess
 import threading
 import time
 
 from .constants import DEFAULT_GATEWAY, DEFAULT_INTERFACE
 from .distro import resolve_binary
+from .shared.net import ping_host
 
 log = logging.getLogger(__name__)
 
@@ -22,24 +22,7 @@ CMD_TIMEOUT_SEC = 15
 
 def ping(host: str, iface: str | None = None, timeout: int = 2) -> bool:
     """Return True if host is reachable (with strict subprocess timeout)."""
-    is_windows = platform.system().lower() == "windows"
-    if is_windows:
-        cmd = ["ping", "-n", "1", "-w", str(timeout * 1000), host]
-    else:
-        cmd = ["ping"]
-        if iface:
-            cmd.extend(["-I", iface])
-        cmd.extend(["-c", "1", "-W", str(timeout), host])
-    try:
-        subprocess.run(
-            cmd,
-            capture_output=True,
-            check=True,
-            timeout=timeout + 3,
-        )
-        return True
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, FileNotFoundError):
-        return False
+    return ping_host(host, iface=iface, timeout=timeout)
 
 
 def reset_wifi(iface: str) -> bool:

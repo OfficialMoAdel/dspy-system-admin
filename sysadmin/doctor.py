@@ -9,7 +9,6 @@ import shutil
 import stat
 import subprocess
 import sys
-import urllib.request
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -17,6 +16,7 @@ from typing import Any, Literal
 
 from .config import AppConfig
 from .distro import detect_package_manager, get_pkg_clean_command, resolve_binary
+from .shared.http import http_get_text
 
 CheckStatus = Literal["OK", "WARN", "FAIL"]
 
@@ -48,16 +48,6 @@ def _default_run_cmd(cmd: list[str], timeout: int = 5) -> tuple[int, str, str]:
         return 124, "", f"{cmd[0]}: timed out after {timeout}s"
     except Exception as e:
         return -1, "", str(e)
-
-
-def _default_http_get(url: str, timeout: float = 3.0) -> tuple[int, str]:
-    try:
-        req = urllib.request.Request(url, method="GET")
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            body = resp.read(32768).decode("utf-8", errors="replace")
-            return int(resp.status), body
-    except Exception as e:
-        return 0, str(e)
 
 
 def _default_get_groups(user: str, run_cmd: Callable[[list[str], int], tuple[int, str, str]]) -> set[str]:
@@ -423,7 +413,7 @@ def run_doctor(
     is_linux = plat == "linux"
     runner = run_cmd or _default_run_cmd
     which = which_fn or (shutil.which if is_linux else (lambda _name: None))
-    getter = http_get or _default_http_get
+    getter = http_get or http_get_text
     statter = stat_fn or os.stat
     user = (service_user or getpass.getuser()).strip()
     groups_fn = get_groups_fn or (lambda u: _default_get_groups(u, runner))

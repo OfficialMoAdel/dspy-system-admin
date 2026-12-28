@@ -325,7 +325,7 @@ class TestEscalationAlertAndWebhookValidation:
     def test_invalid_webhook_schemes_rejected_without_urlopen(self, bad_url):
         assert validate_webhook_url(bad_url) is False
         with (
-            patch("sysadmin.escalation.urllib.request.urlopen") as mock_open,
+            patch("sysadmin.shared.http.urllib.request.urlopen") as mock_open,
             patch("sysadmin.escalation.subprocess.run", side_effect=FileNotFoundError),
         ):
             res = send_escalation_alert_detailed("wlP9s9", "test", webhook_url=bad_url, dry_run=False)
@@ -344,7 +344,7 @@ class TestEscalationAlertAndWebhookValidation:
                 return False
 
         with (
-            patch("sysadmin.escalation.urllib.request.urlopen", return_value=_FakeResp()),
+            patch("sysadmin.shared.http.urllib.request.urlopen", return_value=_FakeResp()),
             patch("sysadmin.escalation.subprocess.run", return_value=SimpleNamespace(returncode=1)),
         ):
             res = send_escalation_alert_detailed(

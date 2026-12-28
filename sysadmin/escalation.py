@@ -1,12 +1,9 @@
 """Tiered remediation tracker, persistent halt state, and escalation notifier."""
 from __future__ import annotations
 
-import json
 import logging
 import subprocess
 import time
-import urllib.parse
-import urllib.request
 from dataclasses import dataclass
 from typing import Any
 
@@ -17,6 +14,7 @@ from .constants import (
     DEFAULT_MAX_ESCALATION_ATTEMPTS,
     REMEDIATION_TIERS,
 )
+from .shared.http import http_post_status, validate_http_url
 
 log = logging.getLogger(__name__)
 
@@ -267,10 +265,7 @@ class RemediationTracker:
 
 def validate_webhook_url(url: str) -> bool:
     """Return True only for well-formed http:// or https:// webhook URLs."""
-    if not url or not url.strip():
-        return False
-    parsed = urllib.parse.urlparse(url.strip())
-    return parsed.scheme in ("http", "https") and bool(parsed.netloc)
+    return validate_http_url(url)
 
 
 def send_escalation_alert_detailed(
@@ -294,23 +289,18 @@ def send_escalation_alert_detailed(
             log.warning("Ignoring invalid escalation webhook URL scheme: %s", webhook_url)
         else:
             try:
-                payload = json.dumps(
+                status = http_post_status(
+                    webhook_url.strip(),
                     {
                         "title": title,
                         "domain": domain,
                         "target": iface,
                         "interface": iface,
                         "message": message,
-                    }
-                ).encode("utf-8")
-                req = urllib.request.Request(
-                    webhook_url.strip(),
-                    data=payload,
-                    headers={"Content-Type": "application/json"},
-                    method="POST",
+                    },
+                    timeout=5.0,
                 )
-                with urllib.request.urlopen(req, timeout=5) as resp:
-                    webhook_notified = 200 <= resp.status < 300
+                webhook_notified = 200 <= status < 300
             except Exception as e:
                 log.warning("Escalation webhook failed: %s", e)
 

@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import logging
-import platform
 import re
 import subprocess
 from collections.abc import Iterable
@@ -11,6 +10,7 @@ from dataclasses import dataclass
 from .constants import DEFAULT_GATEWAY
 from .distro import resolve_binary
 from .monitor import Metrics, NetworkMonitor
+from .shared.net import ping_host
 
 log = logging.getLogger(__name__)
 
@@ -68,20 +68,11 @@ class NetworkVerifier:
 
     def ping_gateway(self) -> bool:
         """Cross-platform single-packet ping check pinned to `monitor.iface` on Linux."""
-        gw = self._resolve_gateway()
-        is_windows = platform.system().lower() == "windows"
-        if is_windows:
-            cmd = ["ping", "-n", "1", "-w", str(self.ping_timeout * 1000), gw]
-        else:
-            cmd = ["ping"]
-            if self.monitor.iface:
-                cmd.extend(["-I", self.monitor.iface])
-            cmd.extend(["-c", "1", "-W", str(self.ping_timeout), gw])
-        try:
-            subprocess.run(cmd, capture_output=True, check=True, timeout=self.ping_timeout + 3)
-            return True
-        except Exception:
-            return False
+        return ping_host(
+            self._resolve_gateway(),
+            iface=self.monitor.iface,
+            timeout=self.ping_timeout,
+        )
 
     def verify(self) -> VerificationResult:
         """Collect fresh metrics and verify both link health and gateway reachability."""
