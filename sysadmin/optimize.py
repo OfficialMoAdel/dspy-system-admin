@@ -365,6 +365,155 @@ def evaluate_module(
     return round(sum(scores) / len(scores), 4)
 
 
+def _resolve_target_spec(target: str) -> tuple[dspy.Module, Any, Any, str]:
+    """Instantiate the target DSPy module and return ``(module, metric_fn, gepa_metric_fn, default_out)``."""
+    if target == "agent":
+        return SysAdminAgent(), agent_metric, gepa_agent_feedback_metric, DEFAULT_AGENT_ARTIFACT
+    if target == "diagnoser":
+        return NetworkDiagnoser(), diagnoser_metric, gepa_diagnoser_feedback_metric, DEFAULT_DIAGNOSER_ARTIFACT
+    if target == "incident":
+        return IncidentDiagnoser(), diagnoser_metric, gepa_diagnoser_feedback_metric, DEFAULT_INCIDENT_ARTIFACT
+    raise ValueError(f"Unsupported target: {target}. Choose 'agent', 'diagnoser', or 'incident'.")
+
+
+def _compile_with_optimizer(
+    *,
+    optimizer_name: str,
+    target: str,
+    module: dspy.Module,
+    trainset: list,
+    valset: list,
+    testset: list,
+    metric_fn: Any,
+    gepa_metric_fn: Any,
+    max_demos: int,
+    max_rounds: int,
+    base_lm: Any,
+    resolved_model: str,
+    reflection_model: str | None,
+    env_path: str | None,
+    gepa_budget: str,
+    gepa_max_metric_calls: int | None,
+    num_threads: int,
+) -> tuple[dspy.Module, str | None]:
+    """Dispatch DSPy optimization strategy and return ``(optimized_module, resolved_reflection_model)``."""
+    if optimizer_name == "bootstrap":
+        optimizer = dspy.BootstrapFewShot(
+            metric=metric_fn,
+            max_bootstrapped_demos=max_demos,
+            max_labeled_demos=max_demos,
+            max_rounds=max_rounds,
+        )
+        log.info("Compiling %s using bootstrap on %d training examples...", target, len(trainset))
+        return optimizer.compile(module, trainset=trainset), None
+
+    if optimizer_name == "simba":
+        optimizer = dspy.SIMBA(
+            metric=metric_fn,
+            max_demos=max_demos,
+            max_steps=max(2, max_rounds),
+        )
+        log.info("Compiling %s using simba on %d training examples...", target, len(trainset))
+        return optimizer.compile(module, trainset=trainset), None
+
+    if optimizer_name == "gepa":
+        if reflection_model:
+            refl_lm, refl_name = build_lm(model=reflection_model, temp=1.0, env_path=env_path)
+            resolved_reflection_model: str | None = refl_name
+            log.info("Using dedicated GEPA reflection LM: %s", refl_name)
+        else:
+            refl_lm = base_lm
+            resolved_reflection_model = str(resolved_model)
+            log.info("Using primary LM as GEPA reflection LM")
+
+        gepa_kwargs: dict[str, Any] = {
+            "metric": gepa_metric_fn,
+            "reflection_lm": refl_lm,
+            "num_threads": max(1, int(num_threads)),
+        }
+        if gepa_max_metric_calls is not None and gepa_max_metric_calls > 0:
+            gepa_kwargs["max_metric_calls"] = int(gepa_max_metric_calls)
+        else:
+            gepa_kwargs["auto"] = gepa_budget
+
+        try:
+            optimizer = dspy.GEPA(**gepa_kwargs)
+        except ImportError as e:
+            raise ImportError(
+                "dspy.GEPA requires the 'gepa' package (supported on Python < 3.15). "
+                "Install it with: pip install gepa"
+            ) from e
+
+        log.info(
+            "Compiling %s using GEPA on %d train / %d val examples (held-out test=%d)...",
+            target,
+            len(trainset),
+            len(valset),
+            len(testset),
+        )
+        return optimizer.compile(module, trainset=trainset, valset=valset), resolved_reflection_model
+
+    raise ValueError(f"Unsupported optimizer: {optimizer_name}. Choose 'bootstrap', 'simba', or 'gepa'.")
+
+
+def _apply_regression_guard(
+    *,
+    optimized: dspy.Module,
+    target: str,
+    out: Path,
+    baseline_score: float | None,
+    optimized_score: float | None,
+    skip_eval: bool,
+    force_save: bool,
+) -> tuple[bool, bool, str]:
+    """Enforce regression guard and save compiled artifact if permitted; returns ``(saved, regressed, verdict)``."""
+    regressed = (
+        baseline_score is not None
+        and optimized_score is not None
+        and optimized_score < baseline_score
+    )
+    if regressed and not force_save:
+        log.warning(
+            "Skipping save: optimized test score (%.2f%%) is below baseline (%.2f%%). "
+            "Pass --force-save to save anyway.",
+            optimized_score * 100,
+            baseline_score * 100,
+        )
+        return False, True, "SKIPPED (below baseline)"
+
+    out.parent.mkdir(parents=True, exist_ok=True)
+    optimized.save(str(out))
+    log.info("Saved compiled %s to %s", target, out)
+    if skip_eval:
+        return True, regressed, "SAVED (eval skipped)"
+    if regressed and force_save:
+        return True, True, "SAVED (force-save override)"
+    return True, regressed, "SAVED"
+
+
+def _compute_per_domain_breakdown(
+    baseline_details: dict[str, Any],
+    optimized_details: dict[str, Any],
+) -> dict[str, dict[str, Any]]:
+    """Combine baseline and optimized per-domain evaluation details with score deltas."""
+    base_domains = baseline_details.get("by_domain") or {}
+    opt_domains = optimized_details.get("by_domain") or {}
+    per_domain: dict[str, dict[str, Any]] = {}
+    for dom in sorted(set(base_domains) | set(opt_domains)):
+        b_info = base_domains.get(dom)
+        o_info = opt_domains.get(dom)
+        b_score = b_info["score"] if b_info is not None else None
+        o_score = o_info["score"] if o_info is not None else None
+        cnt = (o_info or b_info or {}).get("count", 0)
+        per_domain[dom] = {
+            "count": cnt,
+            "baseline_score": b_score,
+            "optimized_score": o_score,
+            "delta": round(o_score - b_score, 4) if (b_score is not None and o_score is not None) else None,
+        }
+    return per_domain
+
+
 def run_optimization(
     model: str | None = None,
     target: str = "agent",
@@ -390,15 +539,8 @@ def run_optimization(
 ) -> dict:
     """Configure LM, optimize on train/val, and evaluate regression guard on strictly disjoint testset."""
     base_lm = configure_lm(model=model, env_path=env_path)
-    resolved_model = model or getattr(base_lm, "model", None) or "configured-default"
-    resolved_reflection_model: str | None = None
-
-    trainset, valset, testset = build_three_way_splits(
-        target=target,
-        train_n=train_n,
-        val_n=val_n,
-        test_n=test_n,
-    )
+    resolved_model = str(model or getattr(base_lm, "model", None) or "configured-default")
+    trainset, valset, testset = build_three_way_splits(target=target, train_n=train_n, val_n=val_n, test_n=test_n)
 
     audit_added = 0
     if audit_path:
@@ -410,186 +552,50 @@ def run_optimization(
         else:
             log.warning("No verified incidents found in %s; using synthetic split only", audit_path)
 
-    if target == "agent":
-        module: dspy.Module = SysAdminAgent()
-        metric_fn = agent_metric
-        gepa_metric_fn = gepa_agent_feedback_metric
-        default_out = DEFAULT_AGENT_ARTIFACT
-    elif target == "diagnoser":
-        module = NetworkDiagnoser()
-        metric_fn = diagnoser_metric
-        gepa_metric_fn = gepa_diagnoser_feedback_metric
-        default_out = DEFAULT_DIAGNOSER_ARTIFACT
-    elif target == "incident":
-        module = IncidentDiagnoser()
-        metric_fn = diagnoser_metric
-        gepa_metric_fn = gepa_diagnoser_feedback_metric
-        default_out = DEFAULT_INCIDENT_ARTIFACT
-    else:
-        raise ValueError(f"Unsupported target: {target}. Choose 'agent', 'diagnoser', or 'incident'.")
-
-    baseline_score = None
-    baseline_details: dict[str, Any] = {}
+    module, metric_fn, gepa_metric_fn, default_out = _resolve_target_spec(target)
+    baseline_score, baseline_details = None, {}
     if not skip_eval:
         log.info("Evaluating uncompiled %s on %d held-out test examples...", target, len(testset))
         baseline_score = evaluate_module(
-            module,
-            testset,
-            metric_fn,
-            request_delay=request_delay,
-            max_retries=eval_retries,
-            details_out=baseline_details,
+            module, testset, metric_fn, request_delay=request_delay, max_retries=eval_retries, details_out=baseline_details
         )
         log.info("Baseline held-out test score: %.2f%%", baseline_score * 100)
 
-    if optimizer_name == "bootstrap":
-        optimizer = dspy.BootstrapFewShot(
-            metric=metric_fn,
-            max_bootstrapped_demos=max_demos,
-            max_labeled_demos=max_demos,
-            max_rounds=max_rounds,
-        )
-        log.info("Compiling %s using bootstrap on %d training examples...", target, len(trainset))
-        optimized = optimizer.compile(module, trainset=trainset)
-    elif optimizer_name == "simba":
-        optimizer = dspy.SIMBA(
-            metric=metric_fn,
-            max_demos=max_demos,
-            max_steps=max(2, max_rounds),
-        )
-        log.info("Compiling %s using simba on %d training examples...", target, len(trainset))
-        optimized = optimizer.compile(module, trainset=trainset)
-    elif optimizer_name == "gepa":
-        if reflection_model:
-            refl_lm, refl_name = build_lm(
-                model=reflection_model, temp=1.0, env_path=env_path
-            )
-            resolved_reflection_model = refl_name
-            log.info("Using dedicated GEPA reflection LM: %s", refl_name)
-        else:
-            refl_lm = base_lm
-            resolved_reflection_model = str(resolved_model)
-            log.info("Using primary LM as GEPA reflection LM")
-
-        gepa_kwargs: dict = {
-            "metric": gepa_metric_fn,
-            "reflection_lm": refl_lm,
-            "num_threads": max(1, int(num_threads)),
-        }
-        if gepa_max_metric_calls is not None and gepa_max_metric_calls > 0:
-            gepa_kwargs["max_metric_calls"] = int(gepa_max_metric_calls)
-        else:
-            gepa_kwargs["auto"] = gepa_budget
-
-        try:
-            optimizer = dspy.GEPA(**gepa_kwargs)
-        except ImportError as e:
-            raise ImportError(
-                "dspy.GEPA requires the 'gepa' package (supported on Python < 3.15). "
-                "Install it with: pip install gepa"
-            ) from e
-
-        log.info(
-            "Compiling %s using GEPA on %d train / %d val examples (held-out test=%d)...",
-            target,
-            len(trainset),
-            len(valset),
-            len(testset),
-        )
-        optimized = optimizer.compile(module, trainset=trainset, valset=valset)
-    else:
-        raise ValueError(
-            f"Unsupported optimizer: {optimizer_name}. Choose 'bootstrap', 'simba', or 'gepa'."
-        )
-
-    optimized_score = None
-    optimized_details: dict[str, Any] = {}
+    optimized, resolved_reflection_model = _compile_with_optimizer(
+        optimizer_name=optimizer_name, target=target, module=module, trainset=trainset, valset=valset,
+        testset=testset, metric_fn=metric_fn, gepa_metric_fn=gepa_metric_fn, max_demos=max_demos,
+        max_rounds=max_rounds, base_lm=base_lm, resolved_model=resolved_model, reflection_model=reflection_model,
+        env_path=env_path, gepa_budget=gepa_budget, gepa_max_metric_calls=gepa_max_metric_calls, num_threads=num_threads,
+    )
+    optimized_score, optimized_details = None, {}
     if not skip_eval:
         log.info("Evaluating compiled %s on %d held-out test examples...", target, len(testset))
         optimized_score = evaluate_module(
-            optimized,
-            testset,
-            metric_fn,
-            request_delay=request_delay,
-            max_retries=eval_retries,
-            details_out=optimized_details,
+            optimized, testset, metric_fn, request_delay=request_delay, max_retries=eval_retries, details_out=optimized_details
         )
         log.info("Optimized held-out test score: %.2f%%", optimized_score * 100)
 
     out = Path(output_path or default_out).expanduser()
-    regressed = (
-        baseline_score is not None
-        and optimized_score is not None
-        and optimized_score < baseline_score
+    saved, regressed, verdict = _apply_regression_guard(
+        optimized=optimized, target=target, out=out, baseline_score=baseline_score,
+        optimized_score=optimized_score, skip_eval=skip_eval, force_save=force_save,
     )
-
-    saved = False
-    if regressed and not force_save:
-        log.warning(
-            "Skipping save: optimized test score (%.2f%%) is below baseline (%.2f%%). "
-            "Pass --force-save to save anyway.",
-            optimized_score * 100,
-            baseline_score * 100,
-        )
-        verdict = "SKIPPED (below baseline)"
-    else:
-        out.parent.mkdir(parents=True, exist_ok=True)
-        optimized.save(str(out))
-        saved = True
-        log.info("Saved compiled %s to %s", target, out)
-        if skip_eval:
-            verdict = "SAVED (eval skipped)"
-        elif regressed and force_save:
-            verdict = "SAVED (force-save override)"
-        else:
-            verdict = "SAVED"
-
-    base_domains = baseline_details.get("by_domain") or {}
-    opt_domains = optimized_details.get("by_domain") or {}
-    all_domains = sorted(set(base_domains) | set(opt_domains))
-    per_domain: dict[str, dict[str, Any]] = {}
-    for dom in all_domains:
-        b_info = base_domains.get(dom)
-        o_info = opt_domains.get(dom)
-        b_score = b_info["score"] if b_info is not None else None
-        o_score = o_info["score"] if o_info is not None else None
-        cnt = (o_info or b_info or {}).get("count", 0)
-        per_domain[dom] = {
-            "count": cnt,
-            "baseline_score": b_score,
-            "optimized_score": o_score,
-            "delta": round(o_score - b_score, 4) if (b_score is not None and o_score is not None) else None,
-        }
-
-    evaluated_at = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
     result = {
-        "evaluated_at": evaluated_at,
-        "target": target,
-        "optimizer": optimizer_name,
-        "model": str(resolved_model),
-        "reflection_model": resolved_reflection_model,
-        "output_path": str(out),
-        "saved": saved,
-        "regressed": regressed,
-        "verdict": verdict,
-        "audit_examples_added": audit_added,
-        "train_size": len(trainset),
-        "val_size": len(valset),
-        "test_size": len(testset),
-        "baseline_score": baseline_score,
-        "optimized_score": optimized_score,
-        "per_domain": per_domain,
-        "report_md_path": None,
-        "module": optimized,
+        "evaluated_at": (now or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat(),
+        "target": target, "optimizer": optimizer_name, "model": resolved_model,
+        "reflection_model": resolved_reflection_model, "output_path": str(out), "saved": saved,
+        "regressed": regressed, "verdict": verdict, "audit_examples_added": audit_added,
+        "train_size": len(trainset), "val_size": len(valset), "test_size": len(testset),
+        "baseline_score": baseline_score, "optimized_score": optimized_score,
+        "per_domain": _compute_per_domain_breakdown(baseline_details, optimized_details),
+        "report_md_path": None, "module": optimized,
     }
-
     if report_md_path:
         md_path = Path(report_md_path).expanduser()
         md_path.parent.mkdir(parents=True, exist_ok=True)
         md_path.write_text(format_optimization_report_md(result), encoding="utf-8", newline="\n")
         result["report_md_path"] = str(md_path)
         log.info("Wrote optimization Markdown report to %s", md_path)
-
     return result
 
 

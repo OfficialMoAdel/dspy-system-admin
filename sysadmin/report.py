@@ -61,6 +61,261 @@ def _safe_rate(numerator: int, denominator: int) -> float | None:
     return round(numerator / denominator, 4)
 
 
+class _ReportAccumulator:
+    """Encapsulates per-event aggregation state for ``generate_report()``."""
+
+    def __init__(
+        self,
+        *,
+        path: Path,
+        days: float,
+        mode: str | None,
+        domain: str | None,
+        include_simulated: bool,
+        now_utc: datetime,
+    ) -> None:
+        self.path = path
+        self.days = days
+        self.mode = mode
+        self.domain = domain
+        self.include_simulated = include_simulated
+        self.now_utc = now_utc
+        self.cutoff = now_utc - timedelta(days=max(0.0, float(days))) if days > 0 else None
+
+        self.total_records = 0
+        self.malformed_lines = 0
+        self.decisions_total = 0
+        self.issues_detected = 0
+        self.healthy_diagnoses = 0
+        self.shadow_actions: Counter[str] = Counter()
+        self.executed_actions: Counter[str] = Counter()
+        self.executed_succeeded = 0
+        self.executed_failed = 0
+        self.verifications_recovered = 0
+        self.verifications_unrecovered = 0
+        self.escalations = 0
+        self.llm_unavailable = 0
+        self.forensic_snapshots = 0
+        self.config_drifts = 0
+        self.correlated_holds = 0
+        self.human_resolutions = 0
+        self.errors = 0
+        self.by_mode: Counter[str] = Counter()
+        self.by_issue_type: Counter[str] = Counter()
+        self.by_target: dict[str, dict[str, Any]] = {}
+
+        self._incident_decision_ts: dict[str, tuple[datetime, str]] = {}
+        self._incident_recovered_ts: dict[str, datetime] = {}
+        self._llm_latencies_ms: list[float] = []
+        self._target_latencies_ms: dict[str, list[float]] = {}
+        self._target_mttr_sec: dict[str, list[float]] = {}
+        self._target_action_counts: dict[str, list[int]] = {}  # key -> [succeeded, failed]
+
+    def _target_bucket(self, dom: str, tgt: str) -> dict[str, Any]:
+        key = f"{dom}:{tgt}"
+        if key not in self.by_target:
+            self.by_target[key] = {
+                "domain": dom,
+                "target": tgt,
+                "decisions": 0,
+                "issues_detected": 0,
+                "shadow_actions": {},
+                "executed_actions": {},
+                "escalations": 0,
+                "recovered": 0,
+                "unrecovered": 0,
+            }
+            self._target_latencies_ms[key] = []
+            self._target_mttr_sec[key] = []
+            self._target_action_counts[key] = [0, 0]
+        return self.by_target[key]
+
+    def ingest(self, rec: dict[str, Any]) -> None:
+        ts = parse_iso_ts(rec.get("ts"))
+        if self.cutoff is not None and ts is not None and ts < self.cutoff:
+            return
+
+        rec_mode = str(rec.get("mode", "enforce"))
+        if self.mode and rec_mode != self.mode:
+            return
+        if not self.include_simulated and bool(rec.get("simulated", False)):
+            return
+
+        dom = infer_domain(rec)
+        if self.domain and dom != self.domain:
+            return
+
+        tgt = infer_target(rec, dom)
+        target_key = f"{dom}:{tgt}"
+        inc_id_raw = rec.get("incident_id")
+        inc_id = str(inc_id_raw).strip() if inc_id_raw else ""
+
+        self.total_records += 1
+        self.by_mode[rec_mode] += 1
+        event = rec.get("event")
+
+        if event == "decision":
+            self._on_decision(rec, dom, tgt, target_key, inc_id, ts)
+        elif event == "shadow_action":
+            self._on_shadow_action(rec, dom, tgt)
+        elif event == "action":
+            self._on_action(rec, dom, tgt, target_key)
+        elif event == "verification":
+            self._on_verification(rec, dom, tgt, inc_id, ts)
+        elif event == "escalation":
+            self.escalations += 1
+            self._target_bucket(dom, tgt)["escalations"] += 1
+        elif event == "llm_unavailable":
+            self.llm_unavailable += 1
+        elif event == "forensic_snapshot":
+            self.forensic_snapshots += 1
+        elif event == "config_drift":
+            self.config_drifts += 1
+        elif event == "correlated_hold":
+            self.correlated_holds += 1
+        elif event == "human_resolution":
+            self.human_resolutions += 1
+        elif event == "error":
+            self.errors += 1
+
+    def _on_decision(
+        self,
+        rec: dict[str, Any],
+        dom: str,
+        tgt: str,
+        target_key: str,
+        inc_id: str,
+        ts: datetime | None,
+    ) -> None:
+        self.decisions_total += 1
+        bucket = self._target_bucket(dom, tgt)
+        bucket["decisions"] += 1
+        diag = rec.get("diag") or {}
+        if diag.get("issue_detected"):
+            self.issues_detected += 1
+            bucket["issues_detected"] += 1
+            itype = str(diag.get("issue_type", "unknown"))
+            self.by_issue_type[itype] += 1
+        else:
+            self.healthy_diagnoses += 1
+
+        if inc_id and ts is not None:
+            prev = self._incident_decision_ts.get(inc_id)
+            if prev is None or ts < prev[0]:
+                self._incident_decision_ts[inc_id] = (ts, target_key)
+
+        lat_ms = parse_non_negative_float(rec.get("llm_latency_ms"))
+        if lat_ms is not None:
+            self._llm_latencies_ms.append(lat_ms)
+            self._target_latencies_ms[target_key].append(lat_ms)
+
+    def _on_shadow_action(self, rec: dict[str, Any], dom: str, tgt: str) -> None:
+        action = str(rec.get("would_execute") or rec.get("action") or "none")
+        self.shadow_actions[action] += 1
+        bucket = self._target_bucket(dom, tgt)
+        bucket["shadow_actions"][action] = bucket["shadow_actions"].get(action, 0) + 1
+
+    def _on_action(self, rec: dict[str, Any], dom: str, tgt: str, target_key: str) -> None:
+        action = str(rec.get("action", "unknown"))
+        self.executed_actions[action] += 1
+        bucket = self._target_bucket(dom, tgt)
+        if rec.get("success"):
+            self.executed_succeeded += 1
+            self._target_action_counts[target_key][0] += 1
+        else:
+            self.executed_failed += 1
+            self._target_action_counts[target_key][1] += 1
+        bucket["executed_actions"][action] = bucket["executed_actions"].get(action, 0) + 1
+
+    def _on_verification(
+        self,
+        rec: dict[str, Any],
+        dom: str,
+        tgt: str,
+        inc_id: str,
+        ts: datetime | None,
+    ) -> None:
+        bucket = self._target_bucket(dom, tgt)
+        if rec.get("recovered"):
+            self.verifications_recovered += 1
+            bucket["recovered"] += 1
+            if inc_id and ts is not None:
+                prev_rec_ts = self._incident_recovered_ts.get(inc_id)
+                if prev_rec_ts is None or ts < prev_rec_ts:
+                    self._incident_recovered_ts[inc_id] = ts
+        else:
+            self.verifications_unrecovered += 1
+            bucket["unrecovered"] += 1
+
+    def to_summary(self) -> dict[str, Any]:
+        # Correlate MTTR samples per incident_id (first decision -> first recovered verification)
+        overall_mttr_sec: list[float] = []
+        for inc_id, (dec_ts, t_key) in self._incident_decision_ts.items():
+            rec_ts = self._incident_recovered_ts.get(inc_id)
+            if rec_ts is None:
+                continue
+            delta_sec = (rec_ts - dec_ts).total_seconds()
+            if delta_sec >= 0.0:
+                overall_mttr_sec.append(delta_sec)
+                if t_key in self._target_mttr_sec:
+                    self._target_mttr_sec[t_key].append(delta_sec)
+
+        # Enrich each target bucket with reliability rates, MTTR, and LLM latency stats
+        for t_key, info in self.by_target.items():
+            ok_cnt, fail_cnt = self._target_action_counts.get(t_key, [0, 0])
+            info["action_success_rate"] = _safe_rate(ok_cnt, ok_cnt + fail_cnt)
+            info["recovery_rate"] = _safe_rate(info["recovered"], info["recovered"] + info["unrecovered"])
+            info["mttr"] = _summarize_metric(self._target_mttr_sec.get(t_key, []), suffix="sec")
+            info["llm_latency"] = _summarize_metric(self._target_latencies_ms.get(t_key, []), suffix="ms")
+
+        return {
+            "audit_path": str(self.path),
+            "file_exists": self.path.is_file(),
+            "window_days": self.days,
+            "mode_filter": self.mode,
+            "domain_filter": self.domain,
+            "generated_at": self.now_utc.isoformat(),
+            "total_records": self.total_records,
+            "malformed_lines": self.malformed_lines,
+            "by_mode": dict(self.by_mode),
+            "decisions": {
+                "total": self.decisions_total,
+                "issues_detected": self.issues_detected,
+                "healthy": self.healthy_diagnoses,
+                "by_issue_type": dict(self.by_issue_type.most_common()),
+            },
+            "shadow_would_execute": dict(self.shadow_actions.most_common()),
+            "executed_actions": {
+                "counts": dict(self.executed_actions.most_common()),
+                "succeeded": self.executed_succeeded,
+                "failed": self.executed_failed,
+            },
+            "verifications": {
+                "recovered": self.verifications_recovered,
+                "unrecovered": self.verifications_unrecovered,
+            },
+            "reliability": {
+                "action_success_rate": _safe_rate(
+                    self.executed_succeeded, self.executed_succeeded + self.executed_failed
+                ),
+                "recovery_rate": _safe_rate(
+                    self.verifications_recovered,
+                    self.verifications_recovered + self.verifications_unrecovered,
+                ),
+            },
+            "mttr": _summarize_metric(overall_mttr_sec, suffix="sec"),
+            "llm_latency": _summarize_metric(self._llm_latencies_ms, suffix="ms"),
+            "escalations": self.escalations,
+            "llm_unavailable": self.llm_unavailable,
+            "forensic_snapshots": self.forensic_snapshots,
+            "config_drifts": self.config_drifts,
+            "correlated_holds": self.correlated_holds,
+            "human_resolutions": self.human_resolutions,
+            "errors": self.errors,
+            "targets": dict(sorted(self.by_target.items())),
+        }
+
+
 def generate_report(
     audit_path: str | Path,
     *,
@@ -73,220 +328,18 @@ def generate_report(
     """Summarize audit.jsonl events over the last `days` days per domain/target and mode."""
     path = Path(audit_path).expanduser()
     now_utc = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
-    cutoff = now_utc - timedelta(days=max(0.0, float(days))) if days > 0 else None
-
-    total_records = 0
-    malformed_lines = 0
-    decisions_total = 0
-    issues_detected = 0
-    healthy_diagnoses = 0
-    shadow_actions: Counter[str] = Counter()
-    executed_actions: Counter[str] = Counter()
-    executed_succeeded = 0
-    executed_failed = 0
-    verifications_recovered = 0
-    verifications_unrecovered = 0
-    escalations = 0
-    llm_unavailable = 0
-    forensic_snapshots = 0
-    config_drifts = 0
-    correlated_holds = 0
-    human_resolutions = 0
-    errors = 0
-    by_mode: Counter[str] = Counter()
-    by_issue_type: Counter[str] = Counter()
-    by_target: dict[str, dict[str, Any]] = {}
-
-    # Track per-incident timestamps for MTTR correlation & LLM latency samples
-    incident_decision_ts: dict[str, tuple[datetime, str]] = {}
-    incident_recovered_ts: dict[str, datetime] = {}
-    llm_latencies_ms: list[float] = []
-    target_latencies_ms: dict[str, list[float]] = {}
-    target_mttr_sec: dict[str, list[float]] = {}
-    target_action_counts: dict[str, list[int]] = {}  # key -> [succeeded, failed]
-
-    def _target_bucket(dom: str, tgt: str) -> dict[str, Any]:
-        key = f"{dom}:{tgt}"
-        if key not in by_target:
-            by_target[key] = {
-                "domain": dom,
-                "target": tgt,
-                "decisions": 0,
-                "issues_detected": 0,
-                "shadow_actions": {},
-                "executed_actions": {},
-                "escalations": 0,
-                "recovered": 0,
-                "unrecovered": 0,
-            }
-            target_latencies_ms[key] = []
-            target_mttr_sec[key] = []
-            target_action_counts[key] = [0, 0]
-        return by_target[key]
-
-    records, malformed_lines = read_audit_records(path)
+    acc = _ReportAccumulator(
+        path=path,
+        days=days,
+        mode=mode,
+        domain=domain,
+        include_simulated=include_simulated,
+        now_utc=now_utc,
+    )
+    records, acc.malformed_lines = read_audit_records(path)
     for rec in records:
-        ts = parse_iso_ts(rec.get("ts"))
-        if cutoff is not None and ts is not None and ts < cutoff:
-            continue
-
-        rec_mode = str(rec.get("mode", "enforce"))
-        if mode and rec_mode != mode:
-            continue
-        if not include_simulated and bool(rec.get("simulated", False)):
-            continue
-
-        dom = infer_domain(rec)
-        if domain and dom != domain:
-            continue
-
-        tgt = infer_target(rec, dom)
-        target_key = f"{dom}:{tgt}"
-        inc_id_raw = rec.get("incident_id")
-        inc_id = str(inc_id_raw).strip() if inc_id_raw else ""
-
-        total_records += 1
-        by_mode[rec_mode] += 1
-        event = rec.get("event")
-
-        if event == "decision":
-            decisions_total += 1
-            bucket = _target_bucket(dom, tgt)
-            bucket["decisions"] += 1
-            diag = rec.get("diag") or {}
-            if diag.get("issue_detected"):
-                issues_detected += 1
-                bucket["issues_detected"] += 1
-                itype = str(diag.get("issue_type", "unknown"))
-                by_issue_type[itype] += 1
-            else:
-                healthy_diagnoses += 1
-
-            if inc_id and ts is not None:
-                prev = incident_decision_ts.get(inc_id)
-                if prev is None or ts < prev[0]:
-                    incident_decision_ts[inc_id] = (ts, target_key)
-
-            lat_ms = parse_non_negative_float(rec.get("llm_latency_ms"))
-            if lat_ms is not None:
-                llm_latencies_ms.append(lat_ms)
-                target_latencies_ms[target_key].append(lat_ms)
-
-        elif event == "shadow_action":
-            action = str(rec.get("would_execute") or rec.get("action") or "none")
-            shadow_actions[action] += 1
-            bucket = _target_bucket(dom, tgt)
-            bucket["shadow_actions"][action] = bucket["shadow_actions"].get(action, 0) + 1
-
-        elif event == "action":
-            action = str(rec.get("action", "unknown"))
-            executed_actions[action] += 1
-            bucket = _target_bucket(dom, tgt)
-            if rec.get("success"):
-                executed_succeeded += 1
-                target_action_counts[target_key][0] += 1
-            else:
-                executed_failed += 1
-                target_action_counts[target_key][1] += 1
-            bucket["executed_actions"][action] = bucket["executed_actions"].get(action, 0) + 1
-
-        elif event == "verification":
-            bucket = _target_bucket(dom, tgt)
-            if rec.get("recovered"):
-                verifications_recovered += 1
-                bucket["recovered"] += 1
-                if inc_id and ts is not None:
-                    prev_rec_ts = incident_recovered_ts.get(inc_id)
-                    if prev_rec_ts is None or ts < prev_rec_ts:
-                        incident_recovered_ts[inc_id] = ts
-            else:
-                verifications_unrecovered += 1
-                bucket["unrecovered"] += 1
-
-        elif event == "escalation":
-            escalations += 1
-            bucket = _target_bucket(dom, tgt)
-            bucket["escalations"] += 1
-
-        elif event == "llm_unavailable":
-            llm_unavailable += 1
-
-        elif event == "forensic_snapshot":
-            forensic_snapshots += 1
-
-        elif event == "config_drift":
-            config_drifts += 1
-
-        elif event == "correlated_hold":
-            correlated_holds += 1
-
-        elif event == "human_resolution":
-            human_resolutions += 1
-
-        elif event == "error":
-            errors += 1
-
-    # Correlate MTTR samples per incident_id (first decision -> first recovered verification)
-    overall_mttr_sec: list[float] = []
-    for inc_id, (dec_ts, t_key) in incident_decision_ts.items():
-        rec_ts = incident_recovered_ts.get(inc_id)
-        if rec_ts is None:
-            continue
-        delta_sec = (rec_ts - dec_ts).total_seconds()
-        if delta_sec >= 0.0:
-            overall_mttr_sec.append(delta_sec)
-            if t_key in target_mttr_sec:
-                target_mttr_sec[t_key].append(delta_sec)
-
-    # Enrich each target bucket with reliability rates, MTTR, and LLM latency stats
-    for t_key, info in by_target.items():
-        ok_cnt, fail_cnt = target_action_counts.get(t_key, [0, 0])
-        info["action_success_rate"] = _safe_rate(ok_cnt, ok_cnt + fail_cnt)
-        info["recovery_rate"] = _safe_rate(info["recovered"], info["recovered"] + info["unrecovered"])
-        info["mttr"] = _summarize_metric(target_mttr_sec.get(t_key, []), suffix="sec")
-        info["llm_latency"] = _summarize_metric(target_latencies_ms.get(t_key, []), suffix="ms")
-
-    return {
-        "audit_path": str(path),
-        "file_exists": path.is_file(),
-        "window_days": days,
-        "mode_filter": mode,
-        "domain_filter": domain,
-        "generated_at": now_utc.isoformat(),
-        "total_records": total_records,
-        "malformed_lines": malformed_lines,
-        "by_mode": dict(by_mode),
-        "decisions": {
-            "total": decisions_total,
-            "issues_detected": issues_detected,
-            "healthy": healthy_diagnoses,
-            "by_issue_type": dict(by_issue_type.most_common()),
-        },
-        "shadow_would_execute": dict(shadow_actions.most_common()),
-        "executed_actions": {
-            "counts": dict(executed_actions.most_common()),
-            "succeeded": executed_succeeded,
-            "failed": executed_failed,
-        },
-        "verifications": {
-            "recovered": verifications_recovered,
-            "unrecovered": verifications_unrecovered,
-        },
-        "reliability": {
-            "action_success_rate": _safe_rate(executed_succeeded, executed_succeeded + executed_failed),
-            "recovery_rate": _safe_rate(verifications_recovered, verifications_recovered + verifications_unrecovered),
-        },
-        "mttr": _summarize_metric(overall_mttr_sec, suffix="sec"),
-        "llm_latency": _summarize_metric(llm_latencies_ms, suffix="ms"),
-        "escalations": escalations,
-        "llm_unavailable": llm_unavailable,
-        "forensic_snapshots": forensic_snapshots,
-        "config_drifts": config_drifts,
-        "correlated_holds": correlated_holds,
-        "human_resolutions": human_resolutions,
-        "errors": errors,
-        "targets": dict(sorted(by_target.items())),
-    }
+        acc.ingest(rec)
+    return acc.to_summary()
 
 
 def format_report(summary: dict[str, Any]) -> str:
