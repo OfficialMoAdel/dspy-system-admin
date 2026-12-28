@@ -5,6 +5,7 @@ import contextlib
 import json
 import logging
 import subprocess
+from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -18,6 +19,44 @@ DEFAULT_MAX_SNAPSHOTS = 50
 DEFAULT_SECTION_MAX_CHARS = 4000
 
 _safe_filename = safe_filename
+
+ProbeSpecProvider = Callable[[str], list[tuple[str, list[str]]]]
+
+
+def _systemd_probes(target: str) -> list[tuple[str, list[str]]]:
+    return [
+        ("systemctl_status", ["systemctl", "status", target, "--no-pager", "-n", "20"]),
+        ("journal_tail", ["journalctl", "-u", target, "-n", "30", "--no-pager", "-o", "short"]),
+        ("memory_summary", ["free", "-m"]),
+        ("listening_sockets", ["ss", "-tuln"]),
+    ]
+
+
+def _disk_probes(_target: str) -> list[tuple[str, list[str]]]:
+    return [
+        ("df_space", ["df", "-hP"]),
+        ("df_inodes", ["df", "-i"]),
+        ("top_dirs", ["du", "-x", "-m", "--max-depth=1", "/var/log", "/var/lib", "/tmp"]),
+    ]
+
+
+def _wifi_probes(target: str) -> list[tuple[str, list[str]]]:
+    return [
+        ("ip_link", ["ip", "-s", "link", "show", target]),
+        ("iw_link", ["iw", "dev", target, "link"]),
+        ("ip_route", ["ip", "route"]),
+    ]
+
+
+def _default_fallback_probes(_target: str) -> list[tuple[str, list[str]]]:
+    return [("uptime", ["uptime"])]
+
+
+DEFAULT_PROBE_SPECS_BY_DOMAIN: dict[str, ProbeSpecProvider] = {
+    "systemd": _systemd_probes,
+    "disk": _disk_probes,
+    "wifi": _wifi_probes,
+}
 
 
 class ForensicCollector:
@@ -35,12 +74,16 @@ class ForensicCollector:
         timeout: int = 3,
         max_section_chars: int = DEFAULT_SECTION_MAX_CHARS,
         simulate: bool = False,
+        probe_providers: Mapping[str, ProbeSpecProvider] | None = None,
     ):
         self.output_dir = Path(output_dir).expanduser()
         self.max_snapshots = max(1, int(max_snapshots))
         self.timeout = max(1, int(timeout))
         self.max_section_chars = max(200, int(max_section_chars))
         self.simulate = bool(simulate)
+        self._probe_providers: dict[str, ProbeSpecProvider] = dict(DEFAULT_PROBE_SPECS_BY_DOMAIN)
+        if probe_providers:
+            self._probe_providers.update(probe_providers)
 
     def _run_probe(self, cmd: list[str]) -> str:
         try:
@@ -64,29 +107,8 @@ class ForensicCollector:
                 "simulated": f"Simulated forensic snapshot for {domain}:{target}",
             }
 
-        probes: dict[str, str] = {}
-        if domain == "systemd":
-            probes["systemctl_status"] = self._run_probe(
-                ["systemctl", "status", target, "--no-pager", "-n", "20"]
-            )
-            probes["journal_tail"] = self._run_probe(
-                ["journalctl", "-u", target, "-n", "30", "--no-pager", "-o", "short"]
-            )
-            probes["memory_summary"] = self._run_probe(["free", "-m"])
-            probes["listening_sockets"] = self._run_probe(["ss", "-tuln"])
-        elif domain == "disk":
-            probes["df_space"] = self._run_probe(["df", "-hP"])
-            probes["df_inodes"] = self._run_probe(["df", "-i"])
-            probes["top_dirs"] = self._run_probe(
-                ["du", "-x", "-m", "--max-depth=1", "/var/log", "/var/lib", "/tmp"]
-            )
-        elif domain == "wifi":
-            probes["ip_link"] = self._run_probe(["ip", "-s", "link", "show", target])
-            probes["iw_link"] = self._run_probe(["iw", "dev", target, "link"])
-            probes["ip_route"] = self._run_probe(["ip", "route"])
-        else:
-            probes["uptime"] = self._run_probe(["uptime"])
-        return probes
+        provider = self._probe_providers.get(domain, _default_fallback_probes)
+        return {name: self._run_probe(cmd) for name, cmd in provider(target)}
 
     def _enforce_retention(self) -> None:
         try:
