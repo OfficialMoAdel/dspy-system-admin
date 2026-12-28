@@ -14,10 +14,11 @@ from pathlib import Path
 
 from .config import AppConfig
 from .constants import (
-    ALLOWED_ACTIONS,
+    ACTION_SPECS,
     DEFAULT_GATEWAY,
     DEFAULT_INTERFACE,
     VALID_DOMAINS,
+    get_action_description,
 )
 from .distro import PACKAGE_MANAGERS
 
@@ -633,8 +634,8 @@ def cmd_action(args):
     from .shared.units import normalize_unit_name
 
     cfg = _load_app_config(args)
-    spec = ALLOWED_ACTIONS[args.name]
-    param_key = spec.get("param_key", "iface")
+    spec = ACTION_SPECS[args.name]
+    param_key = spec.param_key
     target = getattr(args, "target", None)
     if not target:
         if param_key == "iface":
@@ -668,11 +669,11 @@ def cmd_action(args):
 
 def cmd_list_actions(args):
     print("Allowed actions:")
-    for name, spec in ALLOWED_ACTIONS.items():
-        domain = spec.get("domain", "wifi")
-        targets = spec.get("ifaces") or spec.get("allowed_targets") or []
-        scope = "auto" if spec.get("auto_remediate", True) else "manual-only"
-        print(f"  [{domain}/{scope}] {name} (Tier {spec.get('tier', 1)}): {spec['desc']}")
+    for name, spec in ACTION_SPECS.items():
+        targets = list(spec.allowed_targets)
+        scope = "auto" if spec.auto_remediate else "manual-only"
+        desc = get_action_description(spec)
+        print(f"  [{spec.domain}/{scope}] {name} (Tier {spec.tier}): {desc}")
         print(f"    targets: {targets}")
 
 
@@ -993,7 +994,7 @@ def main():
 
     # action
     p = sub.add_parser("action", help="Run specific whitelisted action")
-    p.add_argument("name", choices=list(ALLOWED_ACTIONS.keys()))
+    p.add_argument("name", choices=list(ACTION_SPECS.keys()))
     p.add_argument("--interface", default=None)
     p.add_argument("--allowed-interfaces", default=None)
     p.add_argument("--wifi-driver", default=None)

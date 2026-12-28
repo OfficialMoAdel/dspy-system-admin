@@ -36,8 +36,9 @@ from .constants import (
     DEFAULT_POST_RESET_SLEEP,
     DEFAULT_TEMPERATURE,
     DEFAULT_WIFI_DRIVER,
-    parse_env_file,
 )
+from .shared.env_io import load_env_file as load_env_file
+from .shared.env_io import parse_env_file as parse_env_file
 
 
 def _parse_float(raw: str | float | None, default: float) -> float:

@@ -6,9 +6,9 @@ from dataclasses import dataclass
 from typing import Any
 
 from .constants import (
-    ALLOWED_ACTIONS,
     DEFAULT_MAX_ESCALATION_ATTEMPTS,
     REMEDIATION_TIERS_BY_DOMAIN,
+    get_action_spec,
 )
 from .escalation import AttemptRecord
 from .signatures import ActionDecision, AllowedActionName, DiagnosisResult
@@ -195,12 +195,8 @@ class PolicyEngine:
             proposed = next_tier  # type: ignore[assignment]
 
         # 5. Structural cross-domain & auto_remediate guard
-        spec = ALLOWED_ACTIONS.get(proposed)
-        if (
-            spec is None
-            or spec.get("domain") != domain
-            or not spec.get("auto_remediate", True)
-        ):
+        spec = get_action_spec(proposed)
+        if spec is None or spec.domain != domain or not spec.auto_remediate:
             return ActionPlan(
                 action="escalate",
                 reason=(
@@ -211,7 +207,7 @@ class PolicyEngine:
                 tier=4,
             )
 
-        tier = int(spec.get("tier", 1))
+        tier = spec.tier
         if promoted_from is not None:
             reason = (
                 f"Tier {tier} policy promotion '{promoted_from}' -> '{proposed}' "

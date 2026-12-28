@@ -9,8 +9,14 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 
 from .audit import AuditLogger
-from .constants import ALLOWED_ACTIONS, CMD_STEP_DELAY, DEFAULT_WIFI_DRIVER
-from .distro import get_pkg_clean_command, resolve_binary
+from .constants import (
+    CMD_STEP_DELAY,
+    DEFAULT_WIFI_DRIVER,
+    ActionSpec,
+    get_action_spec,
+    resolve_action_commands,
+)
+from .distro import resolve_binary
 from .shared.validation import SAFE_DRIVER_RE, SAFE_IFACE_RE, SAFE_SERVICE_RE
 
 log = logging.getLogger(__name__)
@@ -80,15 +86,15 @@ class SecureExecutor:
         self.recovery_retries = max(0, int(recovery_retries))
         self.last_result: ExecutionResult | None = None
 
-    def _validate_target(self, action: str, spec: dict, target: str) -> tuple[str, bool]:
-        param_key = spec.get("param_key", "iface")
+    def _validate_target(self, action: str, spec: ActionSpec, target: str) -> tuple[str, bool]:
+        param_key = spec.param_key
         if param_key == "iface":
             if not SAFE_IFACE_RE.match(target):
                 return param_key, False
             allowed = (
                 self.allowed_interfaces
                 if self.allowed_interfaces is not None
-                else set(spec.get("ifaces", []))
+                else set(spec.allowed_targets)
             )
             return param_key, target in allowed
 
@@ -98,12 +104,12 @@ class SecureExecutor:
             allowed = (
                 self.allowed_services
                 if self.allowed_services is not None
-                else set(spec.get("allowed_targets", []))
+                else set(spec.allowed_targets)
             )
             return param_key, target in allowed
 
         if param_key == "mount":
-            allowed = set(spec.get("allowed_targets", []))
+            allowed = set(spec.allowed_targets)
             return param_key, target in allowed
 
         return param_key, False
@@ -115,12 +121,12 @@ class SecureExecutor:
         *,
         automated: bool | None = None,
     ) -> tuple[str, list[list[str]]] | None:
-        if action not in ALLOWED_ACTIONS:
+        spec = get_action_spec(action)
+        if spec is None:
             log.warning("Action '%s' not in whitelist", action)
             return None
-        spec = ALLOWED_ACTIONS[action]
         is_automated = self.automated if automated is None else automated
-        if is_automated and not spec.get("auto_remediate", True):
+        if is_automated and not spec.auto_remediate:
             log.warning("Action '%s' is manual/legacy-only and blocked in automated mode", action)
             return None
 
@@ -129,11 +135,7 @@ class SecureExecutor:
             log.warning("Target '%s' (%s) not allowed for action '%s'", target, param_key, action)
             return None
 
-        raw_cmds = (
-            [get_pkg_clean_command(override=self.pkg_manager)]
-            if action == "pkg_cache_clean" and self.pkg_manager
-            else spec["cmds"]
-        )
+        raw_cmds = resolve_action_commands(spec, pkg_manager=self.pkg_manager)
         fmt_vars = {param_key: target, "driver": self.wifi_driver}
         sudo_bin = resolve_binary("sudo", "/usr/bin/sudo")
         result: list[list[str]] = []
@@ -168,8 +170,8 @@ class SecureExecutor:
         incident_id: str | None = None,
     ) -> bool:
         """Execute a whitelisted action for any domain target (iface, systemd unit, or mount)."""
-        spec = ALLOWED_ACTIONS.get(action, {})
-        domain = spec.get("domain")
+        spec = get_action_spec(action)
+        domain = spec.domain if spec is not None else None
         built = self._build_cmds_for_target(action, target, automated=automated)
         if built is None:
             self.last_result = ExecutionResult(
@@ -211,7 +213,7 @@ class SecureExecutor:
             )
             return True
 
-        is_paired = bool(spec.get("paired", False)) and len(cmds) > 1
+        is_paired = bool(spec and spec.paired) and len(cmds) > 1
         recovered_step1 = False
 
         for idx, cmd in enumerate(cmds):

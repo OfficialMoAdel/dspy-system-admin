@@ -13,7 +13,7 @@ from typing import Any
 
 from .agent import SysAdminAgent, configure_lm
 from .audit_dataset import audit_to_dspy_examples
-from .constants import DEFAULT_MODEL, KNOWN_WIFI_ISSUES, get_automated_actions
+from .constants import ACTION_SPECS, DEFAULT_MODEL, KNOWN_WIFI_ISSUES, get_action_description
 from .dataset import build_splits
 from .optimize import agent_metric
 
@@ -41,10 +41,11 @@ def _automated_wifi_actions_payload() -> list[dict[str, Any]]:
     specs = [
         {
             "action": name,
-            "tier": spec.get("tier", 1),
-            "desc": spec.get("desc", ""),
+            "tier": spec.tier,
+            "desc": get_action_description(spec),
         }
-        for name, spec in get_automated_actions("wifi").items()
+        for name, spec in ACTION_SPECS.items()
+        if spec.domain == "wifi" and spec.auto_remediate
     ]
     specs.extend(
         [

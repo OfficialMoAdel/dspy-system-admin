@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, get_args
 
-from .constants import ALLOWED_ACTIONS, DEFAULT_CHATOPS_SNOOZE_SEC, DEFAULT_CHATOPS_TICKET_TTL
+from .constants import DEFAULT_CHATOPS_SNOOZE_SEC, DEFAULT_CHATOPS_TICKET_TTL, get_action_spec
 from .log_collector import sanitize_untrusted_logs
 from .shared.http import http_json_post, validate_http_url
 from .signatures import AllowedActionName, IssueType, SeverityLevel
@@ -341,10 +341,10 @@ def parse_slack_interaction(payload: dict[str, Any] | str) -> OperatorAction | N
 def _is_approvable_action(domain: str, action: str | None) -> bool:
     if not action or action in ("none", "escalate"):
         return False
-    spec = ALLOWED_ACTIONS.get(action)
+    spec = get_action_spec(action)
     if spec is None:
         return False
-    return spec.get("domain") == domain and bool(spec.get("auto_remediate", True))
+    return spec.domain == domain and spec.auto_remediate
 
 
 def build_telegram_alert_payload(

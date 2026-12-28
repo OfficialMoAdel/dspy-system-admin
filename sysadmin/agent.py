@@ -16,10 +16,10 @@ from .constants import (
     DEFAULT_OPENROUTER_BASE,
     DEFAULT_TEMPERATURE,
     KNOWN_WIFI_ISSUES,
-    parse_env_file,
 )
 from .log_collector import wrap_untrusted_logs
 from .policy import PolicyEngine
+from .shared.env_io import parse_env_file
 from .signatures import DiagnoseIncident, DiagnosisResult
 
 if TYPE_CHECKING:

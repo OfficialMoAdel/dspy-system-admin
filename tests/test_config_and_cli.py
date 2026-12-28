@@ -182,6 +182,25 @@ class TestAppConfigAndEnvFile:
         )
         assert cfg3.llm_model == "ollama_chat/os-model"
 
+    def test_parse_env_file_falls_back_to_package_root_from_other_cwd(self, tmp_path, monkeypatch):
+        from sysadmin.shared import env_io
+
+        assert env_io._PACKAGE_ROOT == REPO_ROOT
+
+        fake_root = tmp_path / "fake_repo"
+        fake_root.mkdir()
+        root_env = fake_root / ".env"
+        root_env.write_text("LLM_MODEL=ollama_chat/root-fallback-model\n", encoding="utf-8")
+
+        other_cwd = tmp_path / "other_cwd"
+        other_cwd.mkdir()
+        monkeypatch.setattr(env_io, "_PACKAGE_ROOT", fake_root)
+        monkeypatch.chdir(other_cwd)
+
+        resolved, values = env_io.parse_env_file(None)
+        assert resolved == root_env
+        assert values["LLM_MODEL"] == "ollama_chat/root-fallback-model"
+
     def test_daemon_env_file_ignores_conflicting_cwd_env(self, tmp_path, monkeypatch):
         cwd_dir = tmp_path / "unrelated_cwd"
         cwd_dir.mkdir()
