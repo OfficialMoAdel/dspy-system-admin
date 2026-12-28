@@ -31,6 +31,7 @@ from .forensics import ForensicCollector
 from .metrics import PrometheusTextfileExporter
 from .plugins.base import DomainPlugin, HealthCandidate, IncidentEvent
 from .policy import PolicyEngine
+from .services.fallback import FallbackDiagnoser, LlmHealthGuard
 from .services.target_state import OrchestratorRuntimeConfig, TargetStateCoordinator
 from .signatures import ActionDecision, DiagnosisResult
 from .state import StateStore
@@ -44,60 +45,6 @@ ESCALATE_ONLY_ISSUE_TYPES: frozenset[str] = frozenset(
         "service_config_error",
     }
 )
-
-_CONFIG_ERROR_HINTS: tuple[str, ...] = (
-    "configuration file",
-    "bad configuration",
-    "syntax error",
-    "unexpected '}'",
-    "test failed",
-    "invalid option",
-    "unknown directive",
-)
-
-
-def _deterministic_fallback_diagnosis(event: IncidentEvent) -> DiagnosisResult | None:
-    """Strictly opt-in fallback diagnosis for unambiguous high-severity events when LLM is unreachable."""
-    m = event.metrics or {}
-    logs_low = (event.recent_logs or "").lower()
-
-    if event.domain == "systemd":
-        if not event.auto_remediate_allowed:
-            return None
-        if any(hint in logs_low for hint in _CONFIG_ERROR_HINTS):
-            return DiagnosisResult(
-                issue_detected=True,
-                issue_type="service_config_error",
-                severity="critical",
-            )
-        if m.get("active_state") == "failed" or m.get("crash_loop"):
-            return DiagnosisResult(
-                issue_detected=True,
-                issue_type="service_crash",
-                severity="critical",
-            )
-        return None
-
-    if event.domain == "wifi":
-        state = str(m.get("state", "")).lower()
-        rx = float(m.get("rx_mbps", 0.0) or 0.0)
-        tx = float(m.get("tx_mbps", 0.0) or 0.0)
-        if state == "down":
-            return DiagnosisResult(
-                issue_detected=True,
-                issue_type="interface_down",
-                severity="critical",
-            )
-        if state == "up" and rx < 10.0 and tx >= 50.0:
-            return DiagnosisResult(
-                issue_detected=True,
-                issue_type="wifi_rx_degraded",
-                severity="critical",
-            )
-        return None
-
-    # Disk cleanup requires disambiguating journal vs cache vs database growth — never guess without LLM.
-    return None
 
 
 class MultiDomainOrchestrator:
@@ -210,8 +157,14 @@ class MultiDomainOrchestrator:
             state_store=self.state_store,
             chatops=self.chatops,
         )
-        self._consecutive_llm_failures: int = 0
-        self._last_llm_alert_ts: float = 0.0
+        self._llm_health_guard = LlmHealthGuard(
+            audit=self.audit,
+            policy_engine=self.policy_engine,
+            runtime_config=cfg,
+            clock=self._now,
+            send_alert_fn=self._send_escalation_alert,
+            fallback_diagnoser=FallbackDiagnoser(),
+        )
         self._running = False
         self._stop_event = threading.Event()
 
@@ -449,58 +402,14 @@ class MultiDomainOrchestrator:
         config_drift: ConfigDriftResult | None = None,
     ) -> tuple[DiagnosisResult, ActionDecision, str, bool] | None:
         """Track consecutive LLM errors, emit rate-limited `llm_unavailable` alert, and run opt-in fallback."""
-        now = self._now()
-        self._consecutive_llm_failures += 1
-        err_text = str(error)
-        self.audit.log_error(f"agent:{event.domain}", err_text, incident_id=incident_id)
-
-        fallback_diag = _deterministic_fallback_diagnosis(event) if self.deterministic_fallback else None
-        fallback_plan = None
-        if fallback_diag is not None:
-            fallback_plan = self.policy_engine.decide(
-                domain=event.domain,
-                target=event.target,
-                diagnosis=fallback_diag,
-                auto_remediate_allowed=event.auto_remediate_allowed,
-                attempt_history=tracker.failed_attempts(now),
-                tiers=list(plugin.remediation_tiers),
-                max_attempts=self.max_escalation_attempts,
-                policy_note=event.policy_note,
-                config_drift=config_drift,
-            )
-
-        if self._consecutive_llm_failures >= self.llm_failure_threshold:
-            cooldown_elapsed = (
-                self._last_llm_alert_ts <= 0.0
-                or (now - self._last_llm_alert_ts) >= self.llm_alert_cooldown
-            )
-            if cooldown_elapsed:
-                alert_reason = (
-                    f"[llm_unavailable] {self._consecutive_llm_failures} consecutive LLM failures "
-                    f"(latest on {event.domain}:{event.target}): {err_text}"
-                )
-                alert = send_escalation_alert_detailed(
-                    iface=event.target,
-                    reason=alert_reason,
-                    webhook_url=self.webhook_url,
-                    dry_run=self.dry_run or self.shadow,
-                    domain="llm",
-                )
-                self._last_llm_alert_ts = now
-                self.audit.log_llm_unavailable(
-                    domain=event.domain,
-                    target=event.target,
-                    consecutive_failures=self._consecutive_llm_failures,
-                    error=err_text,
-                    notified=alert.notified,
-                    fallback_action=fallback_plan.action if fallback_plan is not None else None,
-                    incident_id=incident_id,
-                )
-
-        if fallback_diag is not None and fallback_plan is not None:
-            reason = f"[Deterministic Fallback - LLM unavailable] {fallback_plan.reason}"
-            return fallback_diag, fallback_plan.to_action_decision(), reason, True
-        return None
+        return self._llm_health_guard.handle_failure(
+            event,
+            plugin,
+            tracker,
+            error,
+            incident_id,
+            config_drift=config_drift,
+        )
 
     def _diagnose_and_plan(
         self,
@@ -650,7 +559,7 @@ class MultiDomainOrchestrator:
                 config_drift=config_drift,
             )
             llm_latency_ms = round((time.perf_counter() - diag_start) * 1000.0, 2)
-            self._consecutive_llm_failures = 0
+            self._llm_health_guard.record_success()
         except Exception as e:
             log.exception("Agent failed during %s:%s diagnosis", event.domain, event.target)
             fallback_result = self._handle_llm_failure(
