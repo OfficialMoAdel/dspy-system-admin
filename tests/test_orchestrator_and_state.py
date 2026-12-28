@@ -110,13 +110,13 @@ class TestAuditLoggerHardening:
         disk_plugin.verify_result = PluginVerification(recovered=True, details={"space_pct": 62.0})
         executor = SecureExecutor(audit, dry_run=True, automated=True)
         executed_actions: list[tuple[str, str]] = []
-        orig_exec = executor.execute_for_target
+        orig_exec = executor.execute_detailed
 
         def spy_exec(action, target, reason="", **kw):
             executed_actions.append((action, target))
             return orig_exec(action, target, reason, **kw)
 
-        executor.execute_for_target = spy_exec  # type: ignore[method-assign]
+        executor.execute_detailed = spy_exec  # type: ignore[method-assign]
 
         def fake_domain_agent(**_kw):
             return (

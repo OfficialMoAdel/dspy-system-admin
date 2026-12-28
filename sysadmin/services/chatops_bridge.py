@@ -102,12 +102,12 @@ class ChatOpsActionBridge:
 
     def _approve_ticket(self, ticket: ChatOpsTicket, *, actor: str) -> tuple[bool, bool]:
         action_name = str(ticket.proposed_action or "")
-        executed = self._executor.execute_for_target(
+        executed = self._executor.execute_detailed(
             action_name,
             ticket.target,
             f"[ChatOps Approved by {actor}] {ticket.reason}",
             incident_id=ticket.incident_id,
-        )
+        ).success
         exec_now = float(self._clock())
         self._state_coordinator.record_action(ticket.domain, ticket.target, exec_now)
 

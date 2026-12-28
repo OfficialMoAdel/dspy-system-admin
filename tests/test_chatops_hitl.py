@@ -446,7 +446,7 @@ class TestTwoWayTelegramAndOrchestratorHITL:
             {"user": {"id": "U1"}, "actions": [{"action_id": "sysadmin_approve", "value": ticket.token}]}
         )
         assert op is not None
-        with patch.object(exe, "execute_for_target") as mock_exec:
+        with patch.object(exe, "execute_detailed") as mock_exec:
             outcome = orch.process_chatops_action(op)
         mock_exec.assert_not_called()
         assert outcome.ok is True

@@ -160,7 +160,7 @@ class SecureExecutor:
         except Exception as e:
             return False, -1, str(e)
 
-    def execute_for_target(
+    def execute_detailed(
         self,
         action: str,
         target: str,
@@ -168,13 +168,13 @@ class SecureExecutor:
         *,
         automated: bool | None = None,
         incident_id: str | None = None,
-    ) -> bool:
-        """Execute a whitelisted action for any domain target (iface, systemd unit, or mount)."""
+    ) -> ExecutionResult:
+        """Execute a whitelisted action and return the structured ``ExecutionResult`` directly."""
         spec = get_action_spec(action)
         domain = spec.domain if spec is not None else None
         built = self._build_cmds_for_target(action, target, automated=automated)
         if built is None:
-            self.last_result = ExecutionResult(
+            result = ExecutionResult(
                 action=action,
                 success=False,
                 rc=-1,
@@ -182,6 +182,7 @@ class SecureExecutor:
                 target=target,
                 stderr="not allowed",
             )
+            self.last_result = result
             self.audit.log_action(
                 action,
                 False,
@@ -191,7 +192,7 @@ class SecureExecutor:
                 target=target,
                 incident_id=incident_id,
             )
-            return False
+            return result
 
         param_key, cmds = built
         self.audit.log_intent(action, {param_key: target}, cmds, reason, incident_id=incident_id)
@@ -199,9 +200,10 @@ class SecureExecutor:
         if self.dry_run:
             for cmd in cmds:
                 log.info("DRY RUN: %s", " ".join(cmd))
-            self.last_result = ExecutionResult(
+            result = ExecutionResult(
                 action=action, success=True, rc=0, domain=domain, target=target
             )
+            self.last_result = result
             self.audit.log_action(
                 action,
                 True,
@@ -211,7 +213,7 @@ class SecureExecutor:
                 target=target,
                 incident_id=incident_id,
             )
-            return True
+            return result
 
         is_paired = bool(spec and spec.paired) and len(cmds) > 1
         recovered_step1 = False
@@ -247,7 +249,7 @@ class SecureExecutor:
                     " ".join(cmd),
                     stderr,
                 )
-                self.last_result = ExecutionResult(
+                result = ExecutionResult(
                     action=action,
                     success=False,
                     rc=rc,
@@ -257,6 +259,7 @@ class SecureExecutor:
                     permission_denied=perm_denied,
                     stderr=stderr,
                 )
+                self.last_result = result
                 audit_reason = stderr if rc == -1 and stderr else reason
                 self.audit.log_action(
                     action,
@@ -269,9 +272,9 @@ class SecureExecutor:
                     failed_step=idx,
                     incident_id=incident_id,
                 )
-                return False
+                return result
 
-        self.last_result = ExecutionResult(
+        result = ExecutionResult(
             action=action,
             success=True,
             rc=0,
@@ -279,6 +282,7 @@ class SecureExecutor:
             target=target,
             recovered_step1=recovered_step1,
         )
+        self.last_result = result
         self.audit.log_action(
             action,
             True,
@@ -288,7 +292,25 @@ class SecureExecutor:
             target=target,
             incident_id=incident_id,
         )
-        return True
+        return result
+
+    def execute_for_target(
+        self,
+        action: str,
+        target: str,
+        reason: str = "",
+        *,
+        automated: bool | None = None,
+        incident_id: str | None = None,
+    ) -> bool:
+        """Execute a whitelisted action for any domain target (iface, systemd unit, or mount)."""
+        return self.execute_detailed(
+            action,
+            target,
+            reason,
+            automated=automated,
+            incident_id=incident_id,
+        ).success
 
     def execute(
         self,

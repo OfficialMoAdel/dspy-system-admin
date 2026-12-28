@@ -471,18 +471,18 @@ class MultiDomainOrchestrator:
             event.target,
             dec.confidence,
         )
-        executed = self.executor.execute_for_target(
+        exec_result = self.executor.execute_detailed(
             resolved_action,
             event.target,
             reason,
             incident_id=incident_id,
         )
-        exec_result = self.executor.last_result
+        executed = exec_result.success
         post_exec_now = self._now()
         self._state_coordinator.record_action(event.domain, event.target, post_exec_now)
         plugin.reset_target(event.target)
 
-        if not executed and exec_result is not None and exec_result.permission_denied:
+        if not executed and exec_result.permission_denied:
             tracker.record(
                 resolved_action,
                 executed=False,

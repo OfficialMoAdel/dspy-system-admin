@@ -316,7 +316,7 @@ class TestPolicyAndOrchestratorConfigDriftGate:
         )
 
         with (
-            patch.object(exe, "execute_for_target") as mock_exec,
+            patch.object(exe, "execute_detailed") as mock_exec,
             patch("sysadmin.clients.notifier.EscalationNotifier.send_detailed") as mock_alert,
         ):
             mock_alert.return_value = SimpleNamespace(notified=True, webhook_notified=True, desktop_notified=False)
@@ -372,7 +372,7 @@ class TestPolicyAndOrchestratorConfigDriftGate:
             config_drift_gate=gate_s,
             clock=lambda: clock[0],
         )
-        with patch.object(exe_s, "execute_for_target") as mock_exec_s:
+        with patch.object(exe_s, "execute_detailed") as mock_exec_s:
             orch_s.run_once()
         mock_exec_s.assert_not_called()
         s_recs = [json.loads(line) for line in shadow_audit.read_text(encoding="utf-8").splitlines() if line.strip()]
@@ -403,7 +403,7 @@ class TestPolicyAndOrchestratorConfigDriftGate:
             clock=lambda: clock[0],
         )
         with (
-            patch.object(exe_fb, "execute_for_target") as mock_exec_fb,
+            patch.object(exe_fb, "execute_detailed") as mock_exec_fb,
             patch("sysadmin.clients.notifier.EscalationNotifier.send_detailed") as mock_alert_fb,
         ):
             mock_alert_fb.return_value = SimpleNamespace(notified=True, webhook_notified=True, desktop_notified=False)
@@ -449,7 +449,7 @@ class TestPolicyAndOrchestratorConfigDriftGate:
             clock=lambda: clock[0],
         )
         with (
-            patch.object(exe, "execute_for_target") as mock_exec,
+            patch.object(exe, "execute_detailed") as mock_exec,
             patch("sysadmin.clients.notifier.EscalationNotifier.send_detailed") as mock_alert,
         ):
             mock_alert.return_value = SimpleNamespace(notified=True, webhook_notified=True, desktop_notified=False)

@@ -107,6 +107,15 @@ class StateStore:
                 log.warning("Failed to persist state to %s: %s", self.path, e)
                 return False
 
+    @staticmethod
+    def _clear_halt_entry(entry: dict[str, Any]) -> None:
+        entry["halted"] = False
+        entry["halt_reason"] = ""
+        entry["halted_at"] = 0.0
+        entry["escalated_until"] = 0.0
+        entry["reminder_count"] = 0
+        entry["attempts"] = []
+
     def ack(self, target_key: str) -> tuple[bool, str]:
         """Clear an escalation halt (and failed attempts) for `<domain>:<target>` or `all`."""
         state = self.load()
@@ -116,12 +125,7 @@ class StateStore:
             cleared = 0
             for _k, entry in targets.items():
                 if isinstance(entry, dict) and (entry.get("halted") or entry.get("escalated_until", 0.0) > 0):
-                    entry["halted"] = False
-                    entry["halt_reason"] = ""
-                    entry["halted_at"] = 0.0
-                    entry["escalated_until"] = 0.0
-                    entry["reminder_count"] = 0
-                    entry["attempts"] = []
+                    self._clear_halt_entry(entry)
                     cleared += 1
             if cleared == 0:
                 return False, "No active escalation halts to acknowledge."
@@ -139,12 +143,7 @@ class StateStore:
         if not was_halted:
             return False, f"Target '{canonical}' is not currently halted."
 
-        entry["halted"] = False
-        entry["halt_reason"] = ""
-        entry["halted_at"] = 0.0
-        entry["escalated_until"] = 0.0
-        entry["reminder_count"] = 0
-        entry["attempts"] = []
+        self._clear_halt_entry(entry)
         if not self.save(state):
             return False, f"Failed to write updated state to {self.path}."
         return True, f"Acknowledged halt for '{canonical}'. Automated remediation re-enabled."
