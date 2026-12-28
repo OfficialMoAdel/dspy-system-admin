@@ -4,24 +4,20 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
-import os
-import re
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+from .shared.atomic_io import safe_filename, write_text_atomic
 
 log = logging.getLogger(__name__)
 
 DEFAULT_FORENSICS_DIR = "artifacts/forensics"
 DEFAULT_MAX_SNAPSHOTS = 50
 DEFAULT_SECTION_MAX_CHARS = 4000
-_SAFE_ID_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 
-
-def _safe_filename(incident_id: str) -> str:
-    cleaned = _SAFE_ID_RE.sub("_", str(incident_id or "unknown")).strip("._")
-    return f"{cleaned or 'unknown'}.json"
+_safe_filename = safe_filename
 
 
 class ForensicCollector:
@@ -129,34 +125,16 @@ class ForensicCollector:
             "probes": self._collect_probes(domain, target),
         }
         encoded = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
-        out_path = self.output_dir / _safe_filename(incident_id)
-        tmp_path = self.output_dir / f".{out_path.name}.{os.getpid()}.tmp"
+        out_path = self.output_dir / safe_filename(incident_id)
 
         try:
-            self.output_dir.mkdir(parents=True, exist_ok=True)
-            if os.name != "nt":
-                fd = os.open(
-                    str(tmp_path),
-                    os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
-                    0o600,
-                )
-                try:
-                    with os.fdopen(fd, "w", encoding="utf-8") as f:
-                        f.write(encoded)
-                        f.flush()
-                finally:
-                    with contextlib.suppress(OSError):
-                        os.chmod(tmp_path, 0o600)
-            else:
-                with tmp_path.open("w", encoding="utf-8") as f:
-                    f.write(encoded)
-                    f.flush()
-
-            os.replace(tmp_path, out_path)
-            if os.name != "nt":
-                with contextlib.suppress(OSError):
-                    os.chmod(out_path, 0o600)
-
+            write_text_atomic(
+                out_path,
+                encoded,
+                mode=0o600,
+                fsync=False,
+                restrictive_create=True,
+            )
             self._enforce_retention()
             return out_path
         except OSError as e:
@@ -165,7 +143,4 @@ class ForensicCollector:
                 incident_id,
                 e,
             )
-            with contextlib.suppress(OSError):
-                if tmp_path.exists():
-                    tmp_path.unlink()
             return None

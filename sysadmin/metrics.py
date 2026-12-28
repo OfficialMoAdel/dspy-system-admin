@@ -1,11 +1,8 @@
 """Zero-port Prometheus textfile collector exporter (`.prom` for `node_exporter`)."""
 from __future__ import annotations
 
-import contextlib
 import logging
-import os
 import socket
-import threading
 import time
 from collections import Counter
 from collections.abc import Callable
@@ -14,6 +11,7 @@ from typing import Any
 
 from . import __version__
 from .report import generate_report
+from .shared.atomic_io import write_text_atomic
 from .state import StateStore
 
 log = logging.getLogger(__name__)
@@ -287,26 +285,18 @@ def render_prometheus_metrics(
 def write_textfile_atomic(path: str | Path, content: str) -> bool:
     """Atomically write a `.prom` file via temp file + `os.replace()` (0644, ENOSPC-safe)."""
     out_path = Path(path).expanduser()
-    tmp_path = out_path.parent / f".{out_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
     try:
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        with tmp_path.open("w", encoding="utf-8", newline="\n") as f:
-            f.write(content)
-            f.flush()
-            os.fsync(f.fileno())
-        if os.name != "nt":
-            with contextlib.suppress(OSError):
-                os.chmod(tmp_path, 0o644)
-        os.replace(tmp_path, out_path)
-        if os.name != "nt":
-            with contextlib.suppress(OSError):
-                os.chmod(out_path, 0o644)
+        write_text_atomic(
+            out_path,
+            content,
+            mode=0o644,
+            fsync=True,
+            newline="\n",
+            restrictive_create=False,
+        )
         return True
     except OSError as e:
         log.warning("Failed to write Prometheus textfile metrics to %s: %s", out_path, e)
-        with contextlib.suppress(OSError):
-            if tmp_path.exists():
-                tmp_path.unlink()
         return False
 
 

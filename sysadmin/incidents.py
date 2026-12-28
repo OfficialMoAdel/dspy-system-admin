@@ -8,9 +8,10 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from .forensics import DEFAULT_FORENSICS_DIR, _safe_filename
+from .forensics import DEFAULT_FORENSICS_DIR
 from .log_collector import wrap_untrusted_logs
 from .report import _infer_domain, _infer_target, _parse_iso_ts, _parse_non_negative_float
+from .shared.atomic_io import safe_filename
 
 ALLOWED_DOMAINS: frozenset[str] = frozenset({"systemd", "disk", "wifi"})
 ALLOWED_MODES: frozenset[str] = frozenset({"enforce", "shadow", "dry_run"})
@@ -135,7 +136,7 @@ def _load_forensic_snapshot(
     inside explicit non-instruction boundaries (`P2-6`).
     """
     base_dir = forensics_dir.expanduser().resolve()
-    filename = _safe_filename(incident_id)
+    filename = safe_filename(incident_id)
     candidate = (base_dir / filename).resolve()
 
     try:

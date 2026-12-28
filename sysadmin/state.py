@@ -1,14 +1,14 @@
 """Atomic persistent state store (`state.json`) for cooldowns, attempts, and escalation halts."""
 from __future__ import annotations
 
-import contextlib
 import json
 import logging
-import os
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+from .shared.atomic_io import write_text_atomic
 
 log = logging.getLogger(__name__)
 
@@ -94,39 +94,17 @@ class StateStore:
         encoded = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
 
         with self._lock:
-            tmp_path = self.path.parent / f".{self.path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
             try:
-                self.path.parent.mkdir(parents=True, exist_ok=True)
-                if os.name != "nt":
-                    fd = os.open(
-                        str(tmp_path),
-                        os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
-                        0o600,
-                    )
-                    try:
-                        with os.fdopen(fd, "w", encoding="utf-8") as f:
-                            f.write(encoded)
-                            f.flush()
-                            os.fsync(f.fileno())
-                    finally:
-                        with contextlib.suppress(OSError):
-                            os.chmod(tmp_path, 0o600)
-                else:
-                    with tmp_path.open("w", encoding="utf-8") as f:
-                        f.write(encoded)
-                        f.flush()
-                        os.fsync(f.fileno())
-
-                os.replace(tmp_path, self.path)
-                if os.name != "nt":
-                    with contextlib.suppress(OSError):
-                        os.chmod(self.path, 0o600)
+                write_text_atomic(
+                    self.path,
+                    encoded,
+                    mode=0o600,
+                    fsync=True,
+                    restrictive_create=True,
+                )
                 return True
             except OSError as e:
                 log.warning("Failed to persist state to %s: %s", self.path, e)
-                with contextlib.suppress(OSError):
-                    if tmp_path.exists():
-                        tmp_path.unlink()
                 return False
 
     def ack(self, target_key: str) -> tuple[bool, str]:
