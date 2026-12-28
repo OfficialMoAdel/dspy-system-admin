@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from ..signatures import ActionDecision, DiagnosisResult
 
 if TYPE_CHECKING:
     from ..audit import AuditLogger
+    from ..clients.notifier import EscalationNotifier
     from ..config_drift import ConfigDriftResult
     from ..escalation import RemediationTracker
     from ..plugins.base import DomainPlugin, IncidentEvent
@@ -107,14 +108,14 @@ class LlmHealthGuard:
         policy_engine: PolicyEngine,
         runtime_config: OrchestratorRuntimeConfig,
         clock: Callable[[], float],
-        send_alert_fn: Callable[..., Any],
+        notifier: EscalationNotifier,
         fallback_diagnoser: FallbackDiagnoser | None = None,
     ) -> None:
         self._audit = audit
         self._policy_engine = policy_engine
         self._config = runtime_config
         self._clock = clock
-        self._send_alert_fn = send_alert_fn
+        self._notifier = notifier
         self._fallback_diagnoser = fallback_diagnoser or FallbackDiagnoser()
         self._consecutive_failures: int = 0
         self._last_alert_ts: float = 0.0
@@ -170,10 +171,9 @@ class LlmHealthGuard:
                     f"[llm_unavailable] {self._consecutive_failures} consecutive LLM failures "
                     f"(latest on {event.domain}:{event.target}): {err_text}"
                 )
-                alert = self._send_alert_fn(
+                alert = self._notifier.send_detailed(
                     iface=event.target,
                     reason=alert_reason,
-                    webhook_url=self._config.webhook_url,
                     dry_run=self._config.dry_run or self._config.shadow,
                     domain="llm",
                 )

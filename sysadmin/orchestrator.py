@@ -11,6 +11,7 @@ from typing import Any
 from .agent import IncidentDiagnoser
 from .audit import AuditLogger
 from .chatops import ChatOpsManager, ChatOpsOutcome, OperatorAction
+from .clients.notifier import EscalationNotifier
 from .config_drift import ConfigDriftGate, ConfigDriftResult
 from .constants import (
     CONFIDENCE_THRESHOLD,
@@ -25,7 +26,7 @@ from .constants import (
     DEFAULT_POST_RESET_SLEEP,
 )
 from .correlation import EventCorrelator, ScheduledCandidate
-from .escalation import RemediationTracker, send_escalation_alert_detailed
+from .escalation import RemediationTracker
 from .executor import SecureExecutor
 from .forensics import ForensicCollector
 from .metrics import PrometheusTextfileExporter
@@ -90,6 +91,7 @@ class MultiDomainOrchestrator:
         metrics_exporter: PrometheusTextfileExporter | None = None,
         clock: Callable[[], float] | None = None,
         runtime_config: OrchestratorRuntimeConfig | None = None,
+        notifier: EscalationNotifier | None = None,
     ):
         cfg = runtime_config or OrchestratorRuntimeConfig(
             interval=max(0.0, float(interval)),
@@ -147,6 +149,10 @@ class MultiDomainOrchestrator:
             )
         )
         self._clock = clock or time.time
+        self.notifier = notifier or EscalationNotifier(
+            webhook_url=cfg.webhook_url,
+            dry_run=cfg.dry_run or cfg.shadow,
+        )
 
         self._state_coordinator = TargetStateCoordinator(
             plugins=self.plugins,
@@ -154,7 +160,7 @@ class MultiDomainOrchestrator:
             correlator=self.correlator,
             runtime_config=cfg,
             clock=self._now,
-            send_alert_fn=self._send_escalation_alert,
+            notifier=self.notifier,
             state_store=self.state_store,
             chatops=self.chatops,
         )
@@ -163,7 +169,7 @@ class MultiDomainOrchestrator:
             policy_engine=self.policy_engine,
             runtime_config=cfg,
             clock=self._now,
-            send_alert_fn=self._send_escalation_alert,
+            notifier=self.notifier,
             fallback_diagnoser=FallbackDiagnoser(),
         )
         self._running = False
@@ -197,11 +203,6 @@ class MultiDomainOrchestrator:
     def _now(self) -> float:
         return float(self._clock())
 
-    @staticmethod
-    def _send_escalation_alert(**kwargs: Any):
-        """Dynamic module-attribute lookup preserving `sysadmin.orchestrator.send_escalation_alert_detailed` patches."""
-        return send_escalation_alert_detailed(**kwargs)
-
     def _get_tracker(self, domain: str, target: str) -> RemediationTracker:
         return self._state_coordinator.get_tracker(domain, target)
 
@@ -224,10 +225,9 @@ class MultiDomainOrchestrator:
         forensic_path: Any | None = None,
         proposed_action: str | None = None,
     ) -> None:
-        alert = send_escalation_alert_detailed(
+        alert = self.notifier.send_detailed(
             iface=event.target,
             reason=esc_reason,
-            webhook_url=self.webhook_url,
             dry_run=self.dry_run or self.shadow,
             domain=event.domain,
         )

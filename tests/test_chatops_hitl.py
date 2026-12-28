@@ -199,7 +199,7 @@ class TestTwoWayTelegramAndOrchestratorHITL:
         )
 
         # 1. Escalation creates ticket, captures forensic excerpt, and dispatches Telegram buttons
-        with patch("sysadmin.orchestrator.send_escalation_alert_detailed") as mock_alert:
+        with patch("sysadmin.clients.notifier.EscalationNotifier.send_detailed") as mock_alert:
             mock_alert.return_value = SimpleNamespace(notified=False, webhook_notified=False, desktop_notified=False)
             orch.run_once()
 
@@ -305,7 +305,7 @@ class TestTwoWayTelegramAndOrchestratorHITL:
             clock=lambda: clock[0],
         )
 
-        with patch("sysadmin.orchestrator.send_escalation_alert_detailed") as mock_alert:
+        with patch("sysadmin.clients.notifier.EscalationNotifier.send_detailed") as mock_alert:
             mock_alert.return_value = SimpleNamespace(notified=True, webhook_notified=True, desktop_notified=False)
             orch.run_once()
 
@@ -370,7 +370,7 @@ class TestTwoWayTelegramAndOrchestratorHITL:
             clock=lambda: clock[0],
         )
 
-        with patch("sysadmin.orchestrator.send_escalation_alert_detailed") as mock_alert:
+        with patch("sysadmin.clients.notifier.EscalationNotifier.send_detailed") as mock_alert:
             mock_alert.return_value = SimpleNamespace(notified=False, webhook_notified=False, desktop_notified=False)
             orch.run_once()
 

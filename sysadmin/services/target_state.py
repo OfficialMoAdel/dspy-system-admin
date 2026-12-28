@@ -23,6 +23,7 @@ from ..state import StateStore, make_target_key, parse_target_key
 if TYPE_CHECKING:
     from ..audit import AuditLogger
     from ..chatops import ChatOpsManager
+    from ..clients.notifier import EscalationNotifier
     from ..correlation import EventCorrelator
     from ..plugins.base import DomainPlugin
 
@@ -70,7 +71,7 @@ class TargetStateCoordinator:
         correlator: EventCorrelator,
         runtime_config: OrchestratorRuntimeConfig,
         clock: Callable[[], float],
-        send_alert_fn: Callable[..., Any],
+        notifier: EscalationNotifier,
         state_store: StateStore | None = None,
         chatops: ChatOpsManager | None = None,
     ) -> None:
@@ -79,7 +80,7 @@ class TargetStateCoordinator:
         self._correlator = correlator
         self._config = runtime_config
         self._clock = clock
-        self._send_alert_fn = send_alert_fn
+        self._notifier = notifier
         self._state_store = state_store
         self._chatops = chatops
         self._trackers: dict[tuple[str, str], RemediationTracker] = {}
@@ -193,10 +194,9 @@ class TargetStateCoordinator:
                     f"{tracker.halt_reason}"
                 )
                 log.warning("%s", reminder_reason)
-                alert = self._send_alert_fn(
+                alert = self._notifier.send_detailed(
                     iface=target,
                     reason=reminder_reason,
-                    webhook_url=self._config.webhook_url,
                     dry_run=self._config.dry_run or self._config.shadow,
                     domain=domain,
                 )

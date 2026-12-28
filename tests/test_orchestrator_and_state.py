@@ -310,7 +310,7 @@ class TestOrchestratorSafetyGatesAndLowConfidenceLoop:
 class TestEscalationAlertAndWebhookValidation:
     def test_nonzero_notify_send_without_webhook_returns_false(self):
         failed_proc = subprocess.CompletedProcess(["notify-send"], 1, stdout=b"", stderr=b"no display")
-        with patch("sysadmin.escalation.subprocess.run", return_value=failed_proc):
+        with patch("sysadmin.clients.notifier.subprocess.run", return_value=failed_proc):
             res = send_escalation_alert_detailed("wlP9s9", "3 failures", webhook_url="", dry_run=False)
             ok = send_escalation_alert("wlP9s9", "3 failures", webhook_url="", dry_run=False)
         assert res.notified is False
@@ -326,7 +326,7 @@ class TestEscalationAlertAndWebhookValidation:
         assert validate_webhook_url(bad_url) is False
         with (
             patch("sysadmin.shared.http.urllib.request.urlopen") as mock_open,
-            patch("sysadmin.escalation.subprocess.run", side_effect=FileNotFoundError),
+            patch("sysadmin.clients.notifier.subprocess.run", side_effect=FileNotFoundError),
         ):
             res = send_escalation_alert_detailed("wlP9s9", "test", webhook_url=bad_url, dry_run=False)
         mock_open.assert_not_called()
@@ -345,7 +345,7 @@ class TestEscalationAlertAndWebhookValidation:
 
         with (
             patch("sysadmin.shared.http.urllib.request.urlopen", return_value=_FakeResp()),
-            patch("sysadmin.escalation.subprocess.run", return_value=SimpleNamespace(returncode=1)),
+            patch("sysadmin.clients.notifier.subprocess.run", return_value=SimpleNamespace(returncode=1)),
         ):
             res = send_escalation_alert_detailed(
                 "nginx.service",
@@ -1120,7 +1120,7 @@ class TestLLMUnavailableResilience:
             clock=lambda: now_box[0],
         )
 
-        with patch("sysadmin.orchestrator.send_escalation_alert_detailed") as mock_alert:
+        with patch("sysadmin.clients.notifier.EscalationNotifier.send_detailed") as mock_alert:
             mock_alert.return_value = SimpleNamespace(notified=True, webhook_notified=True, desktop_notified=False)
             # Failure 1: below threshold (2) -> no llm_unavailable alert yet
             orch.run_once()

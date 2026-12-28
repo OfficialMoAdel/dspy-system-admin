@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import logging
-import subprocess
 import time
 from dataclasses import dataclass
 from typing import Any
 
+from .clients.notifier import AlertResult as AlertResult
+from .clients.notifier import EscalationNotifier
 from .constants import (
     DEFAULT_ESCALATION_COOLDOWN,
     DEFAULT_ESCALATION_WEBHOOK,
@@ -14,7 +15,7 @@ from .constants import (
     DEFAULT_MAX_ESCALATION_ATTEMPTS,
     REMEDIATION_TIERS,
 )
-from .shared.http import http_post_status, validate_http_url
+from .shared.http import validate_http_url
 
 log = logging.getLogger(__name__)
 
@@ -47,13 +48,6 @@ class AttemptRecord:
             recovered=bool(data.get("recovered", False)),
             permission_error=bool(data.get("permission_error", False)),
         )
-
-
-@dataclass
-class AlertResult:
-    notified: bool
-    webhook_notified: bool
-    desktop_notified: bool
 
 
 class RemediationTracker:
@@ -276,55 +270,8 @@ def send_escalation_alert_detailed(
     domain: str = "wifi",
 ) -> AlertResult:
     """Notify administrator via optional http(s) webhook or local desktop notify-send."""
-    title = f"SysAdmin Agent Escalation ({domain}: {iface})"
-    message = f"Automated {domain} recovery halted for {iface}: {reason}"
-
-    if dry_run:
-        log.warning("DRY RUN ESCALATION ALERT: %s - %s", title, message)
-        return AlertResult(notified=True, webhook_notified=bool(webhook_url), desktop_notified=True)
-
-    webhook_notified = False
-    if webhook_url:
-        if not validate_webhook_url(webhook_url):
-            log.warning("Ignoring invalid escalation webhook URL scheme: %s", webhook_url)
-        else:
-            try:
-                status = http_post_status(
-                    webhook_url.strip(),
-                    {
-                        "title": title,
-                        "domain": domain,
-                        "target": iface,
-                        "interface": iface,
-                        "message": message,
-                    },
-                    timeout=5.0,
-                )
-                webhook_notified = 200 <= status < 300
-            except Exception as e:
-                log.warning("Escalation webhook failed: %s", e)
-
-    desktop_notified = False
-    try:
-        proc = subprocess.run(
-            ["notify-send", "-u", "critical", title, message],
-            capture_output=True,
-            timeout=5,
-            check=False,
-        )
-        desktop_notified = proc.returncode == 0
-        if not desktop_notified:
-            log.debug("notify-send exited with rc=%d", proc.returncode)
-    except FileNotFoundError:
-        pass
-    except Exception as e:
-        log.debug("notify-send failed: %s", e)
-
-    return AlertResult(
-        notified=webhook_notified or desktop_notified,
-        webhook_notified=webhook_notified,
-        desktop_notified=desktop_notified,
-    )
+    notifier = EscalationNotifier(webhook_url=webhook_url, dry_run=dry_run)
+    return notifier.send_detailed(iface=iface, reason=reason, domain=domain)
 
 
 def send_escalation_alert(

@@ -194,7 +194,7 @@ class TestCrossDomainCausalPriorityAndHolding:
             clock=lambda: clock[0],
         )
 
-        with patch("sysadmin.orchestrator.send_escalation_alert_detailed") as mock_alert:
+        with patch("sysadmin.clients.notifier.EscalationNotifier.send_detailed") as mock_alert:
             mock_alert.return_value = SimpleNamespace(notified=True, webhook_notified=True, desktop_notified=False)
 
             # Tick 1: disk escalates -> nginx.service is HELD (no collect_context, no restart!)
@@ -272,7 +272,7 @@ class TestCrossDomainCausalPriorityAndHolding:
             dry_run=True,
             clock=lambda: clock[0],
         )
-        with patch("sysadmin.orchestrator.send_escalation_alert_detailed") as mock_alert:
+        with patch("sysadmin.clients.notifier.EscalationNotifier.send_detailed") as mock_alert:
             mock_alert.return_value = SimpleNamespace(notified=True, webhook_notified=True, desktop_notified=False)
             orch1.run_once()
 
@@ -348,7 +348,7 @@ class TestAggregationWindow:
             clock=lambda: clock[0],
         )
 
-        with patch("sysadmin.orchestrator.send_escalation_alert_detailed") as mock_alert:
+        with patch("sysadmin.clients.notifier.EscalationNotifier.send_detailed") as mock_alert:
             mock_alert.return_value = SimpleNamespace(notified=True, webhook_notified=True, desktop_notified=False)
 
             # t=5000: postgresql fails, disk quiet -> buffered inside 12s window

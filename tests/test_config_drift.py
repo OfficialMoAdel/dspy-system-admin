@@ -317,7 +317,7 @@ class TestPolicyAndOrchestratorConfigDriftGate:
 
         with (
             patch.object(exe, "execute_for_target") as mock_exec,
-            patch("sysadmin.orchestrator.send_escalation_alert_detailed") as mock_alert,
+            patch("sysadmin.clients.notifier.EscalationNotifier.send_detailed") as mock_alert,
         ):
             mock_alert.return_value = SimpleNamespace(notified=True, webhook_notified=True, desktop_notified=False)
             orch.run_once()
@@ -404,7 +404,7 @@ class TestPolicyAndOrchestratorConfigDriftGate:
         )
         with (
             patch.object(exe_fb, "execute_for_target") as mock_exec_fb,
-            patch("sysadmin.orchestrator.send_escalation_alert_detailed") as mock_alert_fb,
+            patch("sysadmin.clients.notifier.EscalationNotifier.send_detailed") as mock_alert_fb,
         ):
             mock_alert_fb.return_value = SimpleNamespace(notified=True, webhook_notified=True, desktop_notified=False)
             orch_fb.run_once()
@@ -450,7 +450,7 @@ class TestPolicyAndOrchestratorConfigDriftGate:
         )
         with (
             patch.object(exe, "execute_for_target") as mock_exec,
-            patch("sysadmin.orchestrator.send_escalation_alert_detailed") as mock_alert,
+            patch("sysadmin.clients.notifier.EscalationNotifier.send_detailed") as mock_alert,
         ):
             mock_alert.return_value = SimpleNamespace(notified=True, webhook_notified=True, desktop_notified=False)
             orch.run_once()
@@ -499,7 +499,7 @@ class TestAppConfigAndCliConfigDrift:
         with (
             patch("sysadmin.agent.configure_lm"),
             patch("sysadmin.agent.IncidentDiagnoser", return_value=MagicMock(return_value=diag)),
-            patch("sysadmin.orchestrator.send_escalation_alert_detailed") as mock_alert,
+            patch("sysadmin.clients.notifier.EscalationNotifier.send_detailed") as mock_alert,
             patch.object(
                 sys,
                 "argv",
