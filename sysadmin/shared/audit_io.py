@@ -1,0 +1,121 @@
+"""Dependency-free audit.jsonl record reader and field-parsing primitives (stdlib only)."""
+from __future__ import annotations
+
+import json
+import math
+from collections.abc import Callable, Iterator
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+
+def parse_non_negative_float(raw: Any) -> float | None:
+    """Parse a finite non-negative float, rejecting booleans and invalid values."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val) or val < 0.0:
+        return None
+    return val
+
+
+def parse_iso_ts(raw: str | None) -> datetime | None:
+    """Parse an ISO-8601 timestamp string into a UTC-aware ``datetime``."""
+    if not raw or not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def infer_domain(rec: dict[str, Any], *, metrics: dict[str, Any] | None = None) -> str:
+    """Infer incident domain from an audit record and its metrics."""
+    dom = rec.get("domain")
+    if dom:
+        return str(dom)
+    m = (rec.get("metrics") or {}) if metrics is None else metrics
+    if "unit" in m or "active_state" in m:
+        return "systemd"
+    if "mount" in m or "space_pct" in m:
+        return "disk"
+    return "wifi"
+
+
+def infer_target(
+    rec: dict[str, Any],
+    domain: str,
+    *,
+    metrics: dict[str, Any] | None = None,
+    include_interface: bool = True,
+    systemd_default: str = "unknown",
+) -> str:
+    """Infer target identifier from an audit record and domain metrics."""
+    target = (rec.get("target") or rec.get("interface")) if include_interface else rec.get("target")
+    if target:
+        return str(target)
+    m = (rec.get("metrics") or {}) if metrics is None else metrics
+    if domain == "systemd":
+        return str(m.get("unit", systemd_default))
+    if domain == "disk":
+        return str(m.get("mount", "/"))
+    return str(m.get("interface", "unknown"))
+
+
+def iter_audit_records(
+    path: str | Path,
+    *,
+    on_malformed: Callable[[int, str], None] | None = None,
+) -> Iterator[tuple[int, dict[str, Any]]]:
+    """Yield ``(line_no, record)`` for every valid JSON object line in ``audit.jsonl``.
+
+    ``line_no`` is 1-based physical file line numbering. Both ``JSONDecodeError``
+    and valid non-dict JSON values trigger ``on_malformed(line_no, raw_line)``.
+    """
+    audit_path = Path(path).expanduser()
+    if not audit_path.is_file():
+        return
+    for line_no, raw_line in enumerate(audit_path.read_text(encoding="utf-8").splitlines(), start=1):
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError:
+            if on_malformed is not None:
+                on_malformed(line_no, raw_line)
+            continue
+        if not isinstance(rec, dict):
+            if on_malformed is not None:
+                on_malformed(line_no, raw_line)
+            continue
+        yield line_no, rec
+
+
+def read_audit_records(
+    path: str | Path,
+    *,
+    on_malformed: Callable[[int, str], None] | None = None,
+) -> tuple[list[dict[str, Any]], int]:
+    """Read all valid dict JSONL records from ``path``, returning ``(records, malformed_count)``."""
+    records: list[dict[str, Any]] = []
+    malformed = 0
+
+    def _handle_malformed(line_no: int, raw_line: str) -> None:
+        nonlocal malformed
+        malformed += 1
+        if on_malformed is not None:
+            on_malformed(line_no, raw_line)
+
+    for _line_no, rec in iter_audit_records(path, on_malformed=_handle_malformed):
+        records.append(rec)
+    return records, malformed

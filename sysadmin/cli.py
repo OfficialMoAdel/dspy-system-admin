@@ -319,6 +319,7 @@ def cmd_daemon(args):
 def cmd_status(args):
     """Display active plugins, cooldowns, active escalation halts, and recent incidents."""
     from .audit import DEFAULT_PATH as DEFAULT_AUDIT_PATH
+    from .shared.audit_io import read_audit_records
     from .state import DEFAULT_STATE_PATH, StateStore
 
     cfg = _load_app_config(args)
@@ -358,18 +359,13 @@ def cmd_status(args):
 
     recent_incidents: list[dict] = []
     limit = max(1, int(getattr(args, "limit", 5)))
-    if audit_path.is_file():
-        lines = [ln.strip() for ln in audit_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
-        for raw in reversed(lines):
-            try:
-                rec = json.loads(raw)
-            except json.JSONDecodeError:
-                continue
-            if rec.get("event") in ("decision", "escalation", "shadow_action", "llm_unavailable"):
-                recent_incidents.append(rec)
-                if len(recent_incidents) >= limit:
-                    break
-        recent_incidents.reverse()
+    records, _ = read_audit_records(audit_path)
+    for rec in reversed(records):
+        if rec.get("event") in ("decision", "escalation", "shadow_action", "llm_unavailable"):
+            recent_incidents.append(rec)
+            if len(recent_incidents) >= limit:
+                break
+    recent_incidents.reverse()
 
     summary = {
         "state_path": str(store.path),

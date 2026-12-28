@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from .constants import KNOWN_DISK_ISSUES, KNOWN_SYSTEMD_ISSUES, KNOWN_WIFI_ISSUES
+from .shared.audit_io import infer_domain, infer_target, read_audit_records
 from .signatures import DiagnosisResult
 
 log = logging.getLogger(__name__)
@@ -21,40 +22,11 @@ KNOWN_ISSUES_BY_DOMAIN: dict[str, str] = {
 def load_audit_records(audit_path: str | Path) -> list[dict[str, Any]]:
     """Read valid JSONL entries from an audit log file."""
     path = Path(audit_path).expanduser()
-    if not path.is_file():
-        return []
-    records: list[dict[str, Any]] = []
-    for raw_line in path.read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
-        try:
-            records.append(json.loads(line))
-        except json.JSONDecodeError:
-            log.warning("Skipping malformed JSONL line in %s", path)
+    records, _ = read_audit_records(
+        path,
+        on_malformed=lambda _line_no, _raw: log.warning("Skipping malformed JSONL line in %s", path),
+    )
     return records
-
-
-def _infer_domain(decision_rec: dict[str, Any], metrics: dict[str, Any]) -> str:
-    explicit = decision_rec.get("domain")
-    if explicit:
-        return str(explicit)
-    if "unit" in metrics or "active_state" in metrics:
-        return "systemd"
-    if "mount" in metrics or "space_pct" in metrics:
-        return "disk"
-    return "wifi"
-
-
-def _infer_target(decision_rec: dict[str, Any], domain: str, metrics: dict[str, Any]) -> str:
-    explicit = decision_rec.get("target")
-    if explicit:
-        return str(explicit)
-    if domain == "systemd":
-        return str(metrics.get("unit", "unknown.service"))
-    if domain == "disk":
-        return str(metrics.get("mount", "/"))
-    return str(metrics.get("interface", "unknown"))
 
 
 def _build_incident_record(
@@ -67,8 +39,14 @@ def _build_incident_record(
     resolution_reason: str | None = None,
 ) -> dict[str, Any]:
     metrics = decision_rec.get("metrics") or {}
-    domain = _infer_domain(decision_rec, metrics)
-    target = _infer_target(decision_rec, domain, metrics)
+    domain = infer_domain(decision_rec, metrics=metrics)
+    target = infer_target(
+        decision_rec,
+        domain,
+        metrics=metrics,
+        include_interface=False,
+        systemd_default="unknown.service",
+    )
     recent_logs = decision_rec.get("recent_logs") or (
         "No recent WiFi or NetworkManager errors in system logs."
         if domain == "wifi"

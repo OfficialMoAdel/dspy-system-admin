@@ -10,8 +10,14 @@ from typing import Any
 
 from .forensics import DEFAULT_FORENSICS_DIR
 from .log_collector import wrap_untrusted_logs
-from .report import _infer_domain, _infer_target, _parse_iso_ts, _parse_non_negative_float
 from .shared.atomic_io import safe_filename
+from .shared.audit_io import (
+    infer_domain,
+    infer_target,
+    iter_audit_records,
+    parse_iso_ts,
+    parse_non_negative_float,
+)
 
 ALLOWED_DOMAINS: frozenset[str] = frozenset({"systemd", "disk", "wifi"})
 ALLOWED_MODES: frozenset[str] = frozenset({"enforce", "shadow", "dry_run"})
@@ -207,7 +213,7 @@ def _summarize_timeline_step(rec: dict[str, Any]) -> dict[str, Any]:
         step["action"] = dec.get("action")
         step["confidence"] = dec.get("confidence")
         step["reason"] = rec.get("reason")
-        lat_ms = _parse_non_negative_float(rec.get("llm_latency_ms"))
+        lat_ms = parse_non_negative_float(rec.get("llm_latency_ms"))
         if lat_ms is not None:
             step["llm_latency_ms"] = lat_ms
     elif event == "shadow_action":
@@ -267,8 +273,8 @@ def _build_incident_record(
         key=lambda item: (item[0] is None, item[0] or datetime.min.replace(tzinfo=timezone.utc), item[1]),
     )
     first_rec = ordered[0][2]
-    dom = _infer_domain(first_rec)
-    tgt = _infer_target(first_rec, dom)
+    dom = infer_domain(first_rec)
+    tgt = infer_target(first_rec, dom)
     rec_mode = str(first_rec.get("mode", "enforce"))
     simulated = any(bool(r.get("simulated", False)) for _, _, r in ordered)
 
@@ -324,7 +330,7 @@ def _build_incident_record(
                 "confidence": dec.get("confidence"),
                 "reason": rec.get("reason"),
             }
-            lat_ms = _parse_non_negative_float(rec.get("llm_latency_ms"))
+            lat_ms = parse_non_negative_float(rec.get("llm_latency_ms"))
             if lat_ms is not None and llm_latency_ms is None:
                 llm_latency_ms = lat_ms
 
@@ -422,36 +428,27 @@ def query_incidents(
     malformed_lines = 0
     grouped: dict[str, list[tuple[datetime | None, int, dict[str, Any]]]] = {}
 
-    if path.is_file():
-        for line_no, raw_line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
-            line = raw_line.strip()
-            if not line:
-                continue
-            try:
-                rec = json.loads(line)
-            except json.JSONDecodeError:
-                malformed_lines += 1
-                continue
-            if not isinstance(rec, dict):
-                malformed_lines += 1
-                continue
+    def _count_malformed(_line_no: int, _raw: str) -> None:
+        nonlocal malformed_lines
+        malformed_lines += 1
 
-            ts = _parse_iso_ts(rec.get("ts"))
-            if cutoff is not None and ts is not None and ts < cutoff:
-                continue
+    for line_no, rec in iter_audit_records(path, on_malformed=_count_malformed):
+        ts = parse_iso_ts(rec.get("ts"))
+        if cutoff is not None and ts is not None and ts < cutoff:
+            continue
 
-            rec_mode = str(rec.get("mode", "enforce"))
-            if norm["mode"] and rec_mode != norm["mode"]:
-                continue
-            if not include_simulated and bool(rec.get("simulated", False)):
-                continue
+        rec_mode = str(rec.get("mode", "enforce"))
+        if norm["mode"] and rec_mode != norm["mode"]:
+            continue
+        if not include_simulated and bool(rec.get("simulated", False)):
+            continue
 
-            raw_inc = rec.get("incident_id")
-            inc_key = str(raw_inc).strip() if raw_inc else f"legacy-{line_no}"
-            if norm["incident_id"] and inc_key != norm["incident_id"]:
-                continue
+        raw_inc = rec.get("incident_id")
+        inc_key = str(raw_inc).strip() if raw_inc else f"legacy-{line_no}"
+        if norm["incident_id"] and inc_key != norm["incident_id"]:
+            continue
 
-            grouped.setdefault(inc_key, []).append((ts, line_no, rec))
+        grouped.setdefault(inc_key, []).append((ts, line_no, rec))
 
     matched: list[dict[str, Any]] = []
     for inc_key, recs in grouped.items():

@@ -1,7 +1,6 @@
 """Shadow-mode and production audit log accuracy/activity summarizer (`sysadmin report`)."""
 from __future__ import annotations
 
-import json
 import logging
 import math
 from collections import Counter
@@ -9,6 +8,14 @@ from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+
+from .shared.audit_io import (
+    infer_domain,
+    infer_target,
+    parse_iso_ts,
+    parse_non_negative_float,
+    read_audit_records,
+)
 
 log = logging.getLogger(__name__)
 
@@ -52,57 +59,6 @@ def _safe_rate(numerator: int, denominator: int) -> float | None:
     if denominator <= 0:
         return None
     return round(numerator / denominator, 4)
-
-
-def _parse_non_negative_float(raw: Any) -> float | None:
-    if raw is None or isinstance(raw, bool):
-        return None
-    try:
-        val = float(raw)
-    except (TypeError, ValueError):
-        return None
-    if not math.isfinite(val) or val < 0.0:
-        return None
-    return val
-
-
-def _parse_iso_ts(raw: str | None) -> datetime | None:
-    if not raw or not isinstance(raw, str):
-        return None
-    text = raw.strip()
-    if text.endswith("Z"):
-        text = text[:-1] + "+00:00"
-    try:
-        dt = datetime.fromisoformat(text)
-    except ValueError:
-        return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
-
-
-def _infer_domain(rec: dict[str, Any]) -> str:
-    dom = rec.get("domain")
-    if dom:
-        return str(dom)
-    metrics = rec.get("metrics") or {}
-    if "unit" in metrics or "active_state" in metrics:
-        return "systemd"
-    if "mount" in metrics or "space_pct" in metrics:
-        return "disk"
-    return "wifi"
-
-
-def _infer_target(rec: dict[str, Any], domain: str) -> str:
-    target = rec.get("target") or rec.get("interface")
-    if target:
-        return str(target)
-    metrics = rec.get("metrics") or {}
-    if domain == "systemd":
-        return str(metrics.get("unit", "unknown"))
-    if domain == "disk":
-        return str(metrics.get("mount", "/"))
-    return str(metrics.get("interface", "unknown"))
 
 
 def generate_report(
@@ -168,119 +124,107 @@ def generate_report(
             target_action_counts[key] = [0, 0]
         return by_target[key]
 
-    if path.is_file():
-        for raw_line in path.read_text(encoding="utf-8").splitlines():
-            line = raw_line.strip()
-            if not line:
-                continue
-            try:
-                rec = json.loads(line)
-            except json.JSONDecodeError:
-                malformed_lines += 1
-                continue
-            if not isinstance(rec, dict):
-                malformed_lines += 1
-                continue
+    records, malformed_lines = read_audit_records(path)
+    for rec in records:
+        ts = parse_iso_ts(rec.get("ts"))
+        if cutoff is not None and ts is not None and ts < cutoff:
+            continue
 
-            ts = _parse_iso_ts(rec.get("ts"))
-            if cutoff is not None and ts is not None and ts < cutoff:
-                continue
+        rec_mode = str(rec.get("mode", "enforce"))
+        if mode and rec_mode != mode:
+            continue
+        if not include_simulated and bool(rec.get("simulated", False)):
+            continue
 
-            rec_mode = str(rec.get("mode", "enforce"))
-            if mode and rec_mode != mode:
-                continue
-            if not include_simulated and bool(rec.get("simulated", False)):
-                continue
+        dom = infer_domain(rec)
+        if domain and dom != domain:
+            continue
 
-            dom = _infer_domain(rec)
-            if domain and dom != domain:
-                continue
+        tgt = infer_target(rec, dom)
+        target_key = f"{dom}:{tgt}"
+        inc_id_raw = rec.get("incident_id")
+        inc_id = str(inc_id_raw).strip() if inc_id_raw else ""
 
-            tgt = _infer_target(rec, dom)
-            target_key = f"{dom}:{tgt}"
-            inc_id_raw = rec.get("incident_id")
-            inc_id = str(inc_id_raw).strip() if inc_id_raw else ""
+        total_records += 1
+        by_mode[rec_mode] += 1
+        event = rec.get("event")
 
-            total_records += 1
-            by_mode[rec_mode] += 1
-            event = rec.get("event")
+        if event == "decision":
+            decisions_total += 1
+            bucket = _target_bucket(dom, tgt)
+            bucket["decisions"] += 1
+            diag = rec.get("diag") or {}
+            if diag.get("issue_detected"):
+                issues_detected += 1
+                bucket["issues_detected"] += 1
+                itype = str(diag.get("issue_type", "unknown"))
+                by_issue_type[itype] += 1
+            else:
+                healthy_diagnoses += 1
 
-            if event == "decision":
-                decisions_total += 1
-                bucket = _target_bucket(dom, tgt)
-                bucket["decisions"] += 1
-                diag = rec.get("diag") or {}
-                if diag.get("issue_detected"):
-                    issues_detected += 1
-                    bucket["issues_detected"] += 1
-                    itype = str(diag.get("issue_type", "unknown"))
-                    by_issue_type[itype] += 1
-                else:
-                    healthy_diagnoses += 1
+            if inc_id and ts is not None:
+                prev = incident_decision_ts.get(inc_id)
+                if prev is None or ts < prev[0]:
+                    incident_decision_ts[inc_id] = (ts, target_key)
 
+            lat_ms = parse_non_negative_float(rec.get("llm_latency_ms"))
+            if lat_ms is not None:
+                llm_latencies_ms.append(lat_ms)
+                target_latencies_ms[target_key].append(lat_ms)
+
+        elif event == "shadow_action":
+            action = str(rec.get("would_execute") or rec.get("action") or "none")
+            shadow_actions[action] += 1
+            bucket = _target_bucket(dom, tgt)
+            bucket["shadow_actions"][action] = bucket["shadow_actions"].get(action, 0) + 1
+
+        elif event == "action":
+            action = str(rec.get("action", "unknown"))
+            executed_actions[action] += 1
+            bucket = _target_bucket(dom, tgt)
+            if rec.get("success"):
+                executed_succeeded += 1
+                target_action_counts[target_key][0] += 1
+            else:
+                executed_failed += 1
+                target_action_counts[target_key][1] += 1
+            bucket["executed_actions"][action] = bucket["executed_actions"].get(action, 0) + 1
+
+        elif event == "verification":
+            bucket = _target_bucket(dom, tgt)
+            if rec.get("recovered"):
+                verifications_recovered += 1
+                bucket["recovered"] += 1
                 if inc_id and ts is not None:
-                    prev = incident_decision_ts.get(inc_id)
-                    if prev is None or ts < prev[0]:
-                        incident_decision_ts[inc_id] = (ts, target_key)
+                    prev_rec_ts = incident_recovered_ts.get(inc_id)
+                    if prev_rec_ts is None or ts < prev_rec_ts:
+                        incident_recovered_ts[inc_id] = ts
+            else:
+                verifications_unrecovered += 1
+                bucket["unrecovered"] += 1
 
-                lat_ms = _parse_non_negative_float(rec.get("llm_latency_ms"))
-                if lat_ms is not None:
-                    llm_latencies_ms.append(lat_ms)
-                    target_latencies_ms[target_key].append(lat_ms)
+        elif event == "escalation":
+            escalations += 1
+            bucket = _target_bucket(dom, tgt)
+            bucket["escalations"] += 1
 
-            elif event == "shadow_action":
-                action = str(rec.get("would_execute") or rec.get("action") or "none")
-                shadow_actions[action] += 1
-                bucket = _target_bucket(dom, tgt)
-                bucket["shadow_actions"][action] = bucket["shadow_actions"].get(action, 0) + 1
+        elif event == "llm_unavailable":
+            llm_unavailable += 1
 
-            elif event == "action":
-                action = str(rec.get("action", "unknown"))
-                executed_actions[action] += 1
-                bucket = _target_bucket(dom, tgt)
-                if rec.get("success"):
-                    executed_succeeded += 1
-                    target_action_counts[target_key][0] += 1
-                else:
-                    executed_failed += 1
-                    target_action_counts[target_key][1] += 1
-                bucket["executed_actions"][action] = bucket["executed_actions"].get(action, 0) + 1
+        elif event == "forensic_snapshot":
+            forensic_snapshots += 1
 
-            elif event == "verification":
-                bucket = _target_bucket(dom, tgt)
-                if rec.get("recovered"):
-                    verifications_recovered += 1
-                    bucket["recovered"] += 1
-                    if inc_id and ts is not None:
-                        prev_rec_ts = incident_recovered_ts.get(inc_id)
-                        if prev_rec_ts is None or ts < prev_rec_ts:
-                            incident_recovered_ts[inc_id] = ts
-                else:
-                    verifications_unrecovered += 1
-                    bucket["unrecovered"] += 1
+        elif event == "config_drift":
+            config_drifts += 1
 
-            elif event == "escalation":
-                escalations += 1
-                bucket = _target_bucket(dom, tgt)
-                bucket["escalations"] += 1
+        elif event == "correlated_hold":
+            correlated_holds += 1
 
-            elif event == "llm_unavailable":
-                llm_unavailable += 1
+        elif event == "human_resolution":
+            human_resolutions += 1
 
-            elif event == "forensic_snapshot":
-                forensic_snapshots += 1
-
-            elif event == "config_drift":
-                config_drifts += 1
-
-            elif event == "correlated_hold":
-                correlated_holds += 1
-
-            elif event == "human_resolution":
-                human_resolutions += 1
-
-            elif event == "error":
-                errors += 1
+        elif event == "error":
+            errors += 1
 
     # Correlate MTTR samples per incident_id (first decision -> first recovered verification)
     overall_mttr_sec: list[float] = []
