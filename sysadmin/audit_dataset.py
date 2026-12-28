@@ -6,17 +6,11 @@ import logging
 from pathlib import Path
 from typing import Any
 
-from .constants import KNOWN_DISK_ISSUES, KNOWN_SYSTEMD_ISSUES, KNOWN_WIFI_ISSUES
+from .constants import KNOWN_ISSUES_BY_DOMAIN, KNOWN_WIFI_ISSUES
 from .shared.audit_io import infer_domain, infer_target, read_audit_records
 from .signatures import DiagnosisResult
 
 log = logging.getLogger(__name__)
-
-KNOWN_ISSUES_BY_DOMAIN: dict[str, str] = {
-    "wifi": KNOWN_WIFI_ISSUES,
-    "systemd": KNOWN_SYSTEMD_ISSUES,
-    "disk": KNOWN_DISK_ISSUES,
-}
 
 
 def load_audit_records(audit_path: str | Path) -> list[dict[str, Any]]:

@@ -2,16 +2,17 @@
 from __future__ import annotations
 
 import os
-import re
 import shutil
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
-_SAFE_USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
-_SAFE_IFACE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,15}$")
-_SAFE_DRIVER_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
-_SAFE_SERVICE_RE = re.compile(r"^[A-Za-z0-9@_.:-]+\.service$")
+from .shared.validation import (
+    SAFE_DRIVER_RE,
+    SAFE_IFACE_RE,
+    SAFE_SERVICE_RE,
+    SAFE_USER_RE,
+)
 
 
 @dataclass(frozen=True)
@@ -191,7 +192,7 @@ def generate_sudoers(
 ) -> str:
     """Generate a least-privilege sudoers file with distro-accurate absolute binary paths."""
     clean_user = user.strip()
-    if not clean_user or not _SAFE_USER_RE.match(clean_user):
+    if not clean_user or not SAFE_USER_RE.match(clean_user):
         raise ValueError(
             f"Invalid sudoers user '{user}': must match ^[a-z_][a-z0-9_-]{{0,31}}$ with no spaces or metacharacters."
         )
@@ -203,11 +204,11 @@ def generate_sudoers(
     clean_iface = iface.strip()
     clean_driver = wifi_driver.strip()
     if "wifi" in domain_set:
-        if not clean_iface or not _SAFE_IFACE_RE.match(clean_iface):
+        if not clean_iface or not SAFE_IFACE_RE.match(clean_iface):
             raise ValueError(
                 f"Invalid WiFi interface '{iface}': must match ^[A-Za-z0-9_.:-]{{1,15}}$."
             )
-        if not clean_driver or not _SAFE_DRIVER_RE.match(clean_driver):
+        if not clean_driver or not SAFE_DRIVER_RE.match(clean_driver):
             raise ValueError(
                 f"Invalid WiFi kernel driver '{wifi_driver}': must match ^[A-Za-z0-9_-]{{1,64}}$."
             )
@@ -217,7 +218,7 @@ def generate_sudoers(
     if "systemd" in domain_set:
         for svc in raw_services:
             unit = svc if svc.endswith(".service") else f"{svc}.service"
-            if not _SAFE_SERVICE_RE.match(unit):
+            if not SAFE_SERVICE_RE.match(unit):
                 raise ValueError(
                     f"Invalid systemd service '{svc}': wildcards, spaces, and shell/sudoers metacharacters are forbidden."
                 )

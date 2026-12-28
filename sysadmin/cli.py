@@ -17,12 +17,11 @@ from .constants import (
     ALLOWED_ACTIONS,
     DEFAULT_GATEWAY,
     DEFAULT_INTERFACE,
+    VALID_DOMAINS,
 )
+from .distro import PACKAGE_MANAGERS
 
 log = logging.getLogger(__name__)
-
-
-VALID_DOMAINS = ("systemd", "disk", "wifi")
 
 
 def _install_signal_handlers(stop_fn: Callable[[], None]) -> dict[int, object]:
@@ -115,8 +114,9 @@ def cmd_daemon(args):
     from .forensics import DEFAULT_FORENSICS_DIR, ForensicCollector
     from .metrics import PrometheusTextfileExporter
     from .orchestrator import MultiDomainOrchestrator
-    from .plugins import DiskPlugin, SystemdPlugin, WiFiPlugin, normalize_unit_name
+    from .plugins import DiskPlugin, SystemdPlugin, WiFiPlugin
     from .policy import PolicyEngine
+    from .shared.units import normalize_unit_name
     from .state import DEFAULT_STATE_PATH, StateStore
 
     cfg = _load_app_config(args)
@@ -630,7 +630,7 @@ def cmd_doctor(args):
 def cmd_action(args):
     from .audit import AuditLogger
     from .executor import SecureExecutor
-    from .plugins import normalize_unit_name
+    from .shared.units import normalize_unit_name
 
     cfg = _load_app_config(args)
     spec = ALLOWED_ACTIONS[args.name]
@@ -678,7 +678,7 @@ def cmd_list_actions(args):
 
 def cmd_generate_sudoers(args):
     from .distro import generate_sudoers
-    from .plugins import normalize_unit_name
+    from .shared.units import normalize_unit_name
 
     cfg = _load_app_config(args)
     domains = cfg.domains if getattr(args, "domains", None) is not None else ["systemd", "disk"]
@@ -820,7 +820,7 @@ def main():
     p.add_argument("--inode-threshold", type=float, default=None)
     p.add_argument(
         "--pkg-manager",
-        choices=["apt", "dnf", "yum", "zypper", "pacman"],
+        choices=list(PACKAGE_MANAGERS.keys()),
         default=None,
         help="Override distro package manager (auto-detected by default)",
     )
@@ -986,7 +986,7 @@ def main():
     p.add_argument("--env-file", default=None)
     p.add_argument("--domains", default=None)
     p.add_argument("--allowed-services", default=None)
-    p.add_argument("--pkg-manager", choices=["apt", "dnf", "yum", "zypper", "pacman"], default=None)
+    p.add_argument("--pkg-manager", choices=list(PACKAGE_MANAGERS.keys()), default=None)
     p.add_argument("--user", default=None, help="Linux service user to check (defaults to current user)")
     p.add_argument("--json", action="store_true", help="Emit JSON output")
     p.set_defaults(func=cmd_doctor)
@@ -1001,7 +1001,7 @@ def main():
     p.add_argument("--allowed-services", default=None)
     p.add_argument(
         "--pkg-manager",
-        choices=["apt", "dnf", "yum", "zypper", "pacman"],
+        choices=list(PACKAGE_MANAGERS.keys()),
         default=None,
     )
     p.add_argument("--env-file", default=None)
@@ -1025,7 +1025,7 @@ def main():
     p.add_argument("--domains", default="systemd,disk", help="Comma-separated domains to include (default: systemd,disk)")
     p.add_argument(
         "--pkg-manager",
-        choices=["apt", "dnf", "yum", "zypper", "pacman"],
+        choices=list(PACKAGE_MANAGERS.keys()),
         default=None,
         help="Override distro package manager (auto-detected by default)",
     )

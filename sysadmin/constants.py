@@ -5,6 +5,8 @@ import os
 from pathlib import Path
 
 from .distro import detect_package_manager, get_pkg_clean_command, resolve_binary
+from .log_collector import DEFAULT_LOG_LINES as DEFAULT_LOG_LINES
+from .log_collector import DEFAULT_MAX_LOG_CHARS as DEFAULT_MAX_LOG_CHARS
 
 
 def parse_env_file(env_path: str | Path | None = None) -> tuple[Path | None, dict[str, str]]:
@@ -82,8 +84,6 @@ DEFAULT_TX_RX_RATIO = 10.0
 CONFIDENCE_THRESHOLD = 0.7
 
 # Log collection & tiered escalation defaults
-DEFAULT_LOG_LINES = 25
-DEFAULT_MAX_LOG_CHARS = 2000
 DEFAULT_ESCALATION_WINDOW = 1800.0
 DEFAULT_MAX_ESCALATION_ATTEMPTS = 3
 DEFAULT_ESCALATION_COOLDOWN = 1800.0
@@ -92,6 +92,7 @@ DEFAULT_LLM_FAILURE_THRESHOLD = 3
 DEFAULT_LLM_ALERT_COOLDOWN = 900.0
 
 # Server-first default domains (v2.0.0); wifi is explicit opt-in via --domains wifi
+VALID_DOMAINS: tuple[str, ...] = ("systemd", "disk", "wifi")
 DEFAULT_DOMAINS = ["systemd", "disk"]
 
 # Systemd (hybrid: monitor all, auto-remediate whitelist only) & Disk plugin defaults
@@ -245,6 +246,12 @@ KNOWN_DISK_ISSUES = """Linux disk space & inode issues and safe bounded remediat
 3. disk_inode_exhaustion (critical): inode_pct >= threshold (e.g. millions of tiny files in spool/tmp). Choose escalate for safe human inspection.
 4. disk_data_growth (critical): Disk usage is driven by databases (/var/lib/postgresql, /var/lib/docker) or user data. NEVER delete data; choose escalate immediately.
 """
+
+KNOWN_ISSUES_BY_DOMAIN: dict[str, str] = {
+    "wifi": KNOWN_WIFI_ISSUES,
+    "systemd": KNOWN_SYSTEMD_ISSUES,
+    "disk": KNOWN_DISK_ISSUES,
+}
 
 
 def get_allowed_interfaces() -> set[str]:

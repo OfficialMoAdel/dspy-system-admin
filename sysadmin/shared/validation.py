@@ -1,0 +1,9 @@
+"""Dependency-free security allowlist regexes for system targets (stdlib only)."""
+from __future__ import annotations
+
+import re
+
+SAFE_USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+SAFE_IFACE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,15}$")
+SAFE_DRIVER_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+SAFE_SERVICE_RE = re.compile(r"^[A-Za-z0-9@_.:-]+\.service$")

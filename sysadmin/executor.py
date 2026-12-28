@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import logging
-import re
 import shlex
 import subprocess
 import time
@@ -12,12 +11,9 @@ from dataclasses import dataclass
 from .audit import AuditLogger
 from .constants import ALLOWED_ACTIONS, CMD_STEP_DELAY, DEFAULT_WIFI_DRIVER
 from .distro import get_pkg_clean_command, resolve_binary
+from .shared.validation import SAFE_DRIVER_RE, SAFE_IFACE_RE, SAFE_SERVICE_RE
 
 log = logging.getLogger(__name__)
-
-_SAFE_SERVICE_RE = re.compile(r"^[A-Za-z0-9@_.:-]+\.service$")
-_SAFE_IFACE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,15}$")
-_SAFE_DRIVER_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 _SUDO_PERMISSION_MARKERS = (
     "a password is required",
@@ -76,7 +72,7 @@ class SecureExecutor:
             else None
         )
         clean_driver = (wifi_driver or DEFAULT_WIFI_DRIVER).strip()
-        if not _SAFE_DRIVER_RE.match(clean_driver):
+        if not SAFE_DRIVER_RE.match(clean_driver):
             raise ValueError(f"Invalid wifi_driver '{wifi_driver}'")
         self.wifi_driver = clean_driver
         self.pkg_manager = pkg_manager
@@ -87,7 +83,7 @@ class SecureExecutor:
     def _validate_target(self, action: str, spec: dict, target: str) -> tuple[str, bool]:
         param_key = spec.get("param_key", "iface")
         if param_key == "iface":
-            if not _SAFE_IFACE_RE.match(target):
+            if not SAFE_IFACE_RE.match(target):
                 return param_key, False
             allowed = (
                 self.allowed_interfaces
@@ -97,7 +93,7 @@ class SecureExecutor:
             return param_key, target in allowed
 
         if param_key == "service":
-            if not _SAFE_SERVICE_RE.match(target):
+            if not SAFE_SERVICE_RE.match(target):
                 return param_key, False
             allowed = (
                 self.allowed_services

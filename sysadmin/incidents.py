@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from .constants import VALID_DOMAINS
 from .forensics import DEFAULT_FORENSICS_DIR
 from .log_collector import wrap_untrusted_logs
 from .shared.atomic_io import safe_filename
@@ -19,7 +20,7 @@ from .shared.audit_io import (
     parse_non_negative_float,
 )
 
-ALLOWED_DOMAINS: frozenset[str] = frozenset({"systemd", "disk", "wifi"})
+ALLOWED_DOMAINS: frozenset[str] = frozenset(VALID_DOMAINS)
 ALLOWED_MODES: frozenset[str] = frozenset({"enforce", "shadow", "dry_run"})
 ALLOWED_EVENTS: frozenset[str] = frozenset(
     {

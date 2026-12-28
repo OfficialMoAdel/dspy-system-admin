@@ -1,7 +1,8 @@
 """Modular domain plugins for DSPy System Admin Agent."""
+from ..shared.units import normalize_unit_name
 from .base import DomainPlugin, IncidentEvent, PluginVerification
 from .disk_plugin import DiskPlugin
-from .systemd_plugin import SystemdPlugin, normalize_unit_name
+from .systemd_plugin import SystemdPlugin
 from .wifi_plugin import WiFiPlugin
 
 __all__ = [
