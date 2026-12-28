@@ -7,12 +7,12 @@ from typing import TYPE_CHECKING
 from ..signatures import ActionDecision, DiagnosisResult
 
 if TYPE_CHECKING:
-    from ..audit import AuditLogger
     from ..clients.notifier import EscalationNotifier
     from ..config_drift import ConfigDriftResult
     from ..escalation import RemediationTracker
     from ..plugins.base import DomainPlugin, IncidentEvent
     from ..policy import PolicyEngine
+    from ..storage.audit import AuditLogger
     from .target_state import OrchestratorRuntimeConfig
 
 CONFIG_ERROR_HINTS: tuple[str, ...] = (

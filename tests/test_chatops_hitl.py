@@ -12,7 +12,6 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from sysadmin import cli
-from sysadmin.audit import AuditLogger
 from sysadmin.audit_dataset import audit_to_dspy_examples, extract_verified_incidents
 from sysadmin.chatops import (
     ChatOpsManager,
@@ -24,13 +23,14 @@ from sysadmin.chatops import (
 )
 from sysadmin.config import AppConfig
 from sysadmin.executor import SecureExecutor
-from sysadmin.forensics import ForensicCollector
 from sysadmin.incidents import query_incidents
 from sysadmin.orchestrator import MultiDomainOrchestrator
 from sysadmin.plugins.base import DomainPlugin, IncidentEvent, PluginVerification
 from sysadmin.report import format_report, generate_report
 from sysadmin.signatures import DiagnosisResult
-from sysadmin.state import StateStore
+from sysadmin.storage.audit import AuditLogger
+from sysadmin.storage.forensics import ForensicCollector
+from sysadmin.storage.state import StateStore
 
 
 class _StubServicePlugin(DomainPlugin):

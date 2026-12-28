@@ -10,7 +10,6 @@ import pytest
 from pydantic import ValidationError
 
 from sysadmin import cli
-from sysadmin.audit import AuditLogger
 from sysadmin.constants import get_automated_actions
 from sysadmin.distro import (
     detect_package_manager,
@@ -26,6 +25,7 @@ from sysadmin.plugins.base import DomainPlugin, IncidentEvent, PluginVerificatio
 from sysadmin.plugins.disk_plugin import DiskPlugin
 from sysadmin.plugins.wifi_plugin import WiFiPlugin
 from sysadmin.signatures import ActionDecision, DiagnosisResult
+from sysadmin.storage.audit import AuditLogger
 
 
 @pytest.fixture

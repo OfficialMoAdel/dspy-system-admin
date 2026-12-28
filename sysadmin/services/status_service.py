@@ -6,9 +6,9 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from ..audit import DEFAULT_PATH as DEFAULT_AUDIT_PATH
 from ..shared.audit_io import read_audit_records
-from ..state import DEFAULT_STATE_PATH, StateStore
+from ..storage.audit import DEFAULT_PATH as DEFAULT_AUDIT_PATH
+from ..storage.state import DEFAULT_STATE_PATH, StateStore
 
 _RECENT_INCIDENT_EVENTS = ("decision", "escalation", "shadow_action", "llm_unavailable")
 

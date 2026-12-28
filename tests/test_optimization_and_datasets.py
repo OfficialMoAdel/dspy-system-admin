@@ -12,7 +12,6 @@ import pytest
 
 from sysadmin import cli
 from sysadmin import optimize as opt_mod
-from sysadmin.audit import AuditLogger
 from sysadmin.audit_dataset import (
     audit_to_dspy_examples,
     export_audit_dataset,
@@ -34,6 +33,7 @@ from sysadmin.optimize import (
     run_optimization,
 )
 from sysadmin.signatures import ActionDecision, DiagnosisResult
+from sysadmin.storage.audit import AuditLogger
 from sysadmin.teacher_export import collect_teacher_traces, export_teacher_traces
 from sysadmin.watchdog import ping as watchdog_ping
 from sysadmin.watchdog import reset_wifi as watchdog_reset_wifi

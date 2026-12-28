@@ -18,14 +18,14 @@ from ..constants import (
     DEFAULT_POST_RESET_SLEEP,
 )
 from ..escalation import RemediationTracker
-from ..state import StateStore, make_target_key, parse_target_key
+from ..storage.state import StateStore, make_target_key, parse_target_key
 
 if TYPE_CHECKING:
-    from ..audit import AuditLogger
     from ..chatops import ChatOpsManager
     from ..clients.notifier import EscalationNotifier
     from ..correlation import EventCorrelator
     from ..plugins.base import DomainPlugin
+    from ..storage.audit import AuditLogger
 
 log = logging.getLogger(__name__)
 

@@ -8,7 +8,6 @@ import time
 from collections.abc import Iterable
 from dataclasses import dataclass
 
-from .audit import AuditLogger
 from .constants import (
     CMD_STEP_DELAY,
     DEFAULT_WIFI_DRIVER,
@@ -18,6 +17,7 @@ from .constants import (
 )
 from .distro import resolve_binary
 from .shared.validation import SAFE_DRIVER_RE, SAFE_IFACE_RE, SAFE_SERVICE_RE
+from .storage.audit import AuditLogger
 
 log = logging.getLogger(__name__)
 

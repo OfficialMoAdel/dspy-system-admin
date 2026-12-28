@@ -15,7 +15,6 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from sysadmin import cli
-from sysadmin.audit import AuditLogger
 from sysadmin.audit_dataset import audit_to_dspy_examples, extract_verified_incidents
 from sysadmin.escalation import (
     RemediationTracker,
@@ -24,13 +23,14 @@ from sysadmin.escalation import (
     validate_webhook_url,
 )
 from sysadmin.executor import SecureExecutor
-from sysadmin.forensics import ForensicCollector
 from sysadmin.orchestrator import MultiDomainOrchestrator
 from sysadmin.plugins import DiskPlugin, SystemdPlugin
 from sysadmin.plugins.base import DomainPlugin, HealthCandidate, IncidentEvent, PluginVerification
 from sysadmin.report import format_report, generate_report
 from sysadmin.signatures import ActionDecision, DiagnosisResult
-from sysadmin.state import StateStore, parse_target_key
+from sysadmin.storage.audit import AuditLogger
+from sysadmin.storage.forensics import ForensicCollector
+from sysadmin.storage.state import StateStore, parse_target_key
 
 
 class TestRemediationTracker:
@@ -166,10 +166,10 @@ class TestAuditLoggerHardening:
         def fake_chmod(path, mode):
             chmod_calls.append((str(path), mode))
 
-        monkeypatch.setattr("sysadmin.audit.os.name", "posix")
-        monkeypatch.setattr("sysadmin.audit.os.open", fake_os_open)
-        monkeypatch.setattr("sysadmin.audit.os.fdopen", fake_os_fdopen)
-        monkeypatch.setattr("sysadmin.audit.os.chmod", fake_chmod)
+        monkeypatch.setattr("sysadmin.storage.audit.os.name", "posix")
+        monkeypatch.setattr("sysadmin.storage.audit.os.open", fake_os_open)
+        monkeypatch.setattr("sysadmin.storage.audit.os.fdopen", fake_os_fdopen)
+        monkeypatch.setattr("sysadmin.storage.audit.os.chmod", fake_chmod)
 
         assert audit._write({"event": "perm_check"}) is True
         assert open_calls and open_calls[0][2] == 0o600

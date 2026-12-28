@@ -9,7 +9,6 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from sysadmin import cli
-from sysadmin.audit import AuditLogger
 from sysadmin.config import AppConfig
 from sysadmin.config_drift import (
     ChangedConfigFile,
@@ -24,6 +23,7 @@ from sysadmin.plugins.base import DomainPlugin, IncidentEvent, PluginVerificatio
 from sysadmin.policy import PolicyEngine
 from sysadmin.report import format_report, generate_report
 from sysadmin.signatures import ActionDecision, DiagnosisResult
+from sysadmin.storage.audit import AuditLogger
 
 
 def _set_mtime(path: Path, epoch_sec: float) -> None:

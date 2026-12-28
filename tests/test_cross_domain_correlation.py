@@ -8,7 +8,6 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from sysadmin import cli
-from sysadmin.audit import AuditLogger
 from sysadmin.config import AppConfig
 from sysadmin.correlation import DEFAULT_CORRELATION_WINDOW, EventCorrelator
 from sysadmin.executor import SecureExecutor
@@ -17,7 +16,8 @@ from sysadmin.orchestrator import MultiDomainOrchestrator
 from sysadmin.plugins.base import DomainPlugin, HealthCandidate, IncidentEvent, PluginVerification
 from sysadmin.report import format_report, generate_report
 from sysadmin.signatures import DiagnosisResult
-from sysadmin.state import StateStore
+from sysadmin.storage.audit import AuditLogger
+from sysadmin.storage.state import StateStore
 
 
 class _ControllablePlugin(DomainPlugin):

@@ -12,7 +12,7 @@ from typing import Any
 from . import __version__
 from .report import generate_report
 from .shared.atomic_io import write_text_atomic
-from .state import StateStore
+from .storage.state import StateStore
 
 log = logging.getLogger(__name__)
 

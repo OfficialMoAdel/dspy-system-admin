@@ -9,11 +9,11 @@ from typing import TYPE_CHECKING, Any
 from ..chatops import ChatOpsManager, ChatOpsOutcome, ChatOpsTicket, OperatorAction
 
 if TYPE_CHECKING:
-    from ..audit import AuditLogger
     from ..correlation import EventCorrelator
     from ..executor import SecureExecutor
     from ..plugins.base import DomainPlugin, IncidentEvent
     from ..signatures import DiagnosisResult
+    from ..storage.audit import AuditLogger
     from .target_state import OrchestratorRuntimeConfig, TargetStateCoordinator
 
 log = logging.getLogger(__name__)

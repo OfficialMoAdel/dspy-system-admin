@@ -9,7 +9,6 @@ from pydantic import ValidationError
 
 from sysadmin import optimize as opt_mod
 from sysadmin.agent import IncidentDiagnoser, SysAdminAgent, configure_lm
-from sysadmin.audit import AuditLogger
 from sysadmin.escalation import AttemptRecord
 from sysadmin.executor import SecureExecutor
 from sysadmin.log_collector import (
@@ -20,6 +19,7 @@ from sysadmin.log_collector import (
 )
 from sysadmin.policy import PolicyEngine
 from sysadmin.signatures import ActionDecision, DiagnosisResult
+from sysadmin.storage.audit import AuditLogger
 
 
 class TestActionDecision:

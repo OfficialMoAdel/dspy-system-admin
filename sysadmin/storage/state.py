@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .shared.atomic_io import write_text_atomic
+from ..shared.atomic_io import write_text_atomic
 
 log = logging.getLogger(__name__)
 

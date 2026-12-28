@@ -176,7 +176,7 @@ def cmd_status(args):
 
 def cmd_ack(args):
     """Acknowledge and clear an active escalation halt (`<domain>:<target>` or `all`)."""
-    from .state import DEFAULT_STATE_PATH, StateStore
+    from .storage.state import DEFAULT_STATE_PATH, StateStore
 
     cfg = _load_app_config(args)
     store = StateStore(cfg.state_path or DEFAULT_STATE_PATH)
@@ -221,8 +221,8 @@ def cmd_resolve(args):
 
 def cmd_report(args):
     """Summarize decisions, shadow would-have-executed actions, and escalations from audit.jsonl."""
-    from .audit import DEFAULT_PATH as DEFAULT_AUDIT_PATH
     from .report import format_report, generate_report
+    from .storage.audit import DEFAULT_PATH as DEFAULT_AUDIT_PATH
 
     cfg = _load_app_config(args)
     audit_path = args.audit_path or cfg.audit_path or DEFAULT_AUDIT_PATH
@@ -241,9 +241,9 @@ def cmd_report(args):
 
 def cmd_metrics(args):
     """Export Prometheus textfile collector metrics (`.prom` for `node_exporter`)."""
-    from .audit import DEFAULT_PATH as DEFAULT_AUDIT_PATH
     from .metrics import PrometheusTextfileExporter
-    from .state import DEFAULT_STATE_PATH, StateStore
+    from .storage.audit import DEFAULT_PATH as DEFAULT_AUDIT_PATH
+    from .storage.state import DEFAULT_STATE_PATH, StateStore
 
     cfg = _load_app_config(args)
     audit_path = args.audit_path or cfg.audit_path or DEFAULT_AUDIT_PATH
@@ -270,9 +270,9 @@ def cmd_metrics(args):
 
 def cmd_incidents(args):
     """Query correlated audit.jsonl incidents and optional forensic snapshots (read-only)."""
-    from .audit import DEFAULT_PATH as DEFAULT_AUDIT_PATH
-    from .forensics import DEFAULT_FORENSICS_DIR
     from .incidents import format_incidents, query_incidents
+    from .storage.audit import DEFAULT_PATH as DEFAULT_AUDIT_PATH
+    from .storage.forensics import DEFAULT_FORENSICS_DIR
 
     cfg = _load_app_config(args)
     audit_path = args.audit_path or cfg.audit_path or DEFAULT_AUDIT_PATH
@@ -315,9 +315,9 @@ def cmd_doctor(args):
 
 
 def cmd_action(args):
-    from .audit import AuditLogger
     from .executor import SecureExecutor
     from .shared.units import normalize_unit_name
+    from .storage.audit import AuditLogger
 
     cfg = _load_app_config(args)
     spec = ACTION_SPECS[args.name]

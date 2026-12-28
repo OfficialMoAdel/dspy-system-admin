@@ -19,7 +19,6 @@ except ModuleNotFoundError:  # pragma: no cover - Python 3.10 fallback
 
 import sysadmin
 from sysadmin import cli
-from sysadmin.audit import AuditLogger
 from sysadmin.cli import cmd_daemon
 from sysadmin.config import AppConfig
 from sysadmin.doctor import format_doctor_report, has_failures, run_doctor
@@ -29,6 +28,7 @@ from sysadmin.plugins.disk_plugin import DiskPlugin
 from sysadmin.plugins.systemd_plugin import SystemdPlugin
 from sysadmin.plugins.wifi_plugin import WiFiPlugin
 from sysadmin.signatures import DiagnosisResult
+from sysadmin.storage.audit import AuditLogger
 from sysadmin.verifier import VerificationResult
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -355,7 +355,7 @@ class TestGracefulSignalHandling:
 import signal, subprocess, sys, threading, time
 from pathlib import Path
 from unittest.mock import patch
-from sysadmin.audit import AuditLogger
+from sysadmin.storage.audit import AuditLogger
 from sysadmin.cli import _install_signal_handlers, _restore_signal_handlers
 from sysadmin.executor import SecureExecutor
 from sysadmin.orchestrator import MultiDomainOrchestrator

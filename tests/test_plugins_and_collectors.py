@@ -6,7 +6,6 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from sysadmin.audit import AuditLogger
 from sysadmin.executor import SecureExecutor
 from sysadmin.log_collector import LogCollector, SimulatedLogCollector
 from sysadmin.monitor import Metrics, NetworkMonitor, SimulatedNetworkMonitor
@@ -15,6 +14,7 @@ from sysadmin.plugins import DiskPlugin, SystemdPlugin, normalize_unit_name
 from sysadmin.plugins.disk_plugin import parse_df_percent
 from sysadmin.policy import PolicyEngine
 from sysadmin.signatures import DiagnosisResult
+from sysadmin.storage.audit import AuditLogger
 from sysadmin.verifier import (
     NetworkVerifier,
     SimulatedNetworkVerifier,

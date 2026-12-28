@@ -9,7 +9,6 @@ from collections.abc import Callable
 from typing import Any
 
 from .agent import IncidentDiagnoser
-from .audit import AuditLogger
 from .chatops import ChatOpsManager, ChatOpsOutcome, OperatorAction
 from .clients.notifier import EscalationNotifier
 from .config_drift import ConfigDriftGate, ConfigDriftResult
@@ -28,7 +27,6 @@ from .constants import (
 from .correlation import EventCorrelator, ScheduledCandidate
 from .escalation import RemediationTracker
 from .executor import SecureExecutor
-from .forensics import ForensicCollector
 from .metrics import PrometheusTextfileExporter
 from .plugins.base import DomainPlugin, HealthCandidate, IncidentEvent, PluginVerification
 from .policy import PolicyEngine, format_config_drift_escalation_reason
@@ -36,7 +34,9 @@ from .services.chatops_bridge import ChatOpsActionBridge
 from .services.fallback import FallbackDiagnoser, LlmHealthGuard
 from .services.target_state import OrchestratorRuntimeConfig, TargetStateCoordinator
 from .signatures import ActionDecision, DiagnosisResult
-from .state import StateStore
+from .storage.audit import AuditLogger
+from .storage.forensics import ForensicCollector
+from .storage.state import StateStore
 
 log = logging.getLogger(__name__)
 

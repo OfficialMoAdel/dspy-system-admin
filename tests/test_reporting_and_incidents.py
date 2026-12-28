@@ -10,15 +10,15 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from sysadmin import cli
-from sysadmin.audit import AuditLogger
 from sysadmin.executor import SecureExecutor
-from sysadmin.forensics import ForensicCollector
 from sysadmin.incidents import format_incidents, query_incidents, validate_query_params
 from sysadmin.log_collector import UNTRUSTED_LOGS_END, UNTRUSTED_LOGS_START
 from sysadmin.orchestrator import MultiDomainOrchestrator
 from sysadmin.plugins.base import DomainPlugin, IncidentEvent, PluginVerification
 from sysadmin.report import format_report, generate_report, percentile
 from sysadmin.signatures import DiagnosisResult
+from sysadmin.storage.audit import AuditLogger
+from sysadmin.storage.forensics import ForensicCollector
 
 
 def _write_jsonl(path: Path, records: list[dict]) -> None:

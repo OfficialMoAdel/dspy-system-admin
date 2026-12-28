@@ -14,7 +14,6 @@ except ModuleNotFoundError:  # pragma: no cover - Python 3.10 fallback
     import tomli as tomllib  # type: ignore[no-redef]
 
 from sysadmin import cli
-from sysadmin.audit import AuditLogger
 from sysadmin.config import AppConfig
 from sysadmin.executor import SecureExecutor
 from sysadmin.metrics import (
@@ -26,7 +25,8 @@ from sysadmin.orchestrator import MultiDomainOrchestrator
 from sysadmin.plugins.base import DomainPlugin, IncidentEvent, PluginVerification
 from sysadmin.report import generate_report
 from sysadmin.signatures import DiagnosisResult
-from sysadmin.state import StateStore
+from sysadmin.storage.audit import AuditLogger
+from sysadmin.storage.state import StateStore
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
