@@ -5,11 +5,11 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from . import distro
-from .log_collector import DEFAULT_LOG_LINES as DEFAULT_LOG_LINES
-from .log_collector import DEFAULT_MAX_LOG_CHARS as DEFAULT_MAX_LOG_CHARS
-from .shared.env_io import load_env_file as load_env_file
-from .shared.env_io import parse_env_file as parse_env_file
+from ..shared import distro
+from ..shared.env_io import load_env_file as load_env_file
+from ..shared.env_io import parse_env_file as parse_env_file
+from ..shared.log_collector import DEFAULT_LOG_LINES as DEFAULT_LOG_LINES
+from ..shared.log_collector import DEFAULT_MAX_LOG_CHARS as DEFAULT_MAX_LOG_CHARS
 
 # Static defaults (resolved with CLI > OS env > --env-file > defaults via AppConfig.load)
 DEFAULT_OLLAMA_MODEL = "ollama_chat/qwen3:1.7b"

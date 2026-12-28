@@ -7,8 +7,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ...constants import get_action_spec
-from ...log_collector import sanitize_untrusted_logs
+from ...config.constants import get_action_spec
+from ...shared.log_collector import sanitize_untrusted_logs
 
 MAX_STORED_TICKETS = 100
 DEFAULT_FORENSIC_EXCERPT_CHARS = 800

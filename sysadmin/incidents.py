@@ -8,8 +8,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from .constants import VALID_DOMAINS
-from .log_collector import wrap_untrusted_logs
+from .config.constants import VALID_DOMAINS
 from .shared.atomic_io import safe_filename
 from .shared.audit_io import (
     infer_domain,
@@ -18,6 +17,7 @@ from .shared.audit_io import (
     parse_iso_ts,
     parse_non_negative_float,
 )
+from .shared.log_collector import wrap_untrusted_logs
 from .storage.forensics import DEFAULT_FORENSICS_DIR
 
 ALLOWED_DOMAINS: frozenset[str] = frozenset(VALID_DOMAINS)

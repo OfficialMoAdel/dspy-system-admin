@@ -7,7 +7,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
-from .shared.validation import (
+from .validation import (
     SAFE_DRIVER_RE,
     SAFE_IFACE_RE,
     SAFE_SERVICE_RE,

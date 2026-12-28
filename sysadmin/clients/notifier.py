@@ -7,7 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from ..constants import DEFAULT_ESCALATION_WEBHOOK
+from ..config.constants import DEFAULT_ESCALATION_WEBHOOK
 from ..shared import http
 
 log = logging.getLogger(__name__)

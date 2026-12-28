@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..constants import (
+from ..config.constants import (
     KNOWN_DISK_ISSUES,
     KNOWN_SYSTEMD_ISSUES,
     KNOWN_WIFI_ISSUES,

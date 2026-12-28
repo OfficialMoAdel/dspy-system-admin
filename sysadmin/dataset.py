@@ -4,7 +4,7 @@ from __future__ import annotations
 import random
 from typing import Any
 
-from .constants import DEFAULT_INTERFACE, KNOWN_WIFI_ISSUES
+from .config.constants import DEFAULT_INTERFACE, KNOWN_WIFI_ISSUES
 from .services.eval_fixtures import (
     generate_multidomain_eval_cases as generate_multidomain_eval_cases,
 )

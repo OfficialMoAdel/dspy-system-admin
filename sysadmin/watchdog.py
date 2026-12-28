@@ -7,8 +7,8 @@ import subprocess
 import threading
 import time
 
-from .constants import DEFAULT_GATEWAY, DEFAULT_INTERFACE
-from .distro import resolve_binary
+from .config.constants import DEFAULT_GATEWAY, DEFAULT_INTERFACE
+from .shared.distro import resolve_binary
 from .shared.net import ping_host
 
 log = logging.getLogger(__name__)

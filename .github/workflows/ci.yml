@@ -70,7 +70,7 @@ jobs:
         run: |
           /tmp/sysadmin-venv/bin/python - <<'PY'
           import subprocess
-          from sysadmin.distro import detect_package_manager
+          from sysadmin.shared.distro import detect_package_manager
           from sysadmin.plugins.disk_plugin import parse_df_percent
 
           pm = detect_package_manager()

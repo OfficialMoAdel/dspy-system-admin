@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 
 import dspy
 
-from .constants import (
+from .config.constants import (
     DEFAULT_MAX_TOKENS,
     DEFAULT_MODEL,
     DEFAULT_OLLAMA_HOST,
@@ -17,9 +17,9 @@ from .constants import (
     DEFAULT_TEMPERATURE,
     KNOWN_WIFI_ISSUES,
 )
-from .log_collector import wrap_untrusted_logs
 from .policy import PolicyEngine
 from .shared.env_io import parse_env_file
+from .shared.log_collector import wrap_untrusted_logs
 from .signatures import DiagnoseIncident, DiagnosisResult
 
 if TYPE_CHECKING:

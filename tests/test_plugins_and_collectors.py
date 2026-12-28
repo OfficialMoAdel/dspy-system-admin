@@ -7,12 +7,12 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from sysadmin.executor import SecureExecutor
-from sysadmin.log_collector import LogCollector, SimulatedLogCollector
 from sysadmin.monitor import Metrics, NetworkMonitor, SimulatedNetworkMonitor
 from sysadmin.orchestrator import MultiDomainOrchestrator
 from sysadmin.plugins import DiskPlugin, SystemdPlugin, normalize_unit_name
 from sysadmin.plugins.disk_plugin import parse_df_percent
 from sysadmin.policy import PolicyEngine
+from sysadmin.shared.log_collector import LogCollector, SimulatedLogCollector
 from sysadmin.signatures import DiagnosisResult
 from sysadmin.storage.audit import AuditLogger
 from sysadmin.verifier import (
@@ -342,7 +342,7 @@ class TestCollectorsMonitorVerifier:
             captured.append(list(cmd))
             return subprocess.CompletedProcess(cmd, 0, stdout="mt7925e firmware crash\n", stderr="")
 
-        with patch("sysadmin.log_collector.subprocess.run", side_effect=fake_run):
+        with patch("sysadmin.shared.log_collector.subprocess.run", side_effect=fake_run):
             out = LogCollector("wlP9s9", since="5 min ago").collect()
 
         assert len(captured) == 2

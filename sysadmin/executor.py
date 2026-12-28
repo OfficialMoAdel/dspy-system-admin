@@ -8,14 +8,14 @@ import time
 from collections.abc import Iterable
 from dataclasses import dataclass
 
-from .constants import (
+from .config.constants import (
     CMD_STEP_DELAY,
     DEFAULT_WIFI_DRIVER,
     ActionSpec,
     get_action_spec,
     resolve_action_commands,
 )
-from .distro import resolve_binary
+from .shared.distro import resolve_binary
 from .shared.validation import SAFE_DRIVER_RE, SAFE_IFACE_RE, SAFE_SERVICE_RE
 from .storage.audit import AuditLogger
 

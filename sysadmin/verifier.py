@@ -7,9 +7,9 @@ import subprocess
 from collections.abc import Iterable
 from dataclasses import dataclass
 
-from .constants import DEFAULT_GATEWAY
-from .distro import resolve_binary
+from .config.constants import DEFAULT_GATEWAY
 from .monitor import Metrics, NetworkMonitor
+from .shared.distro import resolve_binary
 from .shared.net import ping_host
 
 log = logging.getLogger(__name__)

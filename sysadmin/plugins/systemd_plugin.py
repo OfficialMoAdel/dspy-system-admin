@@ -6,7 +6,7 @@ import subprocess
 from collections.abc import Iterable
 from typing import ClassVar
 
-from ..constants import (
+from ..config.constants import (
     DEFAULT_ALLOWED_SERVICES,
     DEFAULT_IGNORED_SERVICES,
     DEFAULT_LOG_LINES,
@@ -15,7 +15,7 @@ from ..constants import (
     KNOWN_SYSTEMD_ISSUES,
     REMEDIATION_TIERS_BY_DOMAIN,
 )
-from ..log_collector import sanitize_untrusted_logs
+from ..shared.log_collector import sanitize_untrusted_logs
 from ..shared.units import KNOWN_UNIT_SUFFIXES as KNOWN_UNIT_SUFFIXES
 from ..shared.units import normalize_unit_name as normalize_unit_name
 from .base import DomainPlugin, HealthCandidate, IncidentEvent, PluginVerification

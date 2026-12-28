@@ -12,14 +12,14 @@ from collections.abc import Callable
 from pathlib import Path
 
 from .config import AppConfig
-from .constants import (
+from .config.constants import (
     ACTION_SPECS,
     DEFAULT_GATEWAY,
     DEFAULT_INTERFACE,
     VALID_DOMAINS,
     get_action_description,
 )
-from .distro import PACKAGE_MANAGERS
+from .shared.distro import PACKAGE_MANAGERS
 
 log = logging.getLogger(__name__)
 
@@ -364,7 +364,7 @@ def cmd_list_actions(args):
 
 
 def cmd_generate_sudoers(args):
-    from .distro import generate_sudoers
+    from .shared.distro import generate_sudoers
     from .shared.units import normalize_unit_name
 
     cfg = _load_app_config(args)

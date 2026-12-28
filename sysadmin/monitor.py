@@ -9,13 +9,13 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
-from .constants import (
+from .config.constants import (
     DEFAULT_MAX_FAILURES,
     DEFAULT_POLL_INTERVAL,
     DEFAULT_RX_THRESHOLD,
     DEFAULT_TX_RX_RATIO,
 )
-from .distro import resolve_binary
+from .shared.distro import resolve_binary
 
 log = logging.getLogger(__name__)
 

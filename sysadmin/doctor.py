@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from .config import AppConfig
-from .distro import detect_package_manager, get_pkg_clean_command, resolve_binary
+from .shared.distro import detect_package_manager, get_pkg_clean_command, resolve_binary
 from .shared.http import http_get_text
 
 CheckStatus = Literal["OK", "WARN", "FAIL"]

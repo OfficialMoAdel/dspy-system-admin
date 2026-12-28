@@ -19,7 +19,7 @@ from ..clients.chatops.models import (
 )
 from ..clients.chatops.slack_client import SlackClient
 from ..clients.chatops.telegram_client import TelegramClient
-from ..constants import DEFAULT_CHATOPS_SNOOZE_SEC, DEFAULT_CHATOPS_TICKET_TTL
+from ..config.constants import DEFAULT_CHATOPS_SNOOZE_SEC, DEFAULT_CHATOPS_TICKET_TTL
 from ..signatures import AllowedActionName, IssueType, SeverityLevel
 
 log = logging.getLogger(__name__)

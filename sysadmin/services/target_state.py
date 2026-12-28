@@ -6,7 +6,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from ..constants import (
+from ..config.constants import (
     DEFAULT_COOLDOWN,
     DEFAULT_ESCALATION_COOLDOWN,
     DEFAULT_ESCALATION_WEBHOOK,

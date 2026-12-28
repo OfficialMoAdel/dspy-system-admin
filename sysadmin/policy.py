@@ -5,7 +5,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from .constants import (
+from .config.constants import (
     DEFAULT_MAX_ESCALATION_ATTEMPTS,
     REMEDIATION_TIERS_BY_DOMAIN,
     get_action_spec,

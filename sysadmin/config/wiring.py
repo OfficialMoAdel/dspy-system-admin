@@ -5,8 +5,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from ..constants import VALID_DOMAINS
 from ..shared.units import normalize_unit_name
+from .constants import VALID_DOMAINS
 from .settings import AppConfig
 
 if TYPE_CHECKING:

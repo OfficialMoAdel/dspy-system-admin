@@ -11,13 +11,13 @@ from sysadmin import optimize as opt_mod
 from sysadmin.agent import IncidentDiagnoser, SysAdminAgent, configure_lm
 from sysadmin.escalation import AttemptRecord
 from sysadmin.executor import SecureExecutor
-from sysadmin.log_collector import (
+from sysadmin.policy import PolicyEngine
+from sysadmin.shared.log_collector import (
     UNTRUSTED_LOGS_END,
     UNTRUSTED_LOGS_START,
     sanitize_untrusted_logs,
     wrap_untrusted_logs,
 )
-from sysadmin.policy import PolicyEngine
 from sysadmin.signatures import ActionDecision, DiagnosisResult
 from sysadmin.storage.audit import AuditLogger
 

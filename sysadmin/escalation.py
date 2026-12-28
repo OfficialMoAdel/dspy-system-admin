@@ -8,7 +8,7 @@ from typing import Any
 
 from .clients.notifier import AlertResult as AlertResult
 from .clients.notifier import EscalationNotifier
-from .constants import (
+from .config.constants import (
     DEFAULT_ESCALATION_COOLDOWN,
     DEFAULT_ESCALATION_WEBHOOK,
     DEFAULT_ESCALATION_WINDOW,

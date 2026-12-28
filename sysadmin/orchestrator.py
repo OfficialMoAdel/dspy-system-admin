@@ -11,8 +11,7 @@ from typing import Any
 from .agent import IncidentDiagnoser
 from .chatops import ChatOpsManager, ChatOpsOutcome, OperatorAction
 from .clients.notifier import EscalationNotifier
-from .config_drift import ConfigDriftGate, ConfigDriftResult
-from .constants import (
+from .config.constants import (
     CONFIDENCE_THRESHOLD,
     DEFAULT_COOLDOWN,
     DEFAULT_ESCALATION_COOLDOWN,
@@ -24,6 +23,7 @@ from .constants import (
     DEFAULT_POLL_INTERVAL,
     DEFAULT_POST_RESET_SLEEP,
 )
+from .config_drift import ConfigDriftGate, ConfigDriftResult
 from .correlation import EventCorrelator, ScheduledCandidate
 from .escalation import RemediationTracker
 from .executor import SecureExecutor
