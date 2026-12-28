@@ -1,6 +1,7 @@
 """Stratified training, validation, and strictly disjoint multi-domain test datasets for DSPy."""
 from __future__ import annotations
 
+import logging
 import random
 from typing import Any
 
@@ -9,6 +10,37 @@ from .eval_fixtures import (
     generate_multidomain_eval_cases as generate_multidomain_eval_cases,
 )
 from .signatures import AllowedActionName, DiagnosisResult, IssueType, SeverityLevel
+
+log = logging.getLogger(__name__)
+
+# Distinct per-split WiFi log templates so train / val / test splits for
+# 'agent' and 'diagnoser' do not reuse identical verbatim log strings.
+_WIFI_RX_DEGRADED_LOGS: tuple[str, ...] = (
+    "[kernel]\nmt7925e 0000:09:00.0 {iface}: RX rate control stuck at 6.0 MBit/s while TX nominal",
+    "[kernel]\nmt7925e 0000:03:00.0 {iface}: AMPDU RX aggregation stalled; bitrate pinned below 10 MBit/s",
+    "[kernel]\nmt7925e 0000:0b:00.0 {iface}: severe RX throughput asymmetry detected (link up, RX collapsed)",
+)
+_WIFI_AUTH_DHCP_LOGS: tuple[str, ...] = (
+    "[NetworkManager]\nNetworkManager: <warn> dhcp4 ({iface}): request timed out\n"
+    "NetworkManager: <warn> device ({iface}): Activation: failed for connection 'OfficeWiFi'",
+    "[NetworkManager]\nwpa_supplicant: {iface}: CTRL-EVENT-DISCONNECTED reason=3 locally_generated=1\n"
+    "NetworkManager: <warn> device ({iface}): state change: ip-config -> failed (reason 'ip-config-unavailable')",
+    "[NetworkManager]\nNetworkManager: <warn> ({iface}): 802.1X EAP handshake timed out\n"
+    "NetworkManager: <warn> dhcp4 ({iface}): lease renewal failed; deauthenticating",
+)
+_WIFI_FW_HANG_LOGS: tuple[str, ...] = (
+    "[kernel]\nmt7925e 0000:09:00.0: Message 00020007 (seq 12) timeout\n"
+    "mt7925e 0000:09:00.0: firmware crash detected, MCU command queue hung",
+    "[kernel]\nmt7925e 0000:03:00.0: HW/SW version reset failed; fw coredump triggered\n"
+    "mt7925e 0000:03:00.0: WFSYS reset timed out waiting for MCU ready",
+    "[kernel]\nmt7925e 0000:0b:00.0: MCU command 00040002 timed out after 3000ms\n"
+    "mt7925e 0000:0b:00.0: driver ring stalled, kernel module reload required",
+)
+_WIFI_HEALTHY_LOGS: tuple[str, ...] = (
+    "No recent WiFi or NetworkManager errors in system logs.",
+    "[NetworkManager]\nNetworkManager: <info> device ({iface}): connectivity state is FULL",
+    "[NetworkManager]\nNetworkManager: <info> dhcp4 ({iface}): state changed bound, lease valid",
+)
 
 
 def _make_record(
@@ -44,12 +76,12 @@ def _make_record(
 
 
 
-def to_incident_diagnoser_examples(cases: list[dict[str, Any]] | None = None):
+def to_incident_diagnoser_examples(cases: list[dict[str, Any]] | None = None) -> list[Any]:
     """Convert multi-domain fixture cases into DSPy Examples for IncidentDiagnoser."""
     import dspy
 
     source = cases if cases is not None else generate_multidomain_eval_cases()
-    examples = []
+    examples: list[Any] = []
     for c in source:
         examples.append(
             dspy.Example(
@@ -69,12 +101,12 @@ def to_incident_diagnoser_examples(cases: list[dict[str, Any]] | None = None):
 def split_multidomain_eval_cases(
     seed: int = 42,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
-    """Stratified 3-way disjoint split (train / val / test) across wifi, systemd, and disk."""
+    """Stratified 3-way disjoint split (~50% train / 25% val / 25% test) per domain."""
     all_cases = generate_multidomain_eval_cases()
     rng = random.Random(seed)
-    by_domain: dict[str, list[dict[str, Any]]] = {"wifi": [], "systemd": [], "disk": []}
+    by_domain: dict[str, list[dict[str, Any]]] = {}
     for c in all_cases:
-        by_domain[c["domain"]].append(c)
+        by_domain.setdefault(c["domain"], []).append(c)
 
     train: list[dict[str, Any]] = []
     val: list[dict[str, Any]] = []
@@ -83,9 +115,11 @@ def split_multidomain_eval_cases(
         shuffled = list(items)
         rng.shuffle(shuffled)
         # 12 cases per domain -> 6 train / 3 val / 3 test (total 18 / 9 / 9 = 36 strictly disjoint)
-        train.extend(shuffled[:6])
-        val.extend(shuffled[6:9])
-        test.extend(shuffled[9:])
+        n_train = len(shuffled) // 2
+        n_val = (len(shuffled) - n_train) // 2
+        train.extend(shuffled[:n_train])
+        val.extend(shuffled[n_train : n_train + n_val])
+        test.extend(shuffled[n_train + n_val :])
     return train, val, test
 
 
@@ -93,15 +127,23 @@ def generate_examples(
     n: int = 2,
     seed: int = 42,
     iface: str = DEFAULT_INTERFACE,
+    *,
+    variant: int = 0,
 ) -> list[dict[str, Any]]:
     """Generate stratified, fault-first synthetic network examples using an isolated RNG.
 
     Fault scenarios come first so BootstrapFewShot learns remediation traces across all
     tiers (wifi_reset, nmcli_reconnect, driver_reload, wifi_up) rather than saturating
-    early on healthy-only examples.
+    early on healthy-only examples. ``variant`` selects distinct log phrasing families
+    (0 = train, 1 = val, 2 = test) so held-out splits test generalization beyond
+    verbatim log string memorization.
     """
     rng = random.Random(seed)
     examples: list[dict[str, Any]] = []
+    rx_log = _WIFI_RX_DEGRADED_LOGS[variant % len(_WIFI_RX_DEGRADED_LOGS)].format(iface=iface)
+    auth_log = _WIFI_AUTH_DHCP_LOGS[variant % len(_WIFI_AUTH_DHCP_LOGS)].format(iface=iface)
+    fw_log = _WIFI_FW_HANG_LOGS[variant % len(_WIFI_FW_HANG_LOGS)].format(iface=iface)
+    healthy_log = _WIFI_HEALTHY_LOGS[variant % len(_WIFI_HEALTHY_LOGS)].format(iface=iface)
 
     for _ in range(max(1, int(n))):
         # 1. MT7925 driver bug: RX stuck very low while TX stays high
@@ -111,10 +153,7 @@ def generate_examples(
                 rx=rng.uniform(1.0, 9.0),
                 tx=rng.uniform(150.0, 600.0),
                 signal=rng.randint(-55, -40),
-                recent_logs=(
-                    "[kernel]\n"
-                    f"mt7925e 0000:09:00.0 {iface}: RX rate control stuck at 6.0 MBit/s while TX nominal"
-                ),
+                recent_logs=rx_log,
                 previous_attempts="None (first attempt in current window).",
                 issue=True,
                 itype="wifi_rx_degraded",
@@ -130,11 +169,7 @@ def generate_examples(
                 rx=0.0,
                 tx=0.0,
                 signal=rng.randint(-65, -48),
-                recent_logs=(
-                    "[NetworkManager]\n"
-                    f"NetworkManager: <warn> dhcp4 ({iface}): request timed out\n"
-                    f"NetworkManager: <warn> device ({iface}): Activation: failed for connection 'OfficeWiFi'"
-                ),
+                recent_logs=auth_log,
                 previous_attempts="None (first attempt in current window).",
                 issue=True,
                 itype="auth_or_dhcp_error",
@@ -150,11 +185,7 @@ def generate_examples(
                 rx=0.0,
                 tx=0.0,
                 signal=-100,
-                recent_logs=(
-                    "[kernel]\n"
-                    "mt7925e 0000:09:00.0: Message 00020007 (seq 12) timeout\n"
-                    "mt7925e 0000:09:00.0: firmware crash detected, MCU command queue hung"
-                ),
+                recent_logs=fw_log,
                 previous_attempts="#1: wifi_reset (executed=True, recovered=False)",
                 issue=True,
                 itype="firmware_hang",
@@ -186,7 +217,7 @@ def generate_examples(
                 rx=rng.uniform(200.0, 800.0),
                 tx=rng.uniform(200.0, 800.0),
                 signal=rng.randint(-60, -40),
-                recent_logs="No recent WiFi or NetworkManager errors in system logs.",
+                recent_logs=healthy_log,
                 previous_attempts="None (first attempt in current window).",
                 issue=False,
                 itype="none",
@@ -221,12 +252,14 @@ def to_diagnoser_examples(
     n: int = 2,
     seed: int = 42,
     iface: str = DEFAULT_INTERFACE,
-):
+    *,
+    variant: int = 0,
+) -> list[Any]:
     """Convert generated records to DSPy Examples for NetworkDiagnoser."""
     import dspy
 
-    examples = []
-    for rec in generate_examples(n=n, seed=seed, iface=iface):
+    examples: list[Any] = []
+    for rec in generate_examples(n=n, seed=seed, iface=iface, variant=variant):
         inp = {k: v for k, v in rec["inputs"].items() if k != "previous_attempts"}
         inp["known_issues"] = KNOWN_WIFI_ISSUES
         examples.append(
@@ -247,12 +280,14 @@ def to_agent_examples(
     n: int = 2,
     seed: int = 42,
     iface: str = DEFAULT_INTERFACE,
-):
+    *,
+    variant: int = 0,
+) -> list[Any]:
     """Convert generated records to DSPy Examples for end-to-end SysAdminAgent."""
     import dspy
 
-    examples = []
-    for rec in generate_examples(n=n, seed=seed, iface=iface):
+    examples: list[Any] = []
+    for rec in generate_examples(n=n, seed=seed, iface=iface, variant=variant):
         examples.append(
             dspy.Example(
                 diagnosis=rec["diagnosis"],
@@ -271,7 +306,7 @@ def to_agent_examples(
     return examples
 
 
-def to_dspy_examples(n: int = 2, seed: int = 42, iface: str = DEFAULT_INTERFACE):
+def to_dspy_examples(n: int = 2, seed: int = 42, iface: str = DEFAULT_INTERFACE) -> list[Any]:
     """Backward-compatible alias for to_diagnoser_examples."""
     return to_diagnoser_examples(n=n, seed=seed, iface=iface)
 
@@ -283,17 +318,30 @@ def build_splits(
     train_seed: int = 42,
     val_seed: int = 100,
     iface: str = DEFAULT_INTERFACE,
-):
-    """Build reproducible (trainset, valset) splits with disjoint RNG seeds."""
+) -> tuple[list[Any], list[Any]]:
+    """Build reproducible (trainset, valset) splits with disjoint seeds and log variants.
+
+    For ``target="incident"``, uses the fixed stratified multi-domain fixture bank
+    (18 train / 9 val from ``split_multidomain_eval_cases``); ``train_n``, ``val_n``,
+    ``val_seed``, and ``iface`` do not resize the fixture set.
+    """
     if target == "incident":
+        if train_n != 1 or val_n != 1:
+            log.warning(
+                "target='incident' uses fixed stratified fixture splits; ignoring train_n=%d, val_n=%d",
+                train_n,
+                val_n,
+            )
         train_cases, val_cases, _ = split_multidomain_eval_cases(seed=train_seed)
         return (
             to_incident_diagnoser_examples(train_cases),
             to_incident_diagnoser_examples(val_cases),
         )
+    if target not in ("agent", "diagnoser"):
+        raise ValueError(f"Unsupported target: {target}. Choose 'agent', 'diagnoser', or 'incident'.")
     builder = to_agent_examples if target == "agent" else to_diagnoser_examples
-    trainset = builder(n=train_n, seed=train_seed, iface=iface)
-    valset = builder(n=val_n, seed=val_seed, iface=iface)
+    trainset = builder(n=train_n, seed=train_seed, iface=iface, variant=0)
+    valset = builder(n=val_n, seed=val_seed, iface=iface, variant=1)
     return trainset, valset
 
 
@@ -306,17 +354,33 @@ def build_three_way_splits(
     val_seed: int = 100,
     test_seed: int = 2026,
     iface: str = DEFAULT_INTERFACE,
-):
-    """Build strictly disjoint (trainset, valset, testset) so GEPA valset never leaks into Regression Guard."""
+) -> tuple[list[Any], list[Any], list[Any]]:
+    """Build disjoint (trainset, valset, testset) so GEPA valset never leaks into Regression Guard.
+
+    For ``target="incident"``, draws strictly disjoint multi-domain scenarios (18/9/9)
+    from ``eval_fixtures.py``; ``train_n``, ``val_n``, ``test_n``, ``val_seed``,
+    ``test_seed``, and ``iface`` are ignored for the fixed fixture bank. For
+    ``target="agent"`` / ``"diagnoser"``, assigns distinct RNG seeds and distinct log
+    phrasing variants (0/1/2) per split.
+    """
     if target == "incident":
+        if train_n != 1 or val_n != 1 or test_n != 1:
+            log.warning(
+                "target='incident' uses fixed stratified fixture splits; ignoring train_n=%d, val_n=%d, test_n=%d",
+                train_n,
+                val_n,
+                test_n,
+            )
         train_cases, val_cases, test_cases = split_multidomain_eval_cases(seed=train_seed)
         return (
             to_incident_diagnoser_examples(train_cases),
             to_incident_diagnoser_examples(val_cases),
             to_incident_diagnoser_examples(test_cases),
         )
+    if target not in ("agent", "diagnoser"):
+        raise ValueError(f"Unsupported target: {target}. Choose 'agent', 'diagnoser', or 'incident'.")
     builder = to_agent_examples if target == "agent" else to_diagnoser_examples
-    trainset = builder(n=train_n, seed=train_seed, iface=iface)
-    valset = builder(n=val_n, seed=val_seed, iface=iface)
-    testset = builder(n=test_n, seed=test_seed, iface=iface)
+    trainset = builder(n=train_n, seed=train_seed, iface=iface, variant=0)
+    valset = builder(n=val_n, seed=val_seed, iface=iface, variant=1)
+    testset = builder(n=test_n, seed=test_seed, iface=iface, variant=2)
     return trainset, valset, testset

@@ -6,7 +6,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterable
 from pathlib import Path
-from typing import Any, get_args
+from typing import TYPE_CHECKING, Any, get_args
 
 from ..clients.chatops.models import (
     MAX_STORED_TICKETS,
@@ -14,13 +14,16 @@ from ..clients.chatops.models import (
     ChatOpsOutcome,
     ChatOpsTicket,
     OperatorAction,
-    _is_approvable_action,
     format_forensic_excerpt,
+    is_approvable_action,
 )
 from ..clients.chatops.slack_client import SlackClient
 from ..clients.chatops.telegram_client import TelegramClient
 from ..config.constants import DEFAULT_CHATOPS_SNOOZE_SEC, DEFAULT_CHATOPS_TICKET_TTL
 from .signatures import AllowedActionName, IssueType, SeverityLevel
+
+if TYPE_CHECKING:
+    from ..storage.audit import AuditLogger
 
 log = logging.getLogger(__name__)
 
@@ -201,7 +204,7 @@ class ChatOpsService:
     ) -> ChatOpsTicket:
         now = self._now()
         token = uuid.uuid4().hex[:10]
-        safe_action = proposed_action if _is_approvable_action(domain, proposed_action) else None
+        safe_action = proposed_action if is_approvable_action(domain, proposed_action) else None
         ticket = ChatOpsTicket(
             token=token,
             incident_id=incident_id,
@@ -282,9 +285,9 @@ class ChatOpsService:
         ticket: ChatOpsTicket,
         now: float,
         on_approve: Callable[[ChatOpsTicket], tuple[bool, bool]],
-        audit: Any | None,
+        audit: AuditLogger | None,
     ) -> ChatOpsOutcome:
-        if not _is_approvable_action(ticket.domain, ticket.proposed_action):
+        if not is_approvable_action(ticket.domain, ticket.proposed_action):
             msg = f"Ticket '{ticket.token}' has no whitelisted approvable action."
             self.telegram_client.answer_callback(op.callback_query_id, msg)
             return ChatOpsOutcome(False, op.verb, ticket.token, ticket.incident_id, ticket.domain, ticket.target, msg)
@@ -310,6 +313,7 @@ class ChatOpsService:
             )
 
         executed, recovered = on_approve(ticket)
+        resolution = "approved_and_executed" if executed else "approved_execution_failed"
         ticket.mark_approved(
             resolved_by=op.actor,
             resolution_reason=op.reason or f"Approved '{ticket.proposed_action}' via {op.actor}",
@@ -321,7 +325,7 @@ class ChatOpsService:
             audit.log_human_resolution(
                 domain=ticket.domain,
                 target=ticket.target,
-                resolution="approved_and_executed",
+                resolution=resolution,
                 reason=ticket.resolution_reason,
                 actor=op.actor,
                 verified_action=ticket.proposed_action,
@@ -330,15 +334,28 @@ class ChatOpsService:
                 incident_id=ticket.incident_id,
                 correlation_id=ticket.correlation_id,
             )
-        msg = (
-            f"Executed '{ticket.proposed_action}' on {ticket.domain}:{ticket.target} "
-            f"(executed={executed}, recovered={recovered})."
-        )
+        if executed:
+            msg = (
+                f"Executed '{ticket.proposed_action}' on {ticket.domain}:{ticket.target} "
+                f"(executed=True, recovered={recovered})."
+            )
+        else:
+            msg = (
+                f"Failed to execute '{ticket.proposed_action}' on {ticket.domain}:{ticket.target} "
+                f"(executed=False, recovered={recovered})."
+            )
         self.telegram_client.answer_callback(op.callback_query_id, msg)
         self.telegram_client.send_reply(f"[{ticket.token}] {msg}")
         return ChatOpsOutcome(
-            True, op.verb, ticket.token, ticket.incident_id, ticket.domain, ticket.target, msg,
-            executed=bool(executed), recovered=bool(recovered),
+            bool(executed),
+            op.verb,
+            ticket.token,
+            ticket.incident_id,
+            ticket.domain,
+            ticket.target,
+            msg,
+            executed=bool(executed),
+            recovered=bool(recovered),
         )
 
     def _apply_snooze(
@@ -347,7 +364,7 @@ class ChatOpsService:
         ticket: ChatOpsTicket,
         now: float,
         on_snooze: Callable[[ChatOpsTicket, float], None],
-        audit: Any | None,
+        audit: AuditLogger | None,
     ) -> ChatOpsOutcome:
         on_snooze(ticket, self.snooze_seconds)
         ticket.mark_snoozed(
@@ -379,20 +396,34 @@ class ChatOpsService:
         now: float,
         is_resolve_enrichment: bool,
         on_resolve: Callable[[ChatOpsTicket, str], None],
-        audit: Any | None,
+        audit: AuditLogger | None,
     ) -> ChatOpsOutcome:
-        v_itype, v_sev, v_act = validate_human_labels(
-            issue_type=op.verified_issue_type,
-            severity=op.verified_severity,
-            action=op.verified_action,
-        )
-        reason = op.reason or "Resolved manually by operator"
-        if not is_resolve_enrichment:
+        try:
+            v_itype, v_sev, v_act = validate_human_labels(
+                issue_type=op.verified_issue_type,
+                severity=op.verified_severity,
+                action=op.verified_action,
+            )
+        except ValueError as e:
+            msg = f"Invalid label in resolution: {e}"
+            self.telegram_client.answer_callback(op.callback_query_id, msg)
+            return ChatOpsOutcome(
+                False, op.verb, ticket.token, ticket.incident_id, ticket.domain, ticket.target, msg
+            )
+
+        if is_resolve_enrichment:
+            reason = op.reason or ticket.resolution_reason or "Resolved manually by operator"
+            resolved_by = ticket.resolved_by or op.actor
+            resolved_at: float | None = None
+        else:
+            reason = op.reason or "Resolved manually by operator"
+            resolved_by = op.actor
+            resolved_at = now
             on_resolve(ticket, reason)
         ticket.mark_resolved(
-            resolved_by=op.actor,
+            resolved_by=resolved_by,
             resolution_reason=reason,
-            resolved_at=now,
+            resolved_at=resolved_at,
             verified_issue_type=v_itype,
             verified_severity=v_sev,
             verified_action=v_act,
@@ -432,7 +463,7 @@ class ChatOpsService:
         on_approve: Callable[[ChatOpsTicket], tuple[bool, bool]],
         on_snooze: Callable[[ChatOpsTicket, float], None],
         on_resolve: Callable[[ChatOpsTicket, str], None],
-        audit: Any | None = None,
+        audit: AuditLogger | None = None,
     ) -> ChatOpsOutcome:
         """Apply a verified Approve / Snooze / Resolve operator action safely and idempotently."""
         now = self._now()

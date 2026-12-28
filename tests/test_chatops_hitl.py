@@ -133,6 +133,19 @@ class TestPayloadsParsersAndSlackSignature:
         assert op.token == "abcd1234ef"
         assert op.actor == "slack:U999"
 
+    def test_slack_signature_verification_hashes_raw_bytes_and_rejects_non_finite_timestamp(self):
+        secret = "test-signing-secret"
+        now = 1_700_000_500.0
+        ts = str(int(now - 10))
+        raw_bytes = b'{"payload":"\x80\xff"}'
+        basestring = f"v0:{ts}:".encode() + raw_bytes
+        sig = "v0=" + hmac.new(secret.encode("utf-8"), basestring, hashlib.sha256).hexdigest()
+
+        assert verify_slack_signature(secret, ts, raw_bytes, sig, now=now) is True
+        assert verify_slack_signature(secret, ts, raw_bytes + b"!", sig, now=now) is False
+        for bad_ts in ("nan", "NaN", "inf", "-inf"):
+            assert verify_slack_signature(secret, bad_ts, raw_bytes, sig, now=now) is False
+
     def test_parse_resolve_command_extracts_reason_and_ground_truth_tags(self):
         parsed = parse_resolve_command(
             "/resolve abcd1234ef Fixed nginx upstream config issue_type=service_config_error severity=critical action=escalate"
@@ -564,3 +577,347 @@ class TestCliResolveAndConfigChatOps:
         assert cfg.telegram_allowed_users == ["111", "222"]
         assert cfg.slack_webhook_url == "https://hooks.slack.com/services/A/B/C"
         assert cfg.chatops_snooze_seconds == 1800.0
+
+
+class TestPhase2ChatOpsAndResolutionResilience:
+    def test_format_forensic_excerpt_preserves_leading_probes_and_sanitizes_before_truncation(self):
+        from sysadmin.clients.chatops.models import format_forensic_excerpt
+
+        snap = {
+            "probes": {
+                "a_first_probe": "\x1b[31mCRITICAL_HEAD_SIGNAL\x1b[0m " + ("A" * 220),
+                "b_second_probe": "B" * 240,
+            },
+            "recent_logs": "<<<BEGIN_UNTRUSTED_SYSTEM_LOGS>>> " + ("L" * 280),
+        }
+        excerpt = format_forensic_excerpt(snap, max_chars=260)
+        assert len(excerpt) <= 260
+        assert "[a_first_probe] CRITICAL_HEAD_SIGNAL" in excerpt
+        assert "\x1b[" not in excerpt
+
+    def test_chatops_ticket_from_dict_guards_null_strings_and_corrupt_types(self):
+        from sysadmin.clients.chatops.models import ChatOpsTicket
+
+        t = ChatOpsTicket.from_dict(
+            {
+                "token": None,
+                "incident_id": None,
+                "domain": None,
+                "target": None,
+                "diagnosis": "not-a-dict",
+                "reason": None,
+                "status": None,
+                "created_at": "bad-float",
+                "expires_at": float("inf"),
+                "resolved_at": "oops",
+                "telegram_message_id": "bad-int",
+            }
+        )
+        assert t.token == ""
+        assert t.incident_id == ""
+        assert t.diagnosis == {}
+        assert t.status == "pending"
+        assert t.created_at == 0.0
+        assert t.expires_at == 0.0
+        assert t.resolved_at is None
+        assert t.telegram_message_id is None
+
+    def test_telegram_poll_updates_is_noop_in_shadow_mode(self):
+        from sysadmin.clients.chatops.telegram_client import TelegramClient
+
+        called = False
+
+        def fail_http(*_args, **_kwargs):
+            nonlocal called
+            called = True
+            return 200, {"ok": True, "result": []}
+
+        client = TelegramClient(
+            bot_token="tok",
+            chat_id="55501",
+            shadow=True,
+            http_post=fail_http,
+        )
+        assert client.poll_updates() == []
+        assert called is False
+
+    def test_approve_execution_failure_logs_failed_resolution_and_returns_ok_false(self, tmp_path):
+        from sysadmin.clients.chatops.models import OperatorAction
+
+        audit_path = tmp_path / "audit.jsonl"
+        audit = AuditLogger(str(audit_path), mode="enforce")
+        mgr = ChatOpsManager(telegram_bot_token="tok", telegram_chat_id="55501", dry_run=True)
+        ticket = mgr.create_ticket(
+            incident_id="inc-exec-fail",
+            domain="systemd",
+            target="nginx.service",
+            diagnosis={"issue_detected": True, "issue_type": "service_crash", "severity": "critical"},
+            proposed_action="service_restart",
+            reason="crashed",
+        )
+        op = OperatorAction(verb="approve", token=ticket.token, actor="telegram:1")
+        outcome = mgr.apply_operator_action(
+            op,
+            on_approve=lambda _t: (False, False),
+            on_snooze=lambda _t, _s: None,
+            on_resolve=lambda _t, _r: None,
+            audit=audit,
+        )
+        assert outcome.ok is False
+        assert outcome.executed is False
+        assert outcome.recovered is False
+        assert "Failed to execute" in outcome.message
+        recs = _read_audit(audit_path)
+        hr = [r for r in recs if r["event"] == "human_resolution"]
+        assert len(hr) == 1
+        assert hr[0]["resolution"] == "approved_execution_failed"
+
+    def test_resolve_catches_invalid_labels_and_enrichment_preserves_original_reason_and_actor(self, tmp_path):
+        from sysadmin.clients.chatops.models import OperatorAction
+
+        audit_path = tmp_path / "audit.jsonl"
+        audit = AuditLogger(str(audit_path), mode="enforce")
+        clock = [1_700_000_000.0]
+        mgr = ChatOpsManager(
+            telegram_bot_token="tok",
+            telegram_chat_id="55501",
+            dry_run=True,
+            clock=lambda: clock[0],
+        )
+        ticket = mgr.create_ticket(
+            incident_id="inc-enrich-1",
+            domain="systemd",
+            target="nginx.service",
+            diagnosis={"issue_detected": True, "issue_type": "service_crash", "severity": "critical"},
+            proposed_action="service_restart",
+            reason="crashed",
+        )
+
+        # Invalid Slack label returns ChatOpsOutcome(ok=False) instead of raising ValueError
+        bad_op = OperatorAction(
+            verb="resolve",
+            token=ticket.token,
+            actor="slack:U1",
+            reason="fixed",
+            verified_issue_type="totally_bogus_issue",
+        )
+        bad_out = mgr.apply_operator_action(
+            bad_op,
+            on_approve=lambda _t: (False, False),
+            on_snooze=lambda _t, _s: None,
+            on_resolve=lambda _t, _r: None,
+            audit=audit,
+        )
+        assert bad_out.ok is False
+        assert "Invalid label in resolution" in bad_out.message
+        assert ticket.status == "pending"
+
+        # Initial resolve with explicit reason & actor
+        ok_out = mgr.apply_operator_action(
+            OperatorAction(verb="resolve", token=ticket.token, actor="slack:U_ORIG", reason="Rebuilt nginx.conf"),
+            on_approve=lambda _t: (False, False),
+            on_snooze=lambda _t, _s: None,
+            on_resolve=lambda _t, _r: None,
+            audit=audit,
+        )
+        assert ok_out.ok is True
+        orig_ts = ticket.resolved_at
+        assert ticket.resolution_reason == "Rebuilt nginx.conf"
+        assert ticket.resolved_by == "slack:U_ORIG"
+
+        # Enrichment without reason preserves original reason, resolved_by, and resolved_at
+        clock[0] += 300.0
+        enrich_out = mgr.apply_operator_action(
+            OperatorAction(
+                verb="resolve",
+                token=ticket.token,
+                actor="telegram:U_SECOND",
+                reason="",
+                verified_issue_type="service_config_error",
+            ),
+            on_approve=lambda _t: (False, False),
+            on_snooze=lambda _t, _s: None,
+            on_resolve=lambda _t, _r: None,
+            audit=audit,
+        )
+        assert enrich_out.ok is True
+        assert ticket.resolution_reason == "Rebuilt nginx.conf"
+        assert ticket.resolved_by == "slack:U_ORIG"
+        assert ticket.resolved_at == orig_ts
+        assert ticket.verified_issue_type == "service_config_error"
+
+    def test_manual_resolution_preserves_concurrent_state_updates_and_raises_dedicated_not_found(self, tmp_path):
+        from sysadmin.services.resolution_service import (
+            ResolutionNotFoundError,
+            resolve_incident_manually,
+        )
+
+        audit_path = tmp_path / "audit.jsonl"
+        state_path = tmp_path / "state.json"
+        store = StateStore(state_path)
+        mgr = ChatOpsManager(telegram_bot_token="tok", telegram_chat_id="55501")
+        ticket = mgr.create_ticket(
+            incident_id="inc-conc-1",
+            domain="systemd",
+            target="nginx.service",
+            diagnosis={"issue_detected": True, "issue_type": "service_crash", "severity": "critical"},
+            proposed_action="service_restart",
+            reason="crashed",
+        )
+        store.save(
+            {
+                "active_plugins": ["systemd"],
+                "mode": "enforce",
+                "targets": {
+                    "systemd:nginx.service": {"halted": True, "halt_reason": "exhausted", "attempts": []},
+                },
+                "chatops": mgr.to_state_dict(),
+            }
+        )
+
+        # Simulate concurrent daemon writing a new target and advancing telegram_offset during audit write
+        orig_log_hr = AuditLogger.log_human_resolution
+
+        def racing_log_hr(self, *args, **kwargs):
+            orig_log_hr(self, *args, **kwargs)
+            s = store.load()
+            s["targets"]["disk:/"] = {"halted": True, "halt_reason": "full", "attempts": []}
+            s["chatops"]["telegram_offset"] = 999
+            s["chatops"]["tickets"]["other12345"] = {"token": "other12345", "incident_id": "inc-other"}
+            store.save(s)
+
+        with patch.object(AuditLogger, "log_human_resolution", racing_log_hr):
+            res = resolve_incident_manually(
+                ref=ticket.token,
+                reason="Fixed manually",
+                actor="ops",
+                audit_path=audit_path,
+                state_path=state_path,
+            )
+
+        assert res.halt_cleared is True
+        final_state = store.load()
+        assert final_state["targets"]["systemd:nginx.service"]["halted"] is False
+        assert final_state["targets"]["disk:/"]["halted"] is True
+        assert final_state["chatops"]["telegram_offset"] == 999
+        assert "other12345" in final_state["chatops"]["tickets"]
+        assert final_state["chatops"]["tickets"][ticket.token]["status"] == "resolved"
+
+        with pytest.raises(ResolutionNotFoundError):
+            resolve_incident_manually(
+                ref="nonexistent-inc-id",
+                reason="n/a",
+                actor="ops",
+                audit_path=audit_path,
+                state_path=state_path,
+            )
+
+
+class TestPhase3And4ChatOpsPollAndPublicHelpers:
+    def test_poll_isolates_per_action_failures_and_persists_once_including_offset_updates(self, tmp_path):
+        audit_path = tmp_path / "audit.jsonl"
+        state_path = tmp_path / "state.json"
+        audit = AuditLogger(str(audit_path), mode="enforce")
+        exe = SecureExecutor(audit, dry_run=True, allowed_services=["nginx.service"], automated=True)
+
+        queued_updates: list[dict] = []
+
+        def fake_http_post(url: str, _payload: dict, _headers=None, _timeout=5.0):
+            if url.endswith("/getUpdates"):
+                batch = list(queued_updates)
+                queued_updates.clear()
+                return 200, {"ok": True, "result": batch}
+            return 200, {"ok": True, "result": {"message_id": 1}}
+
+        chatops = ChatOpsManager(
+            telegram_bot_token="tok",
+            telegram_chat_id="55501",
+            http_post=fake_http_post,
+        )
+        t1 = chatops.create_ticket(
+            incident_id="inc-poll-1",
+            domain="systemd",
+            target="nginx.service",
+            diagnosis={"issue_detected": True, "issue_type": "service_crash", "severity": "critical"},
+            proposed_action="service_restart",
+            reason="crashed 1",
+        )
+        t2 = chatops.create_ticket(
+            incident_id="inc-poll-2",
+            domain="systemd",
+            target="nginx.service",
+            diagnosis={"issue_detected": True, "issue_type": "service_crash", "severity": "critical"},
+            proposed_action="service_restart",
+            reason="crashed 2",
+        )
+        orch = MultiDomainOrchestrator(
+            plugins=[_StubServicePlugin("nginx.service", auto_allowed=True)],
+            executor=exe,
+            audit=audit,
+            diagnoser=MagicMock(),
+            state_store=StateStore(state_path),
+            chatops=chatops,
+            cooldown=0.0,
+            post_reset_sleep=0.0,
+            dry_run=False,
+        )
+
+        queued_updates.extend(
+            [
+                {
+                    "update_id": 501,
+                    "callback_query": {
+                        "id": "cb-1",
+                        "from": {"id": 9001},
+                        "message": {"message_id": 10, "chat": {"id": 55501}},
+                        "data": f"snooze:{t1.token}",
+                    },
+                },
+                {
+                    "update_id": 502,
+                    "callback_query": {
+                        "id": "cb-2",
+                        "from": {"id": 9001},
+                        "message": {"message_id": 11, "chat": {"id": 55501}},
+                        "data": f"snooze:{t2.token}",
+                    },
+                },
+            ]
+        )
+
+        orig_apply = chatops.apply_operator_action
+
+        def flaky_apply(op, **kwargs):
+            if op.token == t1.token:
+                raise RuntimeError("transient handler crash")
+            return orig_apply(op, **kwargs)
+
+        with (
+            patch.object(chatops, "apply_operator_action", side_effect=flaky_apply),
+            patch.object(orch._state_coordinator, "persist", wraps=orch._state_coordinator.persist) as mock_persist,
+        ):
+            outcomes = orch.poll_chatops()
+
+        assert len(outcomes) == 1
+        assert outcomes[0].token == t2.token
+        assert outcomes[0].ok is True
+        assert mock_persist.call_count == 1
+        assert StateStore(state_path).load()["chatops"]["telegram_offset"] == 503
+
+        # Non-action update that advances Telegram offset still persists once
+        queued_updates.append({"update_id": 505, "message": {"from": {"id": 9001}, "chat": {"id": 55501}, "text": "hi"}})
+        with patch.object(orch._state_coordinator, "persist", wraps=orch._state_coordinator.persist) as mock_persist2:
+            assert orch.poll_chatops() == []
+        assert mock_persist2.call_count == 1
+        assert StateStore(state_path).load()["chatops"]["telegram_offset"] == 506
+
+    def test_public_chatops_token_and_action_validators(self):
+        from sysadmin.clients.chatops import is_approvable_action, is_valid_token
+
+        assert is_valid_token("abcd1234") is True
+        assert is_valid_token("abcd1234\n") is False
+        assert is_valid_token("ab") is False
+        assert is_approvable_action("systemd", "service_restart") is True
+        assert is_approvable_action("systemd", "service_reload") is False
+        assert is_approvable_action("disk", "service_restart") is False
+        assert is_approvable_action("systemd", "escalate") is False

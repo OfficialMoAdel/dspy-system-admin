@@ -2,15 +2,25 @@
 from __future__ import annotations
 
 import time
+from collections import deque
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from ..shared.audit_io import read_audit_records
+from ..shared.audit_io import iter_audit_records, parse_non_negative_float
 from ..storage.audit import DEFAULT_PATH as DEFAULT_AUDIT_PATH
 from ..storage.state import DEFAULT_STATE_PATH, StateStore
 
 _RECENT_INCIDENT_EVENTS = ("decision", "escalation", "shadow_action", "llm_unavailable")
+
+
+def _safe_non_negative_int(raw: Any) -> int:
+    if raw is None or isinstance(raw, bool):
+        return 0
+    try:
+        return max(0, int(raw))
+    except (TypeError, ValueError, OverflowError):
+        return 0
 
 
 def collect_status_summary(
@@ -37,18 +47,19 @@ def collect_status_summary(
         if not isinstance(entry, dict):
             continue
         if entry.get("halted"):
-            halted_at = float(entry.get("halted_at") or 0.0)
+            halted_at = parse_non_negative_float(entry.get("halted_at")) or 0.0
             elapsed = max(0, int(current_ts - halted_at)) if halted_at > 0 else 0
+            raw_attempts = entry.get("attempts")
             active_halts.append(
                 {
                     "target": key,
                     "reason": entry.get("halt_reason", ""),
                     "elapsed_sec": elapsed,
-                    "attempts": len(entry.get("attempts") or []),
-                    "reminders": int(entry.get("reminder_count") or 0),
+                    "attempts": len(raw_attempts) if isinstance(raw_attempts, list) else 0,
+                    "reminders": _safe_non_negative_int(entry.get("reminder_count")),
                 }
             )
-        last_ts = float(entry.get("last_action_ts") or 0.0)
+        last_ts = parse_non_negative_float(entry.get("last_action_ts")) or 0.0
         if last_ts > 0.0 and (current_ts - last_ts) < cooldown:
             active_cooldowns.append(
                 {
@@ -57,15 +68,12 @@ def collect_status_summary(
                 }
             )
 
-    recent_incidents: list[dict[str, Any]] = []
     bounded_limit = max(1, int(limit))
-    records, _ = read_audit_records(resolved_audit_path)
-    for rec in reversed(records):
+    recent_buf: deque[dict[str, Any]] = deque(maxlen=bounded_limit)
+    for _line_no, rec in iter_audit_records(resolved_audit_path):
         if rec.get("event") in _RECENT_INCIDENT_EVENTS:
-            recent_incidents.append(rec)
-            if len(recent_incidents) >= bounded_limit:
-                break
-    recent_incidents.reverse()
+            recent_buf.append(rec)
+    recent_incidents = list(recent_buf)
 
     return {
         "state_path": str(store.path),
@@ -119,7 +127,12 @@ def format_status_summary(summary: dict[str, Any]) -> str:
             dom = rec.get("domain", "?")
             tgt = rec.get("target") or rec.get("interface") or "?"
             ts = rec.get("ts", "")
-            detail = rec.get("would_execute") or rec.get("reason") or (rec.get("decision") or {}).get("action", "")
+            decision = rec.get("decision")
+            detail = (
+                rec.get("would_execute")
+                or rec.get("reason")
+                or (decision.get("action", "") if isinstance(decision, dict) else "")
+            )
             lines.append(f"  - [{ts}] {ev} {dom}:{tgt} -> {detail}")
 
     return "\n".join(lines)

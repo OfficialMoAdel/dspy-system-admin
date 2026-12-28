@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,16 +15,55 @@ MAX_STORED_TICKETS = 100
 DEFAULT_FORENSIC_EXCERPT_CHARS = 800
 SLACK_SIGNATURE_TOLERANCE_SEC = 300.0
 
-_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{4,32}$")
+TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{4,32}\Z")
+_TOKEN_RE = TOKEN_RE  # Backward-compatible alias
 
 
-def _is_approvable_action(domain: str, action: str | None) -> bool:
+def is_valid_token(token: str) -> bool:
+    """Return True if ``token`` matches the strict ChatOps ticket token allowlist."""
+    return isinstance(token, str) and bool(TOKEN_RE.match(token))
+
+
+def _safe_float(raw: Any, default: float = 0.0) -> float:
+    if raw is None or isinstance(raw, bool):
+        return default
+    try:
+        val = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return val if math.isfinite(val) else default
+
+
+def _safe_opt_float(raw: Any) -> float | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return val if math.isfinite(val) else None
+
+
+def _safe_opt_int(raw: Any) -> int | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def is_approvable_action(domain: str, action: str | None) -> bool:
+    """Return True if ``action`` is a whitelisted auto-remediable action for ``domain``."""
     if not action or action in ("none", "escalate"):
         return False
     spec = get_action_spec(action)
     if spec is None:
         return False
     return spec.domain == domain and spec.auto_remediate
+
+
+_is_approvable_action = is_approvable_action  # Backward-compatible alias
 
 
 @dataclass
@@ -151,29 +191,28 @@ class ChatOpsTicket:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ChatOpsTicket:
+        raw_diag = data.get("diagnosis")
         return cls(
-            token=str(data.get("token", "")),
-            incident_id=str(data.get("incident_id", "")),
-            domain=str(data.get("domain", "")),
-            target=str(data.get("target", "")),
-            diagnosis=dict(data.get("diagnosis") or {}),
+            token=str(data.get("token") or ""),
+            incident_id=str(data.get("incident_id") or ""),
+            domain=str(data.get("domain") or ""),
+            target=str(data.get("target") or ""),
+            diagnosis=dict(raw_diag) if isinstance(raw_diag, dict) else {},
             proposed_action=str(data["proposed_action"]) if data.get("proposed_action") else None,
-            reason=str(data.get("reason", "")),
-            forensic_excerpt=str(data.get("forensic_excerpt", "")),
-            status=str(data.get("status", "pending")),
-            created_at=float(data.get("created_at", 0.0) or 0.0),
-            expires_at=float(data.get("expires_at", 0.0) or 0.0),
+            reason=str(data.get("reason") or ""),
+            forensic_excerpt=str(data.get("forensic_excerpt") or ""),
+            status=str(data.get("status") or "pending"),
+            created_at=_safe_float(data.get("created_at"), 0.0),
+            expires_at=_safe_float(data.get("expires_at"), 0.0),
             correlation_id=str(data["correlation_id"]) if data.get("correlation_id") else None,
-            resolved_at=float(data["resolved_at"]) if data.get("resolved_at") is not None else None,
+            resolved_at=_safe_opt_float(data.get("resolved_at")),
             resolved_by=str(data["resolved_by"]) if data.get("resolved_by") else None,
             resolution_reason=str(data["resolution_reason"]) if data.get("resolution_reason") else None,
             verified_issue_type=str(data["verified_issue_type"]) if data.get("verified_issue_type") else None,
             verified_severity=str(data["verified_severity"]) if data.get("verified_severity") else None,
             verified_action=str(data["verified_action"]) if data.get("verified_action") else None,
             recovered=bool(data["recovered"]) if data.get("recovered") is not None else None,
-            telegram_message_id=(
-                int(data["telegram_message_id"]) if data.get("telegram_message_id") is not None else None
-            ),
+            telegram_message_id=_safe_opt_int(data.get("telegram_message_id")),
             slack_ts=str(data["slack_ts"]) if data.get("slack_ts") else None,
         )
 
@@ -257,4 +296,7 @@ def format_forensic_excerpt(
     raw = "\n".join(parts).strip()
     if not raw:
         return "No forensic excerpt available."
-    return sanitize_untrusted_logs(raw, max_chars=max_chars)
+    cleaned = sanitize_untrusted_logs(raw, max_chars=0)
+    if max_chars > 0 and len(cleaned) > max_chars:
+        return cleaned[:max_chars]
+    return cleaned

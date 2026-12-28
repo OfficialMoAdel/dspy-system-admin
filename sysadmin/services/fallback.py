@@ -4,6 +4,12 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING
 
+from ..config.constants import (
+    DEFAULT_MIN_TX_MBPS,
+    DEFAULT_RX_THRESHOLD,
+    DEFAULT_TX_RX_RATIO,
+)
+from ..shared.audit_io import parse_non_negative_float
 from .signatures import ActionDecision, DiagnosisResult
 
 if TYPE_CHECKING:
@@ -27,8 +33,6 @@ CONFIG_ERROR_HINTS: tuple[str, ...] = (
 
 
 def _diagnose_systemd_fallback(event: IncidentEvent) -> DiagnosisResult | None:
-    if not event.auto_remediate_allowed:
-        return None
     m = event.metrics or {}
     logs_low = (event.recent_logs or "").lower()
     if any(hint in logs_low for hint in CONFIG_ERROR_HINTS):
@@ -49,15 +53,22 @@ def _diagnose_systemd_fallback(event: IncidentEvent) -> DiagnosisResult | None:
 def _diagnose_wifi_fallback(event: IncidentEvent) -> DiagnosisResult | None:
     m = event.metrics or {}
     state = str(m.get("state", "")).lower()
-    rx = float(m.get("rx_mbps", 0.0) or 0.0)
-    tx = float(m.get("tx_mbps", 0.0) or 0.0)
     if state == "down":
         return DiagnosisResult(
             issue_detected=True,
             issue_type="interface_down",
             severity="critical",
         )
-    if state == "up" and rx < 10.0 and tx >= 50.0:
+    rx = parse_non_negative_float(m.get("rx_mbps"))
+    tx = parse_non_negative_float(m.get("tx_mbps"))
+    if rx is None or tx is None:
+        return None
+    if (
+        state == "up"
+        and rx < DEFAULT_RX_THRESHOLD
+        and tx >= DEFAULT_MIN_TX_MBPS
+        and (tx / max(rx, 0.1)) > DEFAULT_TX_RX_RATIO
+    ):
         return DiagnosisResult(
             issue_detected=True,
             issue_type="wifi_rx_degraded",
@@ -92,10 +103,7 @@ class FallbackDiagnoser:
 
 def deterministic_fallback_diagnosis(event: IncidentEvent) -> DiagnosisResult | None:
     """Strictly opt-in fallback diagnosis for unambiguous high-severity events when LLM is unreachable."""
-    handler = FALLBACK_HANDLERS_BY_DOMAIN.get(event.domain)
-    if handler is None:
-        return None
-    return handler(event)
+    return FallbackDiagnoser().diagnose(event)
 
 
 class LlmHealthGuard:

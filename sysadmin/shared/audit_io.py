@@ -15,11 +15,15 @@ def parse_non_negative_float(raw: Any) -> float | None:
         return None
     try:
         val = float(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if not math.isfinite(val) or val < 0.0:
         return None
     return val
+
+
+def _as_dict(raw: Any) -> dict[str, Any]:
+    return raw if isinstance(raw, dict) else {}
 
 
 def parse_iso_ts(raw: str | None) -> datetime | None:
@@ -43,7 +47,7 @@ def infer_domain(rec: dict[str, Any], *, metrics: dict[str, Any] | None = None) 
     dom = rec.get("domain")
     if dom:
         return str(dom)
-    m = (rec.get("metrics") or {}) if metrics is None else metrics
+    m = _as_dict(rec.get("metrics") if metrics is None else metrics)
     if "unit" in m or "active_state" in m:
         return "systemd"
     if "mount" in m or "space_pct" in m:
@@ -63,7 +67,7 @@ def infer_target(
     target = (rec.get("target") or rec.get("interface")) if include_interface else rec.get("target")
     if target:
         return str(target)
-    m = (rec.get("metrics") or {}) if metrics is None else metrics
+    m = _as_dict(rec.get("metrics") if metrics is None else metrics)
     if domain == "systemd":
         return str(m.get("unit", systemd_default))
     if domain == "disk":
@@ -76,29 +80,38 @@ def iter_audit_records(
     *,
     on_malformed: Callable[[int, str], None] | None = None,
 ) -> Iterator[tuple[int, dict[str, Any]]]:
-    """Yield ``(line_no, record)`` for every valid JSON object line in ``audit.jsonl``.
+    """Stream ``(line_no, record)`` line-by-line for every valid JSON object line in ``audit.jsonl``.
 
     ``line_no`` is 1-based physical file line numbering. Both ``JSONDecodeError``
     and valid non-dict JSON values trigger ``on_malformed(line_no, raw_line)``.
+    Undecodable byte sequences are replaced so damaged lines degrade to malformed
+    entries rather than crashing callers, and concurrent log rotation between
+    existence check and open terminates iteration cleanly.
     """
     audit_path = Path(path).expanduser()
     if not audit_path.is_file():
         return
-    for line_no, raw_line in enumerate(audit_path.read_text(encoding="utf-8").splitlines(), start=1):
-        line = raw_line.strip()
-        if not line:
-            continue
-        try:
-            rec = json.loads(line)
-        except json.JSONDecodeError:
-            if on_malformed is not None:
-                on_malformed(line_no, raw_line)
-            continue
-        if not isinstance(rec, dict):
-            if on_malformed is not None:
-                on_malformed(line_no, raw_line)
-            continue
-        yield line_no, rec
+    try:
+        fh = audit_path.open("r", encoding="utf-8", errors="replace")
+    except FileNotFoundError:
+        return
+    with fh:
+        for line_no, raw_line in enumerate(fh, start=1):
+            raw_no_nl = raw_line.rstrip("\r\n")
+            line = raw_no_nl.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                if on_malformed is not None:
+                    on_malformed(line_no, raw_no_nl)
+                continue
+            if not isinstance(rec, dict):
+                if on_malformed is not None:
+                    on_malformed(line_no, raw_no_nl)
+                continue
+            yield line_no, rec
 
 
 def read_audit_records(

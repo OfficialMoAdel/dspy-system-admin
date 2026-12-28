@@ -629,3 +629,23 @@ class TestServerFirstIdentityAndLinuxCI:
         assert "rockylinux:9" in content
         assert "visudo -cf -" in content
         assert "parse_df_percent" in content
+
+    def test_parse_env_file_skips_unmarked_default_root_outside_source_checkout(self, tmp_path, monkeypatch):
+        from sysadmin.shared import env_io
+
+        fake_site_packages = tmp_path / "site-packages"
+        fake_site_packages.mkdir()
+        (fake_site_packages / ".env").write_text("LLM_MODEL=wrong/unrelated\n", encoding="utf-8")
+
+        empty_cwd = tmp_path / "empty_cwd"
+        empty_cwd.mkdir()
+
+        # When both _DEFAULT_REPO_ROOT and _PACKAGE_ROOT point to a dir without pyproject.toml
+        # (e.g. site-packages), fallback must NOT load an unrelated .env there.
+        monkeypatch.setattr(env_io, "_DEFAULT_REPO_ROOT", fake_site_packages)
+        monkeypatch.setattr(env_io, "_PACKAGE_ROOT", fake_site_packages)
+        monkeypatch.chdir(empty_cwd)
+
+        resolved, values = env_io.parse_env_file(None)
+        assert resolved is None
+        assert values == {}

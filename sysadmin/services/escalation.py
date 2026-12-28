@@ -15,11 +15,21 @@ from ..config.constants import (
     DEFAULT_MAX_ESCALATION_ATTEMPTS,
     REMEDIATION_TIERS,
 )
+from ..shared.audit_io import parse_non_negative_float
 from ..shared.http import validate_http_url
 
 log = logging.getLogger(__name__)
 
 MAX_REMINDER_INTERVAL = 86400.0  # Cap exponential reminder backoff at 24h
+
+
+def _safe_non_negative_int(raw: Any) -> int:
+    if raw is None or isinstance(raw, bool):
+        return 0
+    try:
+        return max(0, int(raw))
+    except (TypeError, ValueError, OverflowError):
+        return 0
 
 
 @dataclass
@@ -42,8 +52,8 @@ class AttemptRecord:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> AttemptRecord:
         return cls(
-            ts=float(data.get("ts", 0.0)),
-            action=str(data.get("action", "none")),
+            ts=parse_non_negative_float(data.get("ts")) or 0.0,
+            action=str(data.get("action") or "none"),
             executed=bool(data.get("executed", False)),
             recovered=bool(data.get("recovered", False)),
             permission_error=bool(data.get("permission_error", False)),
@@ -252,9 +262,9 @@ class RemediationTracker:
             ]
         self._halted = bool(data.get("halted", False))
         self._halt_reason = str(data.get("halt_reason", "") or "")
-        self._halted_at = float(data.get("halted_at", 0.0) or 0.0)
-        self._escalated_until = float(data.get("escalated_until", 0.0) or 0.0)
-        self._reminder_count = int(data.get("reminder_count", 0) or 0)
+        self._halted_at = parse_non_negative_float(data.get("halted_at")) or 0.0
+        self._escalated_until = parse_non_negative_float(data.get("escalated_until")) or 0.0
+        self._reminder_count = _safe_non_negative_int(data.get("reminder_count"))
 
 
 def validate_webhook_url(url: str) -> bool:

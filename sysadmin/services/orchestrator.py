@@ -6,6 +6,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 from ..clients.chatops import ChatOpsOutcome, OperatorAction
@@ -93,7 +94,7 @@ class MultiDomainOrchestrator:
         clock: Callable[[], float] | None = None,
         runtime_config: OrchestratorRuntimeConfig | None = None,
         notifier: EscalationNotifier | None = None,
-    ):
+    ) -> None:
         cfg = runtime_config or OrchestratorRuntimeConfig(
             interval=max(0.0, float(interval)),
             cooldown=max(0.0, float(cooldown)),
@@ -223,7 +224,7 @@ class MultiDomainOrchestrator:
         *,
         correlation_id: str | None = None,
         diag: DiagnosisResult | None = None,
-        forensic_path: Any | None = None,
+        forensic_path: Path | str | dict[str, Any] | None = None,
         proposed_action: str | None = None,
     ) -> None:
         alert = self.notifier.send_detailed(
@@ -335,7 +336,7 @@ class MultiDomainOrchestrator:
         event: IncidentEvent,
         action: str,
         diag: DiagnosisResult,
-    ) -> Any | None:
+    ) -> Path | None:
         if self.forensics is None:
             return None
         try:

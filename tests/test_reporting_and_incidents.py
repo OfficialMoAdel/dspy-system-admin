@@ -601,3 +601,211 @@ class TestIncidentQueryEngineAndCli:
         res = query_incidents(tmp_path / "does_not_exist.jsonl")
         rendered = format_incidents(res)
         assert "Audit file does not exist yet" in rendered
+
+
+class TestPhase2AuditAndReportRobustness:
+    def test_audit_io_handles_huge_int_overflow_and_non_dict_metrics(self):
+        from sysadmin.shared.audit_io import infer_domain, infer_target, parse_non_negative_float
+
+        assert parse_non_negative_float(10**400) is None
+        assert infer_domain({"event": "decision", "metrics": 5}) == "wifi"
+        assert infer_domain({"event": "decision", "metrics": "unit"}) == "wifi"
+        assert infer_target({"event": "decision", "metrics": "oops"}, "systemd") == "unknown"
+        assert infer_target({"event": "decision", "metrics": [1, 2]}, "disk") == "/"
+
+    def test_report_tolerates_non_dict_diag_naive_utc_now_and_is_idempotent(self, tmp_path):
+        from sysadmin.services.report import _ReportAccumulator
+
+        audit_path = tmp_path / "audit.jsonl"
+        t0 = datetime(2026, 6, 1, 12, 0, 0, tzinfo=timezone.utc)
+        t1 = datetime(2026, 6, 1, 12, 0, 15, tzinfo=timezone.utc)
+        lines = [
+            json.dumps(
+                {
+                    "ts": t0.isoformat(),
+                    "event": "decision",
+                    "domain": "systemd",
+                    "target": "nginx.service",
+                    "incident_id": "inc-1",
+                    "diag": {"issue_detected": True, "issue_type": "service_crash", "severity": "critical"},
+                }
+            ),
+            json.dumps(
+                {
+                    "ts": t1.isoformat(),
+                    "event": "verification",
+                    "domain": "systemd",
+                    "target": "nginx.service",
+                    "incident_id": "inc-1",
+                    "recovered": True,
+                }
+            ),
+            json.dumps(
+                {
+                    "ts": t1.isoformat(),
+                    "event": "decision",
+                    "domain": "systemd",
+                    "target": "nginx.service",
+                    "diag": "legacy-string-diag",
+                    "metrics": 42,
+                }
+            ),
+        ]
+        audit_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        # Naive `now` treated as UTC without host-timezone shift
+        naive_now = datetime(2026, 6, 1, 13, 0, 0)
+        summary = generate_report(audit_path, days=1.0, now=naive_now)
+        assert summary["generated_at"] == "2026-06-01T13:00:00+00:00"
+        assert summary["decisions"]["total"] == 2
+        assert summary["mttr"]["count"] == 1
+        assert summary["targets"]["systemd:nginx.service"]["mttr"]["count"] == 1
+
+        # Calling _ReportAccumulator.to_summary() twice is strictly idempotent
+        acc = _ReportAccumulator(
+            path=audit_path,
+            days=1.0,
+            mode=None,
+            domain=None,
+            include_simulated=True,
+            now_utc=datetime(2026, 6, 1, 13, 0, 0, tzinfo=timezone.utc),
+        )
+        for line in lines:
+            acc.ingest(json.loads(line))
+        s1 = acc.to_summary()
+        s2 = acc.to_summary()
+        assert s1 == s2
+        assert s2["targets"]["systemd:nginx.service"]["mttr"]["count"] == 1
+
+    def test_audit_dataset_tolerates_non_dict_diag_and_decision(self, tmp_path):
+        from sysadmin.services.audit_dataset import extract_verified_incidents
+
+        audit_path = tmp_path / "audit.jsonl"
+        audit_path.write_text(
+            "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "event": "decision",
+                            "incident_id": "inc-bad-1",
+                            "domain": "systemd",
+                            "target": "nginx.service",
+                            "metrics": {"unit": "nginx.service"},
+                            "diag": "corrupt-diag",
+                            "decision": "corrupt-decision",
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "event": "decision",
+                            "incident_id": "inc-ok-1",
+                            "domain": "systemd",
+                            "target": "nginx.service",
+                            "metrics": {"unit": "nginx.service"},
+                            "diag": {"issue_detected": True, "issue_type": "service_crash", "severity": "critical"},
+                            "decision": "corrupt-decision",
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "event": "verification",
+                            "incident_id": "inc-ok-1",
+                            "recovered": True,
+                        }
+                    ),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        extracted = extract_verified_incidents(audit_path, only_recovered=True)
+        assert len(extracted) == 2
+        by_id = {r["incident_id"]: r for r in extracted}
+        assert by_id["inc-ok-1"]["expected_action"] == "none"
+
+
+class TestPhase3And4StreamingAndFormatting:
+    def test_iter_audit_records_streams_replaces_bad_utf8_strips_newlines_and_handles_rotation(self, tmp_path):
+        from sysadmin.shared.audit_io import iter_audit_records
+
+        audit_path = tmp_path / "audit.jsonl"
+        audit_path.write_bytes(
+            b'{"event": "decision", "id": 1}\n'
+            b"\xff\xfe not-valid-json\r\n"
+            b"[1, 2, 3]\n"
+            b'{"event": "verification", "id": 2}\n'
+        )
+        malformed: list[tuple[int, str]] = []
+        records = list(
+            iter_audit_records(
+                audit_path,
+                on_malformed=lambda line_no, raw: malformed.append((line_no, raw)),
+            )
+        )
+        assert [(ln, r["id"]) for ln, r in records] == [(1, 1), (4, 2)]
+        assert [ln for ln, _ in malformed] == [2, 3]
+        assert all("\n" not in raw and "\r" not in raw for _, raw in malformed)
+
+        # Simulated log rotation between is_file() and open() returns cleanly
+        with patch("pathlib.Path.open", side_effect=FileNotFoundError("rotated")):
+            assert list(iter_audit_records(audit_path)) == []
+
+    def test_report_format_all_time_and_streaming_malformed_count(self, tmp_path):
+        audit_path = tmp_path / "audit.jsonl"
+        audit_path.write_text(
+            '{"event": "decision", "domain": "disk", "target": "/", "diag": {"issue_detected": false}}\n'
+            "{corrupt json\n",
+            encoding="utf-8",
+        )
+        summary = generate_report(audit_path, days=0)
+        assert summary["total_records"] == 1
+        assert summary["malformed_lines"] == 1
+        rendered = format_report(summary)
+        assert "SysAdmin Audit Report (all time)" in rendered
+        assert "last 0 days" not in rendered
+
+    def test_audit_dataset_logs_line_number_on_malformed_jsonl(self, tmp_path, caplog):
+        import logging
+
+        from sysadmin.services.audit_dataset import load_audit_records
+
+        audit_path = tmp_path / "audit.jsonl"
+        audit_path.write_text(
+            '{"event": "decision"}\n'
+            "bad-line-here\n",
+            encoding="utf-8",
+        )
+        with caplog.at_level(logging.WARNING, logger="sysadmin.services.audit_dataset"):
+            recs = load_audit_records(audit_path)
+        assert len(recs) == 1
+        assert any("line 2" in m for m in caplog.messages)
+
+    def test_status_service_streams_bounded_recent_incidents_in_chronological_order(self, tmp_path):
+        from sysadmin.services.status_service import collect_status_summary
+
+        audit_path = tmp_path / "audit.jsonl"
+        state_path = tmp_path / "state.json"
+        lines = []
+        for idx in range(10):
+            lines.append(
+                json.dumps(
+                    {
+                        "event": "decision",
+                        "domain": "systemd",
+                        "target": f"svc-{idx}.service",
+                        "ts": f"2026-06-01T12:00:{idx:02d}+00:00",
+                    }
+                )
+            )
+            lines.append(json.dumps({"event": "intent", "domain": "systemd", "target": f"svc-{idx}.service"}))
+        audit_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        summary = collect_status_summary(
+            state_path=state_path,
+            audit_path=audit_path,
+            cooldown=300.0,
+            default_domains=["systemd"],
+            limit=3,
+        )
+        targets = [rec["target"] for rec in summary["recent_incidents"]]
+        assert targets == ["svc-7.service", "svc-8.service", "svc-9.service"]

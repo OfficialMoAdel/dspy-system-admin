@@ -15,11 +15,11 @@ from ..config.constants import (
     DEFAULT_RX_THRESHOLD,
     DEFAULT_TX_RX_RATIO,
 )
+from ..config.constants import DEFAULT_MIN_TX_MBPS as DEFAULT_MIN_TX_MBPS
 from ..shared.distro import resolve_binary
 
 log = logging.getLogger(__name__)
 
-DEFAULT_MIN_TX_MBPS = 50.0
 _BITRATE_RE_TEMPLATE = r"{label} bitrate:\s+([\d.]+)(?:\s*(kBit/s|MBit/s|GBit/s))?"
 
 

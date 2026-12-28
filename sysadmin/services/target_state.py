@@ -17,6 +17,7 @@ from ..config.constants import (
     DEFAULT_POLL_INTERVAL,
     DEFAULT_POST_RESET_SLEEP,
 )
+from ..shared.audit_io import parse_non_negative_float
 from ..storage.state import StateStore, make_target_key, parse_target_key
 from .escalation import RemediationTracker
 
@@ -123,7 +124,7 @@ class TargetStateCoordinator:
                 continue
             tracker = self.get_tracker(domain, target)
             tracker.load_state_dict(entry)
-            last_ts = float(entry.get("last_action_ts", 0.0) or 0.0)
+            last_ts = parse_non_negative_float(entry.get("last_action_ts")) or 0.0
             if last_ts > 0.0:
                 self._last_action_ts[(domain, target)] = last_ts
         if self._chatops is not None and isinstance(data.get("chatops"), dict):
@@ -132,30 +133,30 @@ class TargetStateCoordinator:
     def persist(self, now: float) -> None:
         if self._state_store is None:
             return
-        existing = self._state_store.load()
-        targets_map: dict[str, Any] = dict(existing.get("targets") or {})
-        all_keys = set(self._trackers.keys()) | set(self._last_action_ts.keys())
-        for domain, target in all_keys:
-            canonical = make_target_key(domain, target)
-            tracker = self.get_tracker(domain, target)
-            entry = tracker.to_state_dict(now)
-            entry["domain"] = domain
-            entry["target"] = target
-            entry["last_action_ts"] = float(self._last_action_ts.get((domain, target), 0.0))
-            targets_map[canonical] = entry
 
-        chatops_state = (
-            self._chatops.to_state_dict()
-            if self._chatops is not None
-            else existing.get("chatops", {"telegram_offset": 0, "tickets": {}})
-        )
-        payload = {
-            "active_plugins": sorted(self._plugins.keys()),
-            "mode": self._config.mode_name,
-            "targets": targets_map,
-            "chatops": chatops_state,
-        }
-        self._state_store.save(payload)
+        def _merge_state(existing: dict[str, Any]) -> None:
+            targets_map: dict[str, Any] = dict(existing.get("targets") or {})
+            all_keys = set(self._trackers.keys()) | set(self._last_action_ts.keys())
+            for domain, target in all_keys:
+                canonical = make_target_key(domain, target)
+                tracker = self.get_tracker(domain, target)
+                entry = tracker.to_state_dict(now)
+                entry["domain"] = domain
+                entry["target"] = target
+                entry["last_action_ts"] = float(self._last_action_ts.get((domain, target), 0.0))
+                targets_map[canonical] = entry
+
+            chatops_state = (
+                self._chatops.to_state_dict()
+                if self._chatops is not None
+                else existing.get("chatops", {"telegram_offset": 0, "tickets": {}})
+            )
+            existing["active_plugins"] = sorted(self._plugins.keys())
+            existing["mode"] = self._config.mode_name
+            existing["targets"] = targets_map
+            existing["chatops"] = chatops_state
+
+        self._state_store.update(_merge_state)
 
     def sync_external_ack(self, domain: str, target: str) -> None:
         """If ``sysadmin ack`` cleared a halt in state.json from another process, honor it."""

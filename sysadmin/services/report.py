@@ -12,9 +12,9 @@ from typing import Any
 from ..shared.audit_io import (
     infer_domain,
     infer_target,
+    iter_audit_records,
     parse_iso_ts,
     parse_non_negative_float,
-    read_audit_records,
 )
 
 log = logging.getLogger(__name__)
@@ -108,7 +108,6 @@ class _ReportAccumulator:
         self._incident_recovered_ts: dict[str, datetime] = {}
         self._llm_latencies_ms: list[float] = []
         self._target_latencies_ms: dict[str, list[float]] = {}
-        self._target_mttr_sec: dict[str, list[float]] = {}
         self._target_action_counts: dict[str, list[int]] = {}  # key -> [succeeded, failed]
 
     def _target_bucket(self, dom: str, tgt: str) -> dict[str, Any]:
@@ -126,7 +125,6 @@ class _ReportAccumulator:
                 "unrecovered": 0,
             }
             self._target_latencies_ms[key] = []
-            self._target_mttr_sec[key] = []
             self._target_action_counts[key] = [0, 0]
         return self.by_target[key]
 
@@ -190,7 +188,8 @@ class _ReportAccumulator:
         self.decisions_total += 1
         bucket = self._target_bucket(dom, tgt)
         bucket["decisions"] += 1
-        diag = rec.get("diag") or {}
+        raw_diag = rec.get("diag")
+        diag = raw_diag if isinstance(raw_diag, dict) else {}
         if diag.get("issue_detected"):
             self.issues_detected += 1
             bucket["issues_detected"] += 1
@@ -250,6 +249,7 @@ class _ReportAccumulator:
     def to_summary(self) -> dict[str, Any]:
         # Correlate MTTR samples per incident_id (first decision -> first recovered verification)
         overall_mttr_sec: list[float] = []
+        target_mttr_sec: dict[str, list[float]] = {}
         for inc_id, (dec_ts, t_key) in self._incident_decision_ts.items():
             rec_ts = self._incident_recovered_ts.get(inc_id)
             if rec_ts is None:
@@ -257,16 +257,22 @@ class _ReportAccumulator:
             delta_sec = (rec_ts - dec_ts).total_seconds()
             if delta_sec >= 0.0:
                 overall_mttr_sec.append(delta_sec)
-                if t_key in self._target_mttr_sec:
-                    self._target_mttr_sec[t_key].append(delta_sec)
+                target_mttr_sec.setdefault(t_key, []).append(delta_sec)
 
-        # Enrich each target bucket with reliability rates, MTTR, and LLM latency stats
-        for t_key, info in self.by_target.items():
+        # Build pure per-target summary copies (idempotent across repeated to_summary() calls)
+        targets_out: dict[str, dict[str, Any]] = {}
+        for t_key, raw_info in sorted(self.by_target.items()):
+            info = {
+                **raw_info,
+                "shadow_actions": dict(raw_info["shadow_actions"]),
+                "executed_actions": dict(raw_info["executed_actions"]),
+            }
             ok_cnt, fail_cnt = self._target_action_counts.get(t_key, [0, 0])
             info["action_success_rate"] = _safe_rate(ok_cnt, ok_cnt + fail_cnt)
             info["recovery_rate"] = _safe_rate(info["recovered"], info["recovered"] + info["unrecovered"])
-            info["mttr"] = _summarize_metric(self._target_mttr_sec.get(t_key, []), suffix="sec")
+            info["mttr"] = _summarize_metric(target_mttr_sec.get(t_key, []), suffix="sec")
             info["llm_latency"] = _summarize_metric(self._target_latencies_ms.get(t_key, []), suffix="ms")
+            targets_out[t_key] = info
 
         return {
             "audit_path": str(self.path),
@@ -312,7 +318,7 @@ class _ReportAccumulator:
             "correlated_holds": self.correlated_holds,
             "human_resolutions": self.human_resolutions,
             "errors": self.errors,
-            "targets": dict(sorted(self.by_target.items())),
+            "targets": targets_out,
         }
 
 
@@ -327,7 +333,10 @@ def generate_report(
 ) -> dict[str, Any]:
     """Summarize audit.jsonl events over the last `days` days per domain/target and mode."""
     path = Path(audit_path).expanduser()
-    now_utc = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    base_now = now or datetime.now(timezone.utc)
+    if base_now.tzinfo is None:
+        base_now = base_now.replace(tzinfo=timezone.utc)
+    now_utc = base_now.astimezone(timezone.utc)
     acc = _ReportAccumulator(
         path=path,
         days=days,
@@ -336,8 +345,10 @@ def generate_report(
         include_simulated=include_simulated,
         now_utc=now_utc,
     )
-    records, acc.malformed_lines = read_audit_records(path)
-    for rec in records:
+    def _count_malformed(_line_no: int, _raw_line: str) -> None:
+        acc.malformed_lines += 1
+
+    for _line_no, rec in iter_audit_records(path, on_malformed=_count_malformed):
         acc.ingest(rec)
     return acc.to_summary()
 
@@ -345,7 +356,12 @@ def generate_report(
 def format_report(summary: dict[str, Any]) -> str:
     """Format a report summary dict into a readable operator terminal table."""
     lines: list[str] = []
-    lines.append(f"SysAdmin Audit Report (last {summary['window_days']:g} days)")
+    window_label = (
+        f"last {summary['window_days']:g} days"
+        if summary["window_days"] > 0
+        else "all time"
+    )
+    lines.append(f"SysAdmin Audit Report ({window_label})")
     lines.append(f"  Audit file:        {summary['audit_path']}")
     if not summary["file_exists"]:
         lines.append("  Status:            Audit file does not exist yet (0 events).")

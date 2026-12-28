@@ -58,10 +58,9 @@ def build_daemon_orchestrator(
     options: DaemonOptions,
 ) -> MultiDomainOrchestrator:
     """Assemble plugins, storage, safety gates, and ``MultiDomainOrchestrator``."""
-    from sysadmin.services import agent, orchestrator
-
     from ..clients.executor import SecureExecutor
     from ..plugins import DiskPlugin, SystemdPlugin, WiFiPlugin
+    from ..services import agent, orchestrator
     from ..services.chatops_service import ChatOpsManager
     from ..services.config_drift import ConfigDriftGate
     from ..services.metrics import PrometheusTextfileExporter

@@ -45,8 +45,8 @@ MAX_LIMIT = 200
 MAX_DAYS = 3650.0
 DEFAULT_FORENSIC_EXCERPT_CHARS = 1200
 
-_INCIDENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
-_TARGET_RE = re.compile(r"^[A-Za-z0-9_./:@-]{1,128}$")
+_INCIDENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
+_TARGET_RE = re.compile(r"^[A-Za-z0-9_./:@-]{1,128}\Z")
 
 
 def validate_query_params(

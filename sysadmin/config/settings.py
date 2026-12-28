@@ -8,7 +8,6 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from ..shared.env_io import load_env_file as load_env_file
 from ..shared.env_io import parse_env_file as parse_env_file
 from .constants import (
     DEFAULT_ALLOWED_SERVICES,

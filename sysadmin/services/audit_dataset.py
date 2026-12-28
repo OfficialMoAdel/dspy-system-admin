@@ -18,7 +18,9 @@ def load_audit_records(audit_path: str | Path) -> list[dict[str, Any]]:
     path = Path(audit_path).expanduser()
     records, _ = read_audit_records(
         path,
-        on_malformed=lambda _line_no, _raw: log.warning("Skipping malformed JSONL line in %s", path),
+        on_malformed=lambda line_no, _raw: log.warning(
+            "Skipping malformed JSONL line %d in %s", line_no, path
+        ),
     )
     return records
 
@@ -32,7 +34,8 @@ def _build_incident_record(
     human_verified: bool = False,
     resolution_reason: str | None = None,
 ) -> dict[str, Any]:
-    metrics = decision_rec.get("metrics") or {}
+    raw_metrics = decision_rec.get("metrics")
+    metrics = raw_metrics if isinstance(raw_metrics, dict) else {}
     domain = infer_domain(decision_rec, metrics=metrics)
     target = infer_target(
         decision_rec,
@@ -71,7 +74,8 @@ def _build_incident_record(
             "previous_attempts": previous_attempts,
         }
 
-    diag_payload = dict(decision_rec.get("diag") or {})
+    raw_diag = decision_rec.get("diag")
+    diag_payload = dict(raw_diag) if isinstance(raw_diag, dict) else {}
     if diagnosis_override:
         diag_payload.update(diagnosis_override)
 
@@ -141,9 +145,10 @@ def extract_verified_incidents(
         inc_id = rec.get("incident_id")
 
         if event == "decision":
-            diag = rec.get("diag") or {}
+            raw_diag = rec.get("diag")
+            diag = raw_diag if isinstance(raw_diag, dict) else {}
             metrics = rec.get("metrics")
-            if not metrics:
+            if not isinstance(metrics, dict) or not metrics:
                 if inc_id is None:
                     legacy_pending = None
                 continue
@@ -179,9 +184,10 @@ def extract_verified_incidents(
             if only_recovered and not recovered:
                 continue
 
+            matched_dec_obj = matched_decision.get("decision")
             expected_action = rec.get("action") or (
-                matched_decision.get("decision") or {}
-            ).get("action", "none")
+                matched_dec_obj.get("action", "none") if isinstance(matched_dec_obj, dict) else "none"
+            )
             built = _build_incident_record(
                 matched_decision,
                 expected_action=expected_action,
@@ -222,8 +228,11 @@ def extract_verified_incidents(
             elif resolution == "resolved_manually":
                 expected_action = "escalate"
             else:
+                matched_dec_obj = matched_decision.get("decision")
                 expected_action = str(
-                    (matched_decision.get("decision") or {}).get("action", "escalate")
+                    matched_dec_obj.get("action", "escalate")
+                    if isinstance(matched_dec_obj, dict)
+                    else "escalate"
                 )
 
             built = _build_incident_record(

@@ -422,3 +422,191 @@ class TestMultiDistroExecutorAndDiskPlugin:
     def test_disk_plugin_uses_distro_cache_dir(self):
         plugin = DiskPlugin(pkg_manager="dnf")
         assert plugin.pkg_manager.cache_dir == "/var/cache/dnf"
+
+
+class TestPhase1SecurityHardening:
+    def test_http_helpers_reject_non_http_schemes_and_strip_whitespace(self):
+        from sysadmin.shared import http
+
+        with patch("sysadmin.shared.http.urllib.request.urlopen") as mock_open:
+            status, detail = http.http_get_text("file:///etc/passwd")
+            assert status == 0
+            assert "invalid url" in detail
+
+            status2, _ = http.http_get_text("ftp://example.test/resource")
+            assert status2 == 0
+
+            with pytest.raises(ValueError, match="Invalid or unsupported HTTP"):
+                http.http_post_status("file:///etc/passwd", {"a": 1})
+
+            with pytest.raises(ValueError, match="Invalid or unsupported HTTP"):
+                http.http_json_post("file:///etc/passwd", {"a": 1})
+
+            mock_open.assert_not_called()
+
+        class _FakeResp:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                return False
+
+            def read(self, _n=-1):
+                return b'{"ok": true}'
+
+        captured_urls: list[str] = []
+
+        def fake_urlopen(req, timeout=None):
+            captured_urls.append(req.full_url)
+            return _FakeResp()
+
+        with patch("sysadmin.shared.http.urllib.request.urlopen", side_effect=fake_urlopen):
+            assert http.http_get_text("  https://example.test/api/tags  ") == (200, '{"ok": true}')
+            assert http.http_post_status("  https://example.test/hook  ", {"k": "v"}) == 200
+            assert http.http_json_post("  https://example.test/json  ", {"k": "v"}) == (200, {"ok": True})
+
+        assert captured_urls == [
+            "https://example.test/api/tags",
+            "https://example.test/hook",
+            "https://example.test/json",
+        ]
+
+    def test_security_regexes_reject_trailing_newlines(self):
+        from sysadmin.clients.chatops.models import _TOKEN_RE
+        from sysadmin.clients.chatops.telegram_client import _CALLBACK_RE
+        from sysadmin.services.incidents import _INCIDENT_ID_RE, _TARGET_RE
+        from sysadmin.shared.validation import (
+            SAFE_DRIVER_RE,
+            SAFE_IFACE_RE,
+            SAFE_SERVICE_RE,
+            SAFE_USER_RE,
+        )
+
+        assert SAFE_USER_RE.match("sysadmin-agent") is not None
+        assert SAFE_USER_RE.match("sysadmin-agent\n") is None
+        assert SAFE_IFACE_RE.match("wlP9s9") is not None
+        assert SAFE_IFACE_RE.match("wlP9s9\n") is None
+        assert SAFE_DRIVER_RE.match("mt7925e") is not None
+        assert SAFE_DRIVER_RE.match("mt7925e\n") is None
+        assert SAFE_SERVICE_RE.match("nginx.service") is not None
+        assert SAFE_SERVICE_RE.match("nginx.service\n") is None
+        assert _TOKEN_RE.match("abcd1234") is not None
+        assert _TOKEN_RE.match("abcd1234\n") is None
+        assert _CALLBACK_RE.match("approve:abcd1234") is not None
+        assert _CALLBACK_RE.match("approve:abcd1234\n") is None
+        assert _INCIDENT_ID_RE.match("inc-001") is not None
+        assert _INCIDENT_ID_RE.match("inc-001\n") is None
+        assert _TARGET_RE.match("nginx.service") is not None
+        assert _TARGET_RE.match("nginx.service\n") is None
+
+    def test_write_text_atomic_cleans_up_tmp_on_non_oserror_failures(self, tmp_path):
+        from sysadmin.shared.atomic_io import write_text_atomic
+
+        target = tmp_path / "state.json"
+        target.write_text("original", encoding="utf-8")
+
+        with pytest.raises(UnicodeEncodeError):
+            write_text_atomic(target, "\ud800", mode=0o600, fsync=False)
+        assert target.read_text(encoding="utf-8") == "original"
+        assert list(tmp_path.glob("*.tmp")) == []
+
+        with pytest.raises(ValueError):
+            write_text_atomic(target, "hello", mode=0o600, fsync=False, newline="INVALID")
+        assert target.read_text(encoding="utf-8") == "original"
+        assert list(tmp_path.glob("*.tmp")) == []
+
+    def test_write_text_atomic_posix_restrictive_create_enforces_fchmod_and_closes_fd(self, tmp_path, monkeypatch):
+        import os
+
+        from sysadmin.shared import atomic_io
+
+        target = tmp_path / "secret.json"
+        events: list[tuple[str, int]] = []
+        real_close = os.close
+
+        def fake_fchmod(fd: int, mode: int) -> None:
+            events.append(("fchmod", mode))
+
+        def tracking_close(fd: int) -> None:
+            events.append(("close", fd))
+            real_close(fd)
+
+        monkeypatch.setattr(atomic_io, "_is_posix", lambda: True)
+        monkeypatch.setattr(atomic_io.os, "fchmod", fake_fchmod, raising=False)
+        monkeypatch.setattr(atomic_io.os, "close", tracking_close)
+
+        # Case 1: fdopen raises ValueError -> raw fd must be closed and temp file unlinked
+        def failing_fdopen(_fd: int, *_args, **_kwargs):
+            raise ValueError("invalid newline")
+
+        monkeypatch.setattr(atomic_io.os, "fdopen", failing_fdopen)
+        with pytest.raises(ValueError, match="invalid newline"):
+            atomic_io.write_text_atomic(target, "secret", mode=0o600, fsync=False, restrictive_create=True)
+
+        assert ("fchmod", 0o600) in events
+        assert any(kind == "close" for kind, _ in events)
+        assert not target.exists()
+        assert list(tmp_path.glob("*.tmp")) == []
+
+
+class TestPhase2CorrectnessAndResilience:
+    def test_generate_sudoers_and_doctor_reject_non_service_units_without_double_suffix(self):
+        from sysadmin.config import AppConfig
+        from sysadmin.services.doctor import _expected_sudoers_markers
+
+        with pytest.raises(ValueError, match="Invalid systemd service"):
+            generate_sudoers(
+                user="sysadmin-agent",
+                allowed_services=["backup.timer"],
+                domains=["systemd"],
+            )
+
+        cfg = AppConfig(domains=["systemd"], allowed_services=["nginx", "backup.timer"])
+        markers = _expected_sudoers_markers(cfg, which_fn=lambda name: f"/usr/bin/{name}")
+        assert "/usr/bin/systemctl restart nginx.service" in markers
+        assert "/usr/bin/systemctl restart backup.timer" in markers
+        assert "/usr/bin/systemctl restart backup.timer.service" not in markers
+
+    def test_ping_host_darwin_uses_ms_timeout_and_b_interface_flag(self):
+        from sysadmin.shared.net import ping_host
+
+        with (
+            patch("sysadmin.shared.net.platform.system", return_value="Darwin"),
+            patch("sysadmin.shared.net.subprocess.run") as mock_run,
+        ):
+            mock_run.return_value = subprocess.CompletedProcess(["ping"], 0)
+            assert ping_host("192.168.1.1", iface="en0", timeout=3) is True
+            cmd = mock_run.call_args[0][0]
+            assert cmd == ["ping", "-b", "en0", "-c", "1", "-W", "3000", "192.168.1.1"]
+
+    def test_notifier_dry_run_validates_webhook_url_scheme(self):
+        from sysadmin.clients.notifier import EscalationNotifier
+
+        notifier = EscalationNotifier(webhook_url="ftp://invalid.example.test/hook", dry_run=True)
+        res_bad = notifier.send_detailed("nginx.service", "crash", domain="systemd")
+        assert res_bad.notified is True
+        assert res_bad.webhook_notified is False
+
+        res_ok = notifier.send_detailed(
+            "nginx.service",
+            "crash",
+            webhook_url="https://hooks.example.test/alert",
+            domain="systemd",
+        )
+        assert res_ok.webhook_notified is True
+
+    def test_ping_host_surfaces_programming_errors_while_catching_subprocess_and_os_errors(self):
+        from sysadmin.shared.net import ping_host
+
+        for exc in (
+            subprocess.CalledProcessError(1, ["ping"]),
+            subprocess.TimeoutExpired(["ping"], 2),
+            FileNotFoundError("ping missing"),
+        ):
+            with patch("sysadmin.shared.net.subprocess.run", side_effect=exc):
+                assert ping_host("127.0.0.1") is False
+
+        with pytest.raises(TypeError):
+            ping_host("127.0.0.1", timeout="bad")  # type: ignore[arg-type]

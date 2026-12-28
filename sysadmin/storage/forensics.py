@@ -18,8 +18,6 @@ DEFAULT_FORENSICS_DIR = "artifacts/forensics"
 DEFAULT_MAX_SNAPSHOTS = 50
 DEFAULT_SECTION_MAX_CHARS = 4000
 
-_safe_filename = safe_filename
-
 ProbeSpecProvider = Callable[[str], list[tuple[str, list[str]]]]
 
 
@@ -108,7 +106,10 @@ class ForensicCollector:
             }
 
         provider = self._probe_providers.get(domain, _default_fallback_probes)
-        return {name: self._run_probe(cmd) for name, cmd in provider(target)}
+        try:
+            return {name: self._run_probe(cmd) for name, cmd in provider(target)}
+        except Exception as e:
+            return {"probe_error": f"<probe provider failed: {e}>"[: self.max_section_chars]}
 
     def _enforce_retention(self) -> None:
         try:
@@ -146,7 +147,7 @@ class ForensicCollector:
             "recent_logs": (recent_logs or "")[: self.max_section_chars],
             "probes": self._collect_probes(domain, target),
         }
-        encoded = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+        encoded = json.dumps(payload, ensure_ascii=False, indent=2, default=str) + "\n"
         out_path = self.output_dir / safe_filename(incident_id)
 
         try:

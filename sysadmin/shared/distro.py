@@ -7,6 +7,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
+from .units import normalize_unit_name
 from .validation import (
     SAFE_DRIVER_RE,
     SAFE_IFACE_RE,
@@ -217,7 +218,7 @@ def generate_sudoers(
     validated_services: list[str] = []
     if "systemd" in domain_set:
         for svc in raw_services:
-            unit = svc if svc.endswith(".service") else f"{svc}.service"
+            unit = normalize_unit_name(svc)
             if not SAFE_SERVICE_RE.match(unit):
                 raise ValueError(
                     f"Invalid systemd service '{svc}': wildcards, spaces, and shell/sudoers metacharacters are forbidden."

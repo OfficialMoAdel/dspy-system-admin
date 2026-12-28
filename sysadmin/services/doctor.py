@@ -17,6 +17,7 @@ from typing import Any, Literal
 from ..config import AppConfig
 from ..shared.distro import detect_package_manager, get_pkg_clean_command, resolve_binary
 from ..shared.http import http_get_text
+from ..shared.units import normalize_unit_name
 
 CheckStatus = Literal["OK", "WARN", "FAIL"]
 
@@ -179,7 +180,7 @@ def _expected_sudoers_markers(
     if "systemd" in cfg.domains:
         systemctl_bin = resolve_binary("systemctl", "/usr/bin/systemctl", which_fn=which_fn)
         for svc in cfg.allowed_services:
-            clean = svc if svc.endswith(".service") else f"{svc}.service"
+            clean = normalize_unit_name(svc)
             markers.append(f"{systemctl_bin} restart {clean}")
     if "disk" in cfg.domains:
         journalctl_bin = resolve_binary("journalctl", "/usr/bin/journalctl", which_fn=which_fn)

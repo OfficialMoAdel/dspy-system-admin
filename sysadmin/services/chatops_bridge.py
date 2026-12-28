@@ -10,6 +10,8 @@ from ..clients.chatops import ChatOpsOutcome, ChatOpsTicket, OperatorAction
 from .chatops_service import ChatOpsManager
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from ..clients.executor import SecureExecutor
     from ..plugins.base import DomainPlugin, IncidentEvent
     from ..storage.audit import AuditLogger
@@ -68,7 +70,7 @@ class ChatOpsActionBridge:
         incident_id: str,
         correlation_id: str | None = None,
         diag: DiagnosisResult | None = None,
-        forensic_path: Any | None = None,
+        forensic_path: Path | str | dict[str, Any] | None = None,
         proposed_action: str | None = None,
         capture_forensics_fn: Callable[..., Any] | None = None,
     ) -> bool:
@@ -180,7 +182,7 @@ class ChatOpsActionBridge:
             correlation_id=ticket.correlation_id,
         )
 
-    def process_action(self, op: OperatorAction) -> ChatOpsOutcome:
+    def process_action(self, op: OperatorAction, *, _persist: bool = True) -> ChatOpsOutcome:
         """Apply a single operator ChatOps decision (from Telegram poll or Slack interaction)."""
         if self._chatops is None:
             return ChatOpsOutcome(
@@ -200,15 +202,22 @@ class ChatOpsActionBridge:
             on_resolve=lambda ticket, reason: self._resolve_ticket(ticket, actor=op.actor, reason=reason),
             audit=self._audit,
         )
-        self._state_coordinator.persist(float(self._clock()))
+        if _persist:
+            self._state_coordinator.persist(float(self._clock()))
         return outcome
 
     def poll(self) -> list[ChatOpsOutcome]:
         """Poll outbound Telegram updates and process any authorized operator interactions."""
         if self._chatops is None or not self._chatops.telegram_enabled:
             return []
+        prev_offset = self._chatops.telegram_client.offset
         actions = self._chatops.poll_telegram()
-        outcomes = [self.process_action(op) for op in actions]
-        if actions or outcomes:
+        outcomes: list[ChatOpsOutcome] = []
+        for op in actions:
+            try:
+                outcomes.append(self.process_action(op, _persist=False))
+            except Exception:
+                log.exception("ChatOps action %s failed for token %s", op.verb, op.token)
+        if actions or self._chatops.telegram_client.offset != prev_offset:
             self._state_coordinator.persist(float(self._clock()))
         return outcomes

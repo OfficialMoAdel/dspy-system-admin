@@ -9,7 +9,7 @@ from typing import Any
 
 def validate_http_url(url: str) -> bool:
     """Return True only for well-formed ``http://`` or ``https://`` URLs."""
-    if not url or not url.strip():
+    if not isinstance(url, str) or not url.strip():
         return False
     parsed = urllib.parse.urlparse(url.strip())
     return parsed.scheme in ("http", "https") and bool(parsed.netloc)
@@ -21,7 +21,13 @@ def http_post_status(
     headers: dict[str, str] | None = None,
     timeout: float = 5.0,
 ) -> int:
-    """POST JSON ``payload`` and return the HTTP status code without reading the response body."""
+    """POST JSON ``payload`` and return the HTTP status code without reading the response body.
+
+    Raises ``ValueError`` for non-HTTP(S) URLs and ``urllib.error.HTTPError`` /
+    ``urllib.error.URLError`` on non-2xx or transport errors.
+    """
+    if not validate_http_url(url):
+        raise ValueError(f"Invalid or unsupported HTTP(S) URL: {url!r}")
     req_headers = {"Content-Type": "application/json"}
     if headers:
         req_headers.update(headers)
@@ -37,12 +43,18 @@ def http_json_post(
     headers: dict[str, str] | None = None,
     timeout: float = 5.0,
 ) -> tuple[int, dict[str, Any]]:
-    """POST JSON ``payload`` and return ``(status, parsed_json_dict)``."""
+    """POST JSON ``payload`` and return ``(status, parsed_json_dict)``.
+
+    Raises ``ValueError`` for non-HTTP(S) URLs and ``urllib.error.HTTPError`` /
+    ``urllib.error.URLError`` on non-2xx or transport errors.
+    """
+    if not validate_http_url(url):
+        raise ValueError(f"Invalid or unsupported HTTP(S) URL: {url!r}")
     req_headers = {"Content-Type": "application/json"}
     if headers:
         req_headers.update(headers)
     encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    req = urllib.request.Request(url, data=encoded, headers=req_headers, method="POST")
+    req = urllib.request.Request(url.strip(), data=encoded, headers=req_headers, method="POST")
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         raw = resp.read().decode("utf-8", errors="replace")
         try:
@@ -56,8 +68,10 @@ def http_json_post(
 
 def http_get_text(url: str, timeout: float = 3.0, max_bytes: int = 32768) -> tuple[int, str]:
     """GET ``url`` up to ``max_bytes`` and return ``(status, text)``, or ``(0, error)`` on failure."""
+    if not validate_http_url(url):
+        return 0, f"invalid url: {url!r}"
     try:
-        req = urllib.request.Request(url, method="GET")
+        req = urllib.request.Request(url.strip(), method="GET")
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             body = resp.read(max_bytes).decode("utf-8", errors="replace")
             return int(resp.status), body

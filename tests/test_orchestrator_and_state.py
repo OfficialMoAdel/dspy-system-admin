@@ -1269,3 +1269,151 @@ class TestForensicSnapshot:
 
         records = [json.loads(ln) for ln in audit_path.read_text(encoding="utf-8").splitlines()]
         assert any(r["event"] == "intent" and r["action"] == "journal_vacuum" for r in records)
+
+
+class TestPhase2FallbackForensicsAndStateRobustness:
+    def test_fallback_escalates_monitor_only_systemd_and_guards_wifi_metrics_and_ratio(self, tmp_path):
+        from sysadmin.services.fallback import FallbackDiagnoser
+
+        fb = FallbackDiagnoser()
+        # #52: Monitor-only systemd crash still produces a diagnosis so PolicyEngine escalates
+        mon_only_event = IncidentEvent(
+            domain="systemd",
+            target="sshd.service",
+            metrics={"unit": "sshd.service", "active_state": "failed"},
+            recent_logs="sshd segfault",
+            auto_remediate_allowed=False,
+        )
+        diag = fb.diagnose(mon_only_event)
+        assert diag is not None and diag.issue_type == "service_crash"
+
+        audit_path = tmp_path / "mon_only_fallback.jsonl"
+        audit = AuditLogger(str(audit_path))
+        exe = SecureExecutor(audit, dry_run=True, allowed_services=["nginx.service"], automated=True)
+        plugin = _StubServicePlugin(target="sshd.service", auto_remediate_allowed=False, logs="sshd segfault")
+        orch = MultiDomainOrchestrator(
+            plugins=[plugin],
+            executor=exe,
+            audit=audit,
+            diagnoser=MagicMock(side_effect=TimeoutError("Ollama down")),
+            cooldown=0.0,
+            post_reset_sleep=0.0,
+            dry_run=True,
+            llm_failure_threshold=1,
+            deterministic_fallback=True,
+        )
+        assert orch.run_once() == 1
+        recs = [json.loads(ln) for ln in audit_path.read_text(encoding="utf-8").splitlines()]
+        assert not any(r["event"] == "intent" for r in recs)
+        assert any(r["event"] == "escalation" and "Monitor Only" in r["reason"] for r in recs)
+
+        # #24: Corrupt WiFi metrics never crash and never falsely trigger wifi_rx_degraded
+        corrupt_wifi = IncidentEvent(
+            domain="wifi",
+            target="wlP9s9",
+            metrics={"state": "up", "rx_mbps": "N/A", "tx_mbps": 120.0},
+            recent_logs="",
+            auto_remediate_allowed=True,
+        )
+        assert fb.diagnose(corrupt_wifi) is None
+
+        # #42: TX/RX ratio guard prevents false positive when rx=8.0, tx=55.0 (ratio=6.875 <= 10.0)
+        ratio_ok_wifi = IncidentEvent(
+            domain="wifi",
+            target="wlP9s9",
+            metrics={"state": "up", "rx_mbps": 8.0, "tx_mbps": 55.0},
+            recent_logs="",
+            auto_remediate_allowed=True,
+        )
+        assert fb.diagnose(ratio_ok_wifi) is None
+
+        ratio_bad_wifi = IncidentEvent(
+            domain="wifi",
+            target="wlP9s9",
+            metrics={"state": "up", "rx_mbps": 5.0, "tx_mbps": 120.0},
+            recent_logs="",
+            auto_remediate_allowed=True,
+        )
+        bad_diag = fb.diagnose(ratio_bad_wifi)
+        assert bad_diag is not None and bad_diag.issue_type == "wifi_rx_degraded"
+
+    def test_forensic_collector_guards_raising_probe_provider_and_non_serializable_metrics(self, tmp_path):
+        def broken_provider(_target: str):
+            raise RuntimeError("boom in custom probe")
+
+        collector = ForensicCollector(
+            output_dir=tmp_path / "forensics",
+            simulate=False,
+            probe_providers={"systemd": broken_provider},
+        )
+        snap_path = collector.capture(
+            incident_id="inc-probe-err",
+            domain="systemd",
+            target="nginx.service",
+            action="service_restart",
+            metrics={"unit": "nginx.service", "path_obj": tmp_path},
+            recent_logs="segfault",
+        )
+        assert snap_path is not None and snap_path.is_file()
+        data = json.loads(snap_path.read_text(encoding="utf-8"))
+        assert "boom in custom probe" in data["probes"]["probe_error"]
+        assert data["metrics"]["path_obj"] == str(tmp_path)
+
+    def test_target_state_and_status_tolerate_corrupt_state_numerics(self, tmp_path):
+        from sysadmin.services.status_service import collect_status_summary, format_status_summary
+
+        state_path = tmp_path / "state.json"
+        audit_path = tmp_path / "audit.jsonl"
+        state_path.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "active_plugins": ["systemd"],
+                    "mode": "enforce",
+                    "targets": {
+                        "systemd:nginx.service": {
+                            "halted": True,
+                            "halted_at": "bad-ts",
+                            "escalated_until": "bad-until",
+                            "last_action_ts": "not-a-float",
+                            "reminder_count": "oops",
+                            "attempts": [{"ts": "bad-attempt-ts", "action": None}],
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        audit_path.write_text(
+            json.dumps({"event": "decision", "domain": "systemd", "target": "nginx.service", "decision": "corrupt"})
+            + "\n",
+            encoding="utf-8",
+        )
+
+        # status_service must tolerate raw corrupt fields directly on disk
+        summary = collect_status_summary(
+            state_path=state_path,
+            audit_path=audit_path,
+            cooldown=300.0,
+            default_domains=["systemd"],
+        )
+        assert summary["active_halts"][0]["reminders"] == 0
+        assert summary["active_halts"][0]["attempts"] == 1
+        rendered = format_status_summary(summary)
+        assert "systemd:nginx.service" in rendered
+
+        # TargetStateCoordinator.load() + RemediationTracker.load_state_dict() must not crash
+        audit = AuditLogger(str(audit_path))
+        exe = SecureExecutor(audit, dry_run=True, allowed_services=["nginx.service"], automated=True)
+        orch = MultiDomainOrchestrator(
+            plugins=[_StubServicePlugin(healthy=True)],
+            executor=exe,
+            audit=audit,
+            diagnoser=MagicMock(),
+            state_store=StateStore(state_path),
+            dry_run=True,
+        )
+        tracker = orch._state_coordinator.get_tracker("systemd", "nginx.service")
+        assert tracker.halted is True
+        assert tracker.halted_at == 0.0
+        assert tracker.reminder_count == 0

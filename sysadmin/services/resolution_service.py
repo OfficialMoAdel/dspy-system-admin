@@ -11,6 +11,10 @@ from .chatops_service import ChatOpsManager, validate_human_labels
 from .incidents import query_incidents
 
 
+class ResolutionNotFoundError(LookupError):
+    """Raised when no matching ChatOps ticket or audit incident exists for a reference."""
+
+
 @dataclass(frozen=True)
 class ManualResolutionResult:
     """Outcome of a manual incident resolution and halt acknowledgement."""
@@ -39,7 +43,7 @@ def resolve_incident_manually(
 
     Raises:
         ValueError / TypeError: Invalid human ground-truth labels or invalid incident_id format.
-        LookupError: No matching ChatOps ticket or audit incident found for ``ref``.
+        ResolutionNotFoundError: No matching ChatOps ticket or audit incident found for ``ref``.
     """
     v_itype, v_sev, v_act = validate_human_labels(
         issue_type=issue_type,
@@ -80,7 +84,7 @@ def resolve_incident_manually(
             correlation_id = inc.get("correlation_id")
 
     if not incident_id or not domain or not target:
-        raise LookupError(f"No matching ticket or incident found for '{ref}'.")
+        raise ResolutionNotFoundError(f"No matching ticket or incident found for '{ref}'.")
 
     actor_label = f"cli:{actor}"
     audit = AuditLogger(resolved_audit_path, mode="enforce", simulated=False)
@@ -99,6 +103,8 @@ def resolve_incident_manually(
         correlation_id=correlation_id,
     )
 
+    canonical = make_target_key(domain, target)
+
     if ticket is not None:
         ticket.mark_resolved(
             resolved_by=actor_label,
@@ -107,17 +113,36 @@ def resolve_incident_manually(
             verified_severity=v_sev,
             verified_action=v_act,
         )
-        state["chatops"] = chatops.to_state_dict()
-        store.save(state)
 
-    canonical = make_target_key(domain, target)
-    ack_ok, _ack_msg = store.ack(canonical)
+    def _apply_resolution_to_state(fresh_state: dict) -> tuple[bool, bool]:
+        modified = False
+        if ticket is not None:
+            chatops_state = fresh_state.get("chatops")
+            if not isinstance(chatops_state, dict):
+                chatops_state = {"telegram_offset": 0, "tickets": {}}
+                fresh_state["chatops"] = chatops_state
+            tickets_map = chatops_state.get("tickets")
+            if not isinstance(tickets_map, dict):
+                tickets_map = {}
+                chatops_state["tickets"] = tickets_map
+            tickets_map[ticket.token] = ticket.to_dict()
+            modified = True
+
+        ack_ok, _ack_msg, ack_modified = StateStore.clear_halt_in_state(fresh_state, canonical)
+        if ack_modified:
+            modified = True
+        return modified, ack_ok
+
+    saved, (_modified, ack_ok) = store.update(
+        _apply_resolution_to_state,
+        save_if=lambda res: res[0],
+    )
     return ManualResolutionResult(
         canonical_target=canonical,
         incident_id=incident_id,
         domain=domain,
         target=target,
-        halt_cleared=ack_ok,
+        halt_cleared=bool(saved and ack_ok),
         reason=reason,
         ticket_token=ticket_token,
     )

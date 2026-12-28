@@ -106,13 +106,12 @@ def _load_app_config(args) -> AppConfig:
 
 def cmd_daemon(args):
     """Unified daemon entrypoint routing ALL domain combinations through MultiDomainOrchestrator."""
-    from sysadmin.services import agent
-
     from .config.wiring import (
         DaemonOptions,
         build_daemon_orchestrator,
         validate_daemon_config,
     )
+    from .services import agent
 
     cfg = _load_app_config(args)
     try:
@@ -192,7 +191,7 @@ def cmd_ack(args):
 
 def cmd_resolve(args):
     """Record a verified human manual resolution label (for DSPy training) and clear any active halt."""
-    from .services.resolution_service import resolve_incident_manually
+    from .services.resolution_service import ResolutionNotFoundError, resolve_incident_manually
 
     cfg = _load_app_config(args)
     try:
@@ -209,7 +208,7 @@ def cmd_resolve(args):
     except (ValueError, TypeError) as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(2)
-    except LookupError as e:
+    except ResolutionNotFoundError as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
 
@@ -736,9 +735,24 @@ def main():
     p.add_argument("--env-file", default=None)
     p.add_argument("--target", choices=["agent", "diagnoser", "incident"], default="incident")
     p.add_argument("--optimizer", choices=["bootstrap", "simba", "gepa"], default="bootstrap")
-    p.add_argument("--train-n", type=int, default=1)
-    p.add_argument("--val-n", type=int, default=1)
-    p.add_argument("--test-n", type=int, default=1)
+    p.add_argument(
+        "--train-n",
+        type=int,
+        default=1,
+        help="Synthetic train repetitions for 'agent'/'diagnoser' targets (ignored for fixed 'incident' fixtures)",
+    )
+    p.add_argument(
+        "--val-n",
+        type=int,
+        default=1,
+        help="Synthetic val repetitions for 'agent'/'diagnoser' targets (ignored for fixed 'incident' fixtures)",
+    )
+    p.add_argument(
+        "--test-n",
+        type=int,
+        default=1,
+        help="Synthetic test repetitions for 'agent'/'diagnoser' targets (ignored for fixed 'incident' fixtures)",
+    )
     p.add_argument("--max-demos", type=int, default=4)
     p.add_argument("--max-rounds", type=int, default=1)
     p.add_argument("--reflection-model", default=None, help="Optional stronger LM for GEPA reflection")

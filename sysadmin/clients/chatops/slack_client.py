@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import socket
 import time
 from collections.abc import Callable
@@ -12,11 +13,11 @@ from typing import Any
 
 from ...shared.http import http_json_post, validate_http_url
 from .models import (
-    _TOKEN_RE,
     SLACK_SIGNATURE_TOLERANCE_SEC,
     ChatOpsTicket,
     OperatorAction,
-    _is_approvable_action,
+    is_approvable_action,
+    is_valid_token,
 )
 
 log = logging.getLogger(__name__)
@@ -38,12 +39,14 @@ def verify_slack_signature(
         ts_val = float(timestamp)
     except (TypeError, ValueError):
         return False
+    if not math.isfinite(ts_val):
+        return False
     cur = time.time() if now is None else float(now)
     if abs(cur - ts_val) > max(1.0, float(tolerance_sec)):
         return False
 
-    body_text = raw_body.decode("utf-8", errors="replace") if isinstance(raw_body, bytes) else str(raw_body)
-    basestring = f"v0:{timestamp}:{body_text}".encode()
+    body_bytes = raw_body if isinstance(raw_body, bytes) else str(raw_body).encode("utf-8")
+    basestring = f"v0:{timestamp}:".encode() + body_bytes
     expected = "v0=" + hmac.new(signing_secret.encode("utf-8"), basestring, hashlib.sha256).hexdigest()
     return hmac.compare_digest(expected, signature.strip())
 
@@ -77,7 +80,7 @@ def parse_slack_interaction(payload: dict[str, Any] | str) -> OperatorAction | N
 
     action_id = str(first.get("action_id") or "").strip()
     token = str(first.get("value") or "").strip()
-    if not _TOKEN_RE.match(token):
+    if not is_valid_token(token):
         return None
 
     verb_map = {
@@ -118,7 +121,7 @@ def build_slack_alert_payload(
     sev = diag.get("severity", "unknown")
 
     buttons: list[dict[str, Any]] = []
-    if _is_approvable_action(ticket.domain, ticket.proposed_action):
+    if is_approvable_action(ticket.domain, ticket.proposed_action):
         buttons.append(
             {
                 "type": "button",

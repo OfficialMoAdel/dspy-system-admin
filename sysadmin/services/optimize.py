@@ -538,6 +538,7 @@ def run_optimization(
     now: datetime | None = None,
 ) -> dict:
     """Configure LM, optimize on train/val, and evaluate regression guard on strictly disjoint testset."""
+    module, metric_fn, gepa_metric_fn, default_out = _resolve_target_spec(target)
     base_lm = configure_lm(model=model, env_path=env_path)
     resolved_model = str(model or getattr(base_lm, "model", None) or "configured-default")
     trainset, valset, testset = build_three_way_splits(target=target, train_n=train_n, val_n=val_n, test_n=test_n)
@@ -552,7 +553,6 @@ def run_optimization(
         else:
             log.warning("No verified incidents found in %s; using synthetic split only", audit_path)
 
-    module, metric_fn, gepa_metric_fn, default_out = _resolve_target_spec(target)
     baseline_score, baseline_details = None, {}
     if not skip_eval:
         log.info("Evaluating uncompiled %s on %d held-out test examples...", target, len(testset))
@@ -580,8 +580,11 @@ def run_optimization(
         optimized=optimized, target=target, out=out, baseline_score=baseline_score,
         optimized_score=optimized_score, skip_eval=skip_eval, force_save=force_save,
     )
+    base_now = now or datetime.now(timezone.utc)
+    if base_now.tzinfo is None:
+        base_now = base_now.replace(tzinfo=timezone.utc)
     result = {
-        "evaluated_at": (now or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat(),
+        "evaluated_at": base_now.astimezone(timezone.utc).isoformat(),
         "target": target, "optimizer": optimizer_name, "model": resolved_model,
         "reflection_model": resolved_reflection_model, "output_path": str(out), "saved": saved,
         "regressed": regressed, "verdict": verdict, "audit_examples_added": audit_added,

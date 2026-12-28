@@ -8,12 +8,12 @@ from collections.abc import Callable, Iterable
 from typing import Any
 
 from ...shared.http import http_json_post
-from .models import _TOKEN_RE, ChatOpsTicket, OperatorAction, _is_approvable_action
+from .models import ChatOpsTicket, OperatorAction, is_approvable_action, is_valid_token
 
 log = logging.getLogger(__name__)
 
 _KV_TAG_RE = re.compile(r"\b(issue_type|severity|action)=([A-Za-z0-9_]+)\b")
-_CALLBACK_RE = re.compile(r"^(approve|snooze|resolve):([A-Za-z0-9_-]{4,32})$")
+_CALLBACK_RE = re.compile(r"^(approve|snooze|resolve):([A-Za-z0-9_-]{4,32})\Z")
 
 
 def parse_resolve_command(text: str) -> tuple[str, str, dict[str, str]] | None:
@@ -26,7 +26,7 @@ def parse_resolve_command(text: str) -> tuple[str, str, dict[str, str]] | None:
     if cmd != "/resolve" or len(parts) < 2:
         return None
     token = parts[1].strip()
-    if not _TOKEN_RE.match(token):
+    if not is_valid_token(token):
         return None
     rest = parts[2].strip() if len(parts) >= 3 else ""
 
@@ -63,7 +63,7 @@ def build_telegram_alert_payload(
     )
 
     row1: list[dict[str, str]] = []
-    if _is_approvable_action(ticket.domain, ticket.proposed_action):
+    if is_approvable_action(ticket.domain, ticket.proposed_action):
         row1.append(
             {
                 "text": f"Approve & Execute ({ticket.proposed_action})",
@@ -165,7 +165,7 @@ class TelegramClient:
         validate_labels_fn: Callable[..., tuple[str | None, str | None, str | None]] | None = None,
     ) -> list[OperatorAction]:
         """Non-blocking outbound Telegram `getUpdates` poll for button clicks and `/resolve` commands."""
-        if not self.enabled or self.dry_run:
+        if not self.enabled or self.dry_run or self.shadow:
             return []
 
         payload: dict[str, Any] = {

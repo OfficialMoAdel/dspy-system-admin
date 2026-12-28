@@ -121,7 +121,7 @@ class TestNetworkVerifier:
     def test_verify_fails_when_metrics_ok_but_ping_fails(self, mock_run):
         mon = NetworkMonitor("wlP9s9")
         mon.collect = MagicMock(return_value=Metrics("wlP9s9", "up", 550.0, 576.0, -45))
-        mock_run.side_effect = RuntimeError("ping failed")
+        mock_run.side_effect = subprocess.CalledProcessError(1, ["ping"])
 
         ver = NetworkVerifier(mon, gateway="192.168.8.1").verify()
         assert ver.recovered is False
