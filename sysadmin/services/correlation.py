@@ -5,7 +5,7 @@ import uuid
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 
-from .plugins.base import HealthCandidate
+from ..plugins.base import HealthCandidate
 
 DEFAULT_CORRELATION_WINDOW = 12.0  # seconds (10-15s aggregation window)
 DEFAULT_HOLD_LOG_COOLDOWN = 60.0  # avoid spamming identical correlated_hold audit lines every tick

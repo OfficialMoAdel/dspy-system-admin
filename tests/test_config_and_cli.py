@@ -22,14 +22,14 @@ from sysadmin import cli
 from sysadmin.cli import cmd_daemon
 from sysadmin.clients.executor import SecureExecutor
 from sysadmin.config import AppConfig
-from sysadmin.doctor import format_doctor_report, has_failures, run_doctor
-from sysadmin.monitor import Metrics
 from sysadmin.plugins.disk_plugin import DiskPlugin
+from sysadmin.plugins.monitor import Metrics
 from sysadmin.plugins.systemd_plugin import SystemdPlugin
+from sysadmin.plugins.verifier import VerificationResult
 from sysadmin.plugins.wifi_plugin import WiFiPlugin
-from sysadmin.signatures import DiagnosisResult
+from sysadmin.services.doctor import format_doctor_report, has_failures, run_doctor
+from sysadmin.services.signatures import DiagnosisResult
 from sysadmin.storage.audit import AuditLogger
-from sysadmin.verifier import VerificationResult
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -67,7 +67,7 @@ def _read_audit(path) -> list[dict]:
 class TestClosedLoopAndEscalationDaemon:
     def test_disallowed_interface_exits_before_lm_config(self, tmp_path):
         args = _make_args(tmp_path, interface="eth0")
-        with patch("sysadmin.agent.configure_lm") as mock_cfg:
+        with patch("sysadmin.services.agent.configure_lm") as mock_cfg:
             with pytest.raises(SystemExit) as exc:
                 cmd_daemon(args)
             assert exc.value.code == 2
@@ -79,10 +79,10 @@ class TestClosedLoopAndEscalationDaemon:
         diag = DiagnosisResult(issue_detected=True, issue_type="wifi_rx_degraded", severity="critical")
         fake_diagnoser = MagicMock(return_value=diag)
 
-        with patch("sysadmin.agent.configure_lm"):
-            with patch("sysadmin.agent.IncidentDiagnoser", return_value=fake_diagnoser):
+        with patch("sysadmin.services.agent.configure_lm"):
+            with patch("sysadmin.services.agent.IncidentDiagnoser", return_value=fake_diagnoser):
                 with patch(
-                    "sysadmin.monitor.SimulatedNetworkMonitor._default_scenario",
+                    "sysadmin.plugins.monitor.SimulatedNetworkMonitor._default_scenario",
                     return_value=bad_samples,
                 ):
                     cmd_daemon(args)
@@ -116,14 +116,14 @@ class TestClosedLoopAndEscalationDaemon:
         fake_diagnoser = MagicMock(return_value=diag)
         failed_ver = VerificationResult(False, Metrics("wlP9s9", "up", 6.0, 258.0, -45), False)
 
-        with patch("sysadmin.agent.configure_lm"):
-            with patch("sysadmin.agent.IncidentDiagnoser", return_value=fake_diagnoser):
+        with patch("sysadmin.services.agent.configure_lm"):
+            with patch("sysadmin.services.agent.IncidentDiagnoser", return_value=fake_diagnoser):
                 with patch(
-                    "sysadmin.monitor.SimulatedNetworkMonitor._default_scenario",
+                    "sysadmin.plugins.monitor.SimulatedNetworkMonitor._default_scenario",
                     return_value=bad_samples,
                 ):
                     with patch(
-                        "sysadmin.verifier.SimulatedNetworkVerifier.verify",
+                        "sysadmin.plugins.verifier.SimulatedNetworkVerifier.verify",
                         return_value=failed_ver,
                     ):
                         cmd_daemon(args)
@@ -273,8 +273,8 @@ class TestAppConfigAndEnvFile:
                 pass
 
         with (
-            patch("sysadmin.agent.configure_lm", side_effect=fake_configure_lm),
-            patch("sysadmin.orchestrator.MultiDomainOrchestrator", FakeOrch),
+            patch("sysadmin.services.agent.configure_lm", side_effect=fake_configure_lm),
+            patch("sysadmin.services.orchestrator.MultiDomainOrchestrator", FakeOrch),
             patch.object(
                 sys,
                 "argv",
@@ -358,9 +358,9 @@ from unittest.mock import patch
 from sysadmin.storage.audit import AuditLogger
 from sysadmin.cli import _install_signal_handlers, _restore_signal_handlers
 from sysadmin.clients.executor import SecureExecutor
-from sysadmin.orchestrator import MultiDomainOrchestrator
+from sysadmin.services.orchestrator import MultiDomainOrchestrator
 from sysadmin.plugins.base import DomainPlugin, IncidentEvent, PluginVerification
-from sysadmin.signatures import ActionDecision, DiagnosisResult
+from sysadmin.services.signatures import ActionDecision, DiagnosisResult
 
 steps_file = Path({str(steps_path)!r})
 audit = AuditLogger({str(audit_path)!r})
@@ -597,7 +597,7 @@ class TestDoctorPreflight:
         assert "ollama pull qwen3:1.7b" in by_name["llm_endpoint"].fix
 
         with (
-            patch("sysadmin.doctor.run_doctor", return_value=results),
+            patch("sysadmin.services.doctor.run_doctor", return_value=results),
             patch.object(sys, "argv", ["sysadmin", "doctor"]),
             pytest.raises(SystemExit) as exc,
         ):

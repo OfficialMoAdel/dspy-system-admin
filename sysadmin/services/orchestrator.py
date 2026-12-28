@@ -8,11 +8,10 @@ import uuid
 from collections.abc import Callable
 from typing import Any
 
-from .agent import IncidentDiagnoser
-from .clients.chatops import ChatOpsOutcome, OperatorAction
-from .clients.executor import SecureExecutor
-from .clients.notifier import EscalationNotifier
-from .config.constants import (
+from ..clients.chatops import ChatOpsOutcome, OperatorAction
+from ..clients.executor import SecureExecutor
+from ..clients.notifier import EscalationNotifier
+from ..config.constants import (
     CONFIDENCE_THRESHOLD,
     DEFAULT_COOLDOWN,
     DEFAULT_ESCALATION_COOLDOWN,
@@ -24,20 +23,21 @@ from .config.constants import (
     DEFAULT_POLL_INTERVAL,
     DEFAULT_POST_RESET_SLEEP,
 )
+from ..plugins.base import DomainPlugin, HealthCandidate, IncidentEvent, PluginVerification
+from ..storage.audit import AuditLogger
+from ..storage.forensics import ForensicCollector
+from ..storage.state import StateStore
+from .agent import IncidentDiagnoser
+from .chatops_bridge import ChatOpsActionBridge
+from .chatops_service import ChatOpsManager
 from .config_drift import ConfigDriftGate, ConfigDriftResult
 from .correlation import EventCorrelator, ScheduledCandidate
 from .escalation import RemediationTracker
+from .fallback import FallbackDiagnoser, LlmHealthGuard
 from .metrics import PrometheusTextfileExporter
-from .plugins.base import DomainPlugin, HealthCandidate, IncidentEvent, PluginVerification
 from .policy import PolicyEngine, format_config_drift_escalation_reason
-from .services.chatops_bridge import ChatOpsActionBridge
-from .services.chatops_service import ChatOpsManager
-from .services.fallback import FallbackDiagnoser, LlmHealthGuard
-from .services.target_state import OrchestratorRuntimeConfig, TargetStateCoordinator
 from .signatures import ActionDecision, DiagnosisResult
-from .storage.audit import AuditLogger
-from .storage.forensics import ForensicCollector
-from .storage.state import StateStore
+from .target_state import OrchestratorRuntimeConfig, TargetStateCoordinator
 
 log = logging.getLogger(__name__)
 

@@ -9,10 +9,10 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from . import __version__
+from .. import __version__
+from ..shared.atomic_io import write_text_atomic
+from ..storage.state import StateStore
 from .report import generate_report
-from .shared.atomic_io import write_text_atomic
-from .storage.state import StateStore
 
 log = logging.getLogger(__name__)
 

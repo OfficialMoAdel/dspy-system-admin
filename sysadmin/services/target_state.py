@@ -17,15 +17,15 @@ from ..config.constants import (
     DEFAULT_POLL_INTERVAL,
     DEFAULT_POST_RESET_SLEEP,
 )
-from ..escalation import RemediationTracker
 from ..storage.state import StateStore, make_target_key, parse_target_key
+from .escalation import RemediationTracker
 
 if TYPE_CHECKING:
     from ..clients.notifier import EscalationNotifier
-    from ..correlation import EventCorrelator
     from ..plugins.base import DomainPlugin
     from ..storage.audit import AuditLogger
     from .chatops_service import ChatOpsManager
+    from .correlation import EventCorrelator
 
 log = logging.getLogger(__name__)
 

@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .shared.units import normalize_unit_name
+from ..shared.units import normalize_unit_name
 
 log = logging.getLogger(__name__)
 

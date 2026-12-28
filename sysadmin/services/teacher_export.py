@@ -11,9 +11,9 @@ import time
 from pathlib import Path
 from typing import Any
 
+from ..config.constants import ACTION_SPECS, DEFAULT_MODEL, KNOWN_WIFI_ISSUES, get_action_description
 from .agent import SysAdminAgent, configure_lm
 from .audit_dataset import audit_to_dspy_examples
-from .config.constants import ACTION_SPECS, DEFAULT_MODEL, KNOWN_WIFI_ISSUES, get_action_description
 from .dataset import build_splits
 from .optimize import agent_metric
 

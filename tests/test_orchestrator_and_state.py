@@ -15,19 +15,19 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from sysadmin import cli
-from sysadmin.audit_dataset import audit_to_dspy_examples, extract_verified_incidents
 from sysadmin.clients.executor import SecureExecutor
-from sysadmin.escalation import (
+from sysadmin.plugins import DiskPlugin, SystemdPlugin
+from sysadmin.plugins.base import DomainPlugin, HealthCandidate, IncidentEvent, PluginVerification
+from sysadmin.services.audit_dataset import audit_to_dspy_examples, extract_verified_incidents
+from sysadmin.services.escalation import (
     RemediationTracker,
     send_escalation_alert,
     send_escalation_alert_detailed,
     validate_webhook_url,
 )
-from sysadmin.orchestrator import MultiDomainOrchestrator
-from sysadmin.plugins import DiskPlugin, SystemdPlugin
-from sysadmin.plugins.base import DomainPlugin, HealthCandidate, IncidentEvent, PluginVerification
-from sysadmin.report import format_report, generate_report
-from sysadmin.signatures import ActionDecision, DiagnosisResult
+from sysadmin.services.orchestrator import MultiDomainOrchestrator
+from sysadmin.services.report import format_report, generate_report
+from sysadmin.services.signatures import ActionDecision, DiagnosisResult
 from sysadmin.storage.audit import AuditLogger
 from sysadmin.storage.forensics import ForensicCollector
 from sysadmin.storage.state import StateStore, parse_target_key

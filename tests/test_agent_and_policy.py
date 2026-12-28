@@ -7,18 +7,18 @@ from unittest.mock import patch
 import pytest
 from pydantic import ValidationError
 
-from sysadmin import optimize as opt_mod
-from sysadmin.agent import IncidentDiagnoser, SysAdminAgent, configure_lm
 from sysadmin.clients.executor import SecureExecutor
-from sysadmin.escalation import AttemptRecord
-from sysadmin.policy import PolicyEngine
+from sysadmin.services import optimize as opt_mod
+from sysadmin.services.agent import IncidentDiagnoser, SysAdminAgent, configure_lm
+from sysadmin.services.escalation import AttemptRecord
+from sysadmin.services.policy import PolicyEngine
+from sysadmin.services.signatures import ActionDecision, DiagnosisResult
 from sysadmin.shared.log_collector import (
     UNTRUSTED_LOGS_END,
     UNTRUSTED_LOGS_START,
     sanitize_untrusted_logs,
     wrap_untrusted_logs,
 )
-from sysadmin.signatures import ActionDecision, DiagnosisResult
 from sysadmin.storage.audit import AuditLogger
 
 
@@ -121,8 +121,8 @@ class TestConfigureLM:
         with pytest.raises(ValueError, match="GEMINI_API_KEY"):
             configure_lm(model="gemini/gemini-2.5-flash")
 
-    @patch("sysadmin.agent.dspy.configure")
-    @patch("sysadmin.agent.dspy.LM")
+    @patch("sysadmin.services.agent.dspy.configure")
+    @patch("sysadmin.services.agent.dspy.LM")
     def test_gemini_passes_api_key(self, mock_lm, mock_configure, monkeypatch):
         monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key")
         configure_lm(model="gemini/gemini-2.5-flash")

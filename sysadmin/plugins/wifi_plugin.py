@@ -10,10 +10,10 @@ from ..config.constants import (
     KNOWN_WIFI_ISSUES,
     REMEDIATION_TIERS,
 )
-from ..monitor import NetworkMonitor, SimulatedNetworkMonitor
 from ..shared.log_collector import LogCollector, SimulatedLogCollector
-from ..verifier import NetworkVerifier, SimulatedNetworkVerifier
 from .base import DomainPlugin, HealthCandidate, IncidentEvent, PluginVerification
+from .monitor import NetworkMonitor, SimulatedNetworkMonitor
+from .verifier import NetworkVerifier, SimulatedNetworkVerifier
 
 
 class WiFiPlugin(DomainPlugin):

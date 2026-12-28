@@ -16,15 +16,15 @@ except ModuleNotFoundError:  # pragma: no cover - Python 3.10 fallback
 from sysadmin import cli
 from sysadmin.clients.executor import SecureExecutor
 from sysadmin.config import AppConfig
-from sysadmin.metrics import (
+from sysadmin.plugins.base import DomainPlugin, IncidentEvent, PluginVerification
+from sysadmin.services.metrics import (
     PrometheusTextfileExporter,
     render_prometheus_metrics,
     write_textfile_atomic,
 )
-from sysadmin.orchestrator import MultiDomainOrchestrator
-from sysadmin.plugins.base import DomainPlugin, IncidentEvent, PluginVerification
-from sysadmin.report import generate_report
-from sysadmin.signatures import DiagnosisResult
+from sysadmin.services.orchestrator import MultiDomainOrchestrator
+from sysadmin.services.report import generate_report
+from sysadmin.services.signatures import DiagnosisResult
 from sysadmin.storage.audit import AuditLogger
 from sysadmin.storage.state import StateStore
 

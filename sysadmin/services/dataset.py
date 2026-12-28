@@ -4,8 +4,8 @@ from __future__ import annotations
 import random
 from typing import Any
 
-from .config.constants import DEFAULT_INTERFACE, KNOWN_WIFI_ISSUES
-from .services.eval_fixtures import (
+from ..config.constants import DEFAULT_INTERFACE, KNOWN_WIFI_ISSUES
+from .eval_fixtures import (
     generate_multidomain_eval_cases as generate_multidomain_eval_cases,
 )
 from .signatures import AllowedActionName, DiagnosisResult, IssueType, SeverityLevel

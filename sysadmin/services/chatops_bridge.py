@@ -11,10 +11,10 @@ from .chatops_service import ChatOpsManager
 
 if TYPE_CHECKING:
     from ..clients.executor import SecureExecutor
-    from ..correlation import EventCorrelator
     from ..plugins.base import DomainPlugin, IncidentEvent
-    from ..signatures import DiagnosisResult
     from ..storage.audit import AuditLogger
+    from .correlation import EventCorrelator
+    from .signatures import DiagnosisResult
     from .target_state import OrchestratorRuntimeConfig, TargetStateCoordinator
 
 log = logging.getLogger(__name__)

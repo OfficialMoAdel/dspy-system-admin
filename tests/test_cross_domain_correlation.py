@@ -10,12 +10,12 @@ from unittest.mock import MagicMock, patch
 from sysadmin import cli
 from sysadmin.clients.executor import SecureExecutor
 from sysadmin.config import AppConfig
-from sysadmin.correlation import DEFAULT_CORRELATION_WINDOW, EventCorrelator
-from sysadmin.incidents import query_incidents
-from sysadmin.orchestrator import MultiDomainOrchestrator
 from sysadmin.plugins.base import DomainPlugin, HealthCandidate, IncidentEvent, PluginVerification
-from sysadmin.report import format_report, generate_report
-from sysadmin.signatures import DiagnosisResult
+from sysadmin.services.correlation import DEFAULT_CORRELATION_WINDOW, EventCorrelator
+from sysadmin.services.incidents import query_incidents
+from sysadmin.services.orchestrator import MultiDomainOrchestrator
+from sysadmin.services.report import format_report, generate_report
+from sysadmin.services.signatures import DiagnosisResult
 from sysadmin.storage.audit import AuditLogger
 from sysadmin.storage.state import StateStore
 
@@ -541,8 +541,8 @@ class TestShadowModeAndConfigCliCorrelation:
                 pass
 
         with (
-            patch("sysadmin.agent.configure_lm"),
-            patch("sysadmin.orchestrator.MultiDomainOrchestrator", FakeOrch),
+            patch("sysadmin.services.agent.configure_lm"),
+            patch("sysadmin.services.orchestrator.MultiDomainOrchestrator", FakeOrch),
             patch.object(
                 sys,
                 "argv",
@@ -568,8 +568,8 @@ class TestShadowModeAndConfigCliCorrelation:
         assert captured["kwargs"]["enable_correlation"] is True
 
         with (
-            patch("sysadmin.agent.configure_lm"),
-            patch("sysadmin.orchestrator.MultiDomainOrchestrator", FakeOrch),
+            patch("sysadmin.services.agent.configure_lm"),
+            patch("sysadmin.services.orchestrator.MultiDomainOrchestrator", FakeOrch),
             patch.object(
                 sys,
                 "argv",

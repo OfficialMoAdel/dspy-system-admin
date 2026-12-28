@@ -12,11 +12,12 @@ from pydantic import ValidationError
 from sysadmin import cli
 from sysadmin.clients.executor import SecureExecutor
 from sysadmin.config.constants import get_automated_actions
-from sysadmin.escalation import RemediationTracker
-from sysadmin.orchestrator import MultiDomainOrchestrator
 from sysadmin.plugins.base import DomainPlugin, IncidentEvent, PluginVerification
 from sysadmin.plugins.disk_plugin import DiskPlugin
 from sysadmin.plugins.wifi_plugin import WiFiPlugin
+from sysadmin.services.escalation import RemediationTracker
+from sysadmin.services.orchestrator import MultiDomainOrchestrator
+from sysadmin.services.signatures import ActionDecision, DiagnosisResult
 from sysadmin.shared.distro import (
     detect_package_manager,
     generate_sudoers,
@@ -24,7 +25,6 @@ from sysadmin.shared.distro import (
     parse_os_release,
     resolve_binary,
 )
-from sysadmin.signatures import ActionDecision, DiagnosisResult
 from sysadmin.storage.audit import AuditLogger
 
 

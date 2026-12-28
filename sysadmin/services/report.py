@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from .shared.audit_io import (
+from ..shared.audit_io import (
     infer_domain,
     infer_target,
     parse_iso_ts,

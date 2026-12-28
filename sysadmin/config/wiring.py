@@ -10,7 +10,7 @@ from .constants import VALID_DOMAINS
 from .settings import AppConfig
 
 if TYPE_CHECKING:
-    from ..orchestrator import MultiDomainOrchestrator
+    from ..services.orchestrator import MultiDomainOrchestrator
 
 
 @dataclass(frozen=True)
@@ -58,14 +58,14 @@ def build_daemon_orchestrator(
     options: DaemonOptions,
 ) -> MultiDomainOrchestrator:
     """Assemble plugins, storage, safety gates, and ``MultiDomainOrchestrator``."""
-    from sysadmin import agent, orchestrator
+    from sysadmin.services import agent, orchestrator
 
     from ..clients.executor import SecureExecutor
-    from ..config_drift import ConfigDriftGate
-    from ..metrics import PrometheusTextfileExporter
     from ..plugins import DiskPlugin, SystemdPlugin, WiFiPlugin
-    from ..policy import PolicyEngine
     from ..services.chatops_service import ChatOpsManager
+    from ..services.config_drift import ConfigDriftGate
+    from ..services.metrics import PrometheusTextfileExporter
+    from ..services.policy import PolicyEngine
     from ..storage.audit import AuditLogger
     from ..storage.forensics import DEFAULT_FORENSICS_DIR, ForensicCollector
     from ..storage.state import DEFAULT_STATE_PATH, StateStore

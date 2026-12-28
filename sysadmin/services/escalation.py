@@ -6,16 +6,16 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
-from .clients.notifier import AlertResult as AlertResult
-from .clients.notifier import EscalationNotifier
-from .config.constants import (
+from ..clients.notifier import AlertResult as AlertResult
+from ..clients.notifier import EscalationNotifier
+from ..config.constants import (
     DEFAULT_ESCALATION_COOLDOWN,
     DEFAULT_ESCALATION_WEBHOOK,
     DEFAULT_ESCALATION_WINDOW,
     DEFAULT_MAX_ESCALATION_ATTEMPTS,
     REMEDIATION_TIERS,
 )
-from .shared.http import validate_http_url
+from ..shared.http import validate_http_url
 
 log = logging.getLogger(__name__)
 

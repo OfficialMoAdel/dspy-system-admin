@@ -106,7 +106,7 @@ def _load_app_config(args) -> AppConfig:
 
 def cmd_daemon(args):
     """Unified daemon entrypoint routing ALL domain combinations through MultiDomainOrchestrator."""
-    from sysadmin import agent
+    from sysadmin.services import agent
 
     from .config.wiring import (
         DaemonOptions,
@@ -221,7 +221,7 @@ def cmd_resolve(args):
 
 def cmd_report(args):
     """Summarize decisions, shadow would-have-executed actions, and escalations from audit.jsonl."""
-    from .report import format_report, generate_report
+    from .services.report import format_report, generate_report
     from .storage.audit import DEFAULT_PATH as DEFAULT_AUDIT_PATH
 
     cfg = _load_app_config(args)
@@ -241,7 +241,7 @@ def cmd_report(args):
 
 def cmd_metrics(args):
     """Export Prometheus textfile collector metrics (`.prom` for `node_exporter`)."""
-    from .metrics import PrometheusTextfileExporter
+    from .services.metrics import PrometheusTextfileExporter
     from .storage.audit import DEFAULT_PATH as DEFAULT_AUDIT_PATH
     from .storage.state import DEFAULT_STATE_PATH, StateStore
 
@@ -270,7 +270,7 @@ def cmd_metrics(args):
 
 def cmd_incidents(args):
     """Query correlated audit.jsonl incidents and optional forensic snapshots (read-only)."""
-    from .incidents import format_incidents, query_incidents
+    from .services.incidents import format_incidents, query_incidents
     from .storage.audit import DEFAULT_PATH as DEFAULT_AUDIT_PATH
     from .storage.forensics import DEFAULT_FORENSICS_DIR
 
@@ -303,7 +303,7 @@ def cmd_incidents(args):
 
 def cmd_doctor(args):
     """Run read-only preflight checks and exit non-zero on any [FAIL]."""
-    from .doctor import format_doctor_report, has_failures, run_doctor
+    from .services.doctor import format_doctor_report, has_failures, run_doctor
 
     cfg = _load_app_config(args)
     results = run_doctor(cfg, service_user=args.user)
@@ -402,7 +402,7 @@ def cmd_generate_sudoers(args):
 
 
 def cmd_watchdog(args):
-    from .watchdog import run as run_watchdog
+    from .plugins.watchdog import run as run_watchdog
 
     run_watchdog(
         gateway=args.gateway,
@@ -415,7 +415,7 @@ def cmd_watchdog(args):
 
 
 def cmd_optimize(args):
-    from .optimize import run_optimization
+    from .services.optimize import run_optimization
 
     cfg = _load_app_config(args)
     res = run_optimization(
@@ -457,7 +457,7 @@ def cmd_optimize(args):
 
 
 def cmd_export_dataset(args):
-    from .audit_dataset import export_audit_dataset
+    from .services.audit_dataset import export_audit_dataset
 
     count = export_audit_dataset(
         audit_path=args.audit_path,
@@ -470,7 +470,7 @@ def cmd_export_dataset(args):
 
 
 def cmd_export_traces(args):
-    from .teacher_export import export_teacher_traces
+    from .services.teacher_export import export_teacher_traces
 
     cfg = _load_app_config(args)
     res = export_teacher_traces(

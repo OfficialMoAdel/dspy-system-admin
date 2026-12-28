@@ -11,12 +11,12 @@ import pytest
 
 from sysadmin import cli
 from sysadmin.clients.executor import SecureExecutor
-from sysadmin.incidents import format_incidents, query_incidents, validate_query_params
-from sysadmin.orchestrator import MultiDomainOrchestrator
 from sysadmin.plugins.base import DomainPlugin, IncidentEvent, PluginVerification
-from sysadmin.report import format_report, generate_report, percentile
+from sysadmin.services.incidents import format_incidents, query_incidents, validate_query_params
+from sysadmin.services.orchestrator import MultiDomainOrchestrator
+from sysadmin.services.report import format_report, generate_report, percentile
+from sysadmin.services.signatures import DiagnosisResult
 from sysadmin.shared.log_collector import UNTRUSTED_LOGS_END, UNTRUSTED_LOGS_START
-from sysadmin.signatures import DiagnosisResult
 from sysadmin.storage.audit import AuditLogger
 from sysadmin.storage.forensics import ForensicCollector
 

@@ -8,7 +8,7 @@ from ..config.constants import (
     KNOWN_SYSTEMD_ISSUES,
     KNOWN_WIFI_ISSUES,
 )
-from ..signatures import AllowedActionName, DiagnosisResult, IssueType, SeverityLevel
+from .signatures import AllowedActionName, DiagnosisResult, IssueType, SeverityLevel
 
 
 def _make_incident_case(

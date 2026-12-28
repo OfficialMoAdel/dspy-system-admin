@@ -12,7 +12,6 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from sysadmin import cli
-from sysadmin.audit_dataset import audit_to_dspy_examples, extract_verified_incidents
 from sysadmin.clients.chatops import (
     build_slack_alert_payload,
     build_telegram_alert_payload,
@@ -22,12 +21,13 @@ from sysadmin.clients.chatops import (
 )
 from sysadmin.clients.executor import SecureExecutor
 from sysadmin.config import AppConfig
-from sysadmin.incidents import query_incidents
-from sysadmin.orchestrator import MultiDomainOrchestrator
 from sysadmin.plugins.base import DomainPlugin, IncidentEvent, PluginVerification
-from sysadmin.report import format_report, generate_report
+from sysadmin.services.audit_dataset import audit_to_dspy_examples, extract_verified_incidents
 from sysadmin.services.chatops_service import ChatOpsManager
-from sysadmin.signatures import DiagnosisResult
+from sysadmin.services.incidents import query_incidents
+from sysadmin.services.orchestrator import MultiDomainOrchestrator
+from sysadmin.services.report import format_report, generate_report
+from sysadmin.services.signatures import DiagnosisResult
 from sysadmin.storage.audit import AuditLogger
 from sysadmin.storage.forensics import ForensicCollector
 from sysadmin.storage.state import StateStore

@@ -170,33 +170,13 @@ After validating decisions with `sysadmin report --mode shadow --days 7`, enable
 .
 ├── .github/workflows/ci.yml   # Python 3.10–3.14 lint/pytest + Ubuntu & Rocky Linux container CI
 ├── sysadmin/
-│   ├── agent.py               # Unified IncidentDiagnoser + LM configuration
-│   ├── policy.py              # Deterministic PolicyEngine (action selection & safety invariants)
-│   ├── orchestrator.py        # Multi-domain closed-loop orchestrator (shadow, forensics, LLM alerts)
-│   ├── state.py               # Atomic persistent state store (state.json) & ack handling
-│   ├── escalation.py          # Tiered remediation tracker, persistent halts & webhook alerts
-│   ├── forensics.py           # Bounded, ENOSPC-safe pre-action forensic snapshots
-│   ├── config_drift.py        # Deterministic Config-Drift Gate (mtime + SHA-256 checksum tracking)
-│   ├── correlation.py         # Cross-domain event correlation, aggregation window & causal priority
-│   ├── chatops.py             # Two-way Telegram/Slack HITL escalation alerts & operator approval manager
-│   ├── metrics.py             # Zero-port Prometheus textfile collector exporter (`.prom` for `node_exporter`)
-│   ├── doctor.py              # Read-only preflight host diagnostics (`sysadmin doctor`)
-│   ├── report.py              # Audit & shadow-mode accuracy/MTTR/p95 report generator (`sysadmin report`)
-│   ├── incidents.py           # Read-only constrained incident query engine (`sysadmin incidents`)
-│   ├── audit.py               # 0600 rotating JSONL audit logger with incident_id correlation
-│   ├── audit_dataset.py       # Multi-domain audit -> DSPy dataset extractor
-│   ├── config.py              # Post-CLI typed AppConfig (CLI > OS env > --env-file > defaults)
-│   ├── constants.py           # Whitelisted actions, tiers, and thresholds
-│   ├── distro.py              # Multi-distro package manager detection & sudoers generator
-│   ├── executor.py            # Least-privilege whitelisted `sudo -n` command executor
-│   ├── log_collector.py       # journalctl collector + untrusted log sanitization/boundaries
-│   ├── monitor.py             # WiFi operstate + iw monitor + simulator
-│   ├── verifier.py            # Closed-loop WiFi verifier + gateway auto-detection
-│   ├── dataset.py             # Multi-domain eval fixtures & 3-way split builders
-│   ├── optimize.py            # DSPy optimization (BootstrapFewShot, SIMBA, GEPA)
-│   ├── signatures.py          # Strict Pydantic v2 & prompt-injection-hardened DSPy signatures
-│   ├── cli.py                 # Unified CLI entrypoint (`sysadmin`)
-│   └── plugins/               # Modular domain plugins (base, systemd, disk, wifi)
+│   ├── cli.py                 # Thin unified CLI entrypoint (`sysadmin`)
+│   ├── shared/                # Stdlib-only primitives (atomic_io, audit_io, env_io, http, net, units, validation, distro, log_collector)
+│   ├── config/                # Typed AppConfig (`settings.py`), lazy ActionSpec (`constants.py`), Composition Root (`wiring.py`)
+│   ├── storage/               # Atomic state store (`state.py`), 0600 rotating JSONL audit (`audit.py`), forensic snapshots (`forensics.py`)
+│   ├── clients/               # Outbound adapters (`executor.py`, `notifier.py`, `chatops/{models,telegram_client,slack_client}.py`)
+│   ├── plugins/               # Modular domain plugins & collectors (base, systemd, disk, wifi, monitor, verifier, watchdog)
+│   └── services/              # Core services (orchestrator, target_state, fallback, chatops_bridge, chatops_service, policy, correlation, config_drift, escalation, metrics, report, incidents, doctor, status_service, resolution_service, agent, signatures, optimize, dataset, eval_fixtures, audit_dataset, teacher_export)
 ├── deploy/
 │   ├── ansible/               # Multi-host Ansible role (`sysadmin_agent`) + example playbook
 │   ├── packaging/             # Native `.deb` & `.rpm` packaging specs + build script

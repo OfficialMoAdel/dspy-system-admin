@@ -11,18 +11,18 @@ from unittest.mock import MagicMock, patch
 from sysadmin import cli
 from sysadmin.clients.executor import SecureExecutor
 from sysadmin.config import AppConfig
-from sysadmin.config_drift import (
+from sysadmin.plugins.base import DomainPlugin, IncidentEvent, PluginVerification
+from sysadmin.services.config_drift import (
     ChangedConfigFile,
     ConfigDriftGate,
     ConfigDriftResult,
     parse_config_drift_paths,
 )
-from sysadmin.incidents import query_incidents
-from sysadmin.orchestrator import MultiDomainOrchestrator
-from sysadmin.plugins.base import DomainPlugin, IncidentEvent, PluginVerification
-from sysadmin.policy import PolicyEngine
-from sysadmin.report import format_report, generate_report
-from sysadmin.signatures import ActionDecision, DiagnosisResult
+from sysadmin.services.incidents import query_incidents
+from sysadmin.services.orchestrator import MultiDomainOrchestrator
+from sysadmin.services.policy import PolicyEngine
+from sysadmin.services.report import format_report, generate_report
+from sysadmin.services.signatures import ActionDecision, DiagnosisResult
 from sysadmin.storage.audit import AuditLogger
 
 
@@ -497,8 +497,8 @@ class TestAppConfigAndCliConfigDrift:
         diag = DiagnosisResult(issue_detected=True, issue_type="service_crash", severity="critical")
 
         with (
-            patch("sysadmin.agent.configure_lm"),
-            patch("sysadmin.agent.IncidentDiagnoser", return_value=MagicMock(return_value=diag)),
+            patch("sysadmin.services.agent.configure_lm"),
+            patch("sysadmin.services.agent.IncidentDiagnoser", return_value=MagicMock(return_value=diag)),
             patch("sysadmin.clients.notifier.EscalationNotifier.send_detailed") as mock_alert,
             patch.object(
                 sys,

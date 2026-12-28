@@ -7,20 +7,20 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from sysadmin.clients.executor import SecureExecutor
-from sysadmin.monitor import Metrics, NetworkMonitor, SimulatedNetworkMonitor
-from sysadmin.orchestrator import MultiDomainOrchestrator
 from sysadmin.plugins import DiskPlugin, SystemdPlugin, normalize_unit_name
 from sysadmin.plugins.disk_plugin import parse_df_percent
-from sysadmin.policy import PolicyEngine
-from sysadmin.shared.log_collector import LogCollector, SimulatedLogCollector
-from sysadmin.signatures import DiagnosisResult
-from sysadmin.storage.audit import AuditLogger
-from sysadmin.verifier import (
+from sysadmin.plugins.monitor import Metrics, NetworkMonitor, SimulatedNetworkMonitor
+from sysadmin.plugins.verifier import (
     NetworkVerifier,
     SimulatedNetworkVerifier,
     VerificationResult,
     detect_default_gateway,
 )
+from sysadmin.services.orchestrator import MultiDomainOrchestrator
+from sysadmin.services.policy import PolicyEngine
+from sysadmin.services.signatures import DiagnosisResult
+from sysadmin.shared.log_collector import LogCollector, SimulatedLogCollector
+from sysadmin.storage.audit import AuditLogger
 
 
 @pytest.fixture
@@ -365,8 +365,8 @@ class TestCollectorsMonitorVerifier:
         # kBit/s and GBit/s parsing + resolved iw binary
         iw_kbit = "signal: -52 dBm\nrx bitrate: 500 kBit/s\ntx bitrate: 1.2 GBit/s\n"
         with (
-            patch("sysadmin.monitor.resolve_binary", return_value="/usr/sbin/iw") as mock_res,
-            patch("sysadmin.monitor.subprocess.run", return_value=MagicMock(stdout=iw_kbit, returncode=0)) as mock_run,
+            patch("sysadmin.plugins.monitor.resolve_binary", return_value="/usr/sbin/iw") as mock_res,
+            patch("sysadmin.plugins.monitor.subprocess.run", return_value=MagicMock(stdout=iw_kbit, returncode=0)) as mock_run,
         ):
             rx, tx, sig = mon._get_link_info()
         mock_res.assert_called_once_with("iw", "/usr/sbin/iw")
@@ -391,7 +391,7 @@ class TestCollectorsMonitorVerifier:
             assert ping_cmd[-1] == "10.0.0.1"
 
         with patch(
-            "sysadmin.verifier.subprocess.run",
+            "sysadmin.plugins.verifier.subprocess.run",
             return_value=subprocess.CompletedProcess(["ip"], 0, stdout="default via 192.168.50.1 dev wlan0\n", stderr=""),
         ):
             assert detect_default_gateway("wlan0") == "192.168.50.1"
