@@ -31,8 +31,9 @@ from .forensics import ForensicCollector
 from .metrics import PrometheusTextfileExporter
 from .plugins.base import DomainPlugin, HealthCandidate, IncidentEvent
 from .policy import PolicyEngine
+from .services.target_state import OrchestratorRuntimeConfig, TargetStateCoordinator
 from .signatures import ActionDecision, DiagnosisResult
-from .state import StateStore, make_target_key, parse_target_key
+from .state import StateStore
 
 log = logging.getLogger(__name__)
 
@@ -140,7 +141,27 @@ class MultiDomainOrchestrator:
         chatops: ChatOpsManager | None = None,
         metrics_exporter: PrometheusTextfileExporter | None = None,
         clock: Callable[[], float] | None = None,
+        runtime_config: OrchestratorRuntimeConfig | None = None,
     ):
+        cfg = runtime_config or OrchestratorRuntimeConfig(
+            interval=max(0.0, float(interval)),
+            cooldown=max(0.0, float(cooldown)),
+            post_reset_sleep=max(0.0, float(post_reset_sleep)),
+            escalation_window=escalation_window,
+            max_escalation_attempts=max_escalation_attempts,
+            escalation_cooldown=escalation_cooldown,
+            webhook_url=webhook_url,
+            skip_verify=skip_verify,
+            dry_run=bool(dry_run),
+            shadow=bool(shadow),
+            halt_until_ack=bool(halt_until_ack),
+            llm_failure_threshold=max(1, int(llm_failure_threshold)),
+            llm_alert_cooldown=max(0.0, float(llm_alert_cooldown)),
+            deterministic_fallback=bool(deterministic_fallback),
+            correlation_window=correlation_window,
+            enable_correlation=enable_correlation,
+        )
+        self.runtime_config = cfg
         self.plugins = {p.name: p for p in plugins}
         self.executor = executor
         self.audit = audit
@@ -149,22 +170,22 @@ class MultiDomainOrchestrator:
         # Backward-compatibility hooks for legacy callers/tests passing tuple-returning agents
         self.wifi_agent = wifi_agent
         self.domain_agent = domain_agent
-        self.interval = max(0.0, float(interval))
-        self.cooldown = max(0.0, float(cooldown))
-        self.post_reset_sleep = max(0.0, float(post_reset_sleep))
-        self.escalation_window = escalation_window
-        self.max_escalation_attempts = max_escalation_attempts
-        self.escalation_cooldown = escalation_cooldown
-        self.webhook_url = webhook_url
-        self.skip_verify = skip_verify
-        self.dry_run = bool(dry_run)
-        self.shadow = bool(shadow)
+        self.interval = cfg.interval
+        self.cooldown = cfg.cooldown
+        self.post_reset_sleep = cfg.post_reset_sleep
+        self.escalation_window = cfg.escalation_window
+        self.max_escalation_attempts = cfg.max_escalation_attempts
+        self.escalation_cooldown = cfg.escalation_cooldown
+        self.webhook_url = cfg.webhook_url
+        self.skip_verify = cfg.skip_verify
+        self.dry_run = cfg.dry_run
+        self.shadow = cfg.shadow
         self.state_store = state_store
-        self.halt_until_ack = bool(halt_until_ack)
+        self.halt_until_ack = cfg.halt_until_ack
         self.forensics = forensics
-        self.llm_failure_threshold = max(1, int(llm_failure_threshold))
-        self.llm_alert_cooldown = max(0.0, float(llm_alert_cooldown))
-        self.deterministic_fallback = bool(deterministic_fallback)
+        self.llm_failure_threshold = cfg.llm_failure_threshold
+        self.llm_alert_cooldown = cfg.llm_alert_cooldown
+        self.deterministic_fallback = cfg.deterministic_fallback
         self.config_drift_gate = config_drift_gate
         self.chatops = chatops
         self.metrics_exporter = metrics_exporter
@@ -172,15 +193,23 @@ class MultiDomainOrchestrator:
             correlator
             if correlator is not None
             else EventCorrelator(
-                window_sec=correlation_window,
+                window_sec=cfg.correlation_window,
                 enabled_domains=self.plugins.keys(),
-                enabled=enable_correlation,
+                enabled=cfg.enable_correlation,
             )
         )
         self._clock = clock or time.time
 
-        self._trackers: dict[tuple[str, str], RemediationTracker] = {}
-        self._last_action_ts: dict[tuple[str, str], float] = {}
+        self._state_coordinator = TargetStateCoordinator(
+            plugins=self.plugins,
+            audit=self.audit,
+            correlator=self.correlator,
+            runtime_config=cfg,
+            clock=self._now,
+            send_alert_fn=self._send_escalation_alert,
+            state_store=self.state_store,
+            chatops=self.chatops,
+        )
         self._consecutive_llm_failures: int = 0
         self._last_llm_alert_ts: float = 0.0
         self._running = False
@@ -195,142 +224,30 @@ class MultiDomainOrchestrator:
                 log.warning("ConfigDriftGate startup prime failed (%s); continuing", e)
 
         if self.state_store is not None:
-            self._load_persisted_state()
-            self._persist_state(self._now())
+            self._state_coordinator.load()
+            self._state_coordinator.persist(self._now())
         if self.metrics_exporter is not None:
             self.metrics_exporter.export()
 
     def _now(self) -> float:
         return float(self._clock())
 
+    @staticmethod
+    def _send_escalation_alert(**kwargs: Any):
+        """Dynamic module-attribute lookup preserving `sysadmin.orchestrator.send_escalation_alert_detailed` patches."""
+        return send_escalation_alert_detailed(**kwargs)
+
     def _mode_name(self) -> str:
-        if self.shadow:
-            return "shadow"
-        if self.dry_run:
-            return "dry_run"
-        return "enforce"
+        return self.runtime_config.mode_name
 
     def _get_tracker(self, domain: str, target: str) -> RemediationTracker:
-        key = (domain, target)
-        if key not in self._trackers:
-            plugin = self.plugins.get(domain)
-            tiers = list(plugin.remediation_tiers) if plugin is not None else []
-            self._trackers[key] = RemediationTracker(
-                window_seconds=self.escalation_window,
-                max_attempts=self.max_escalation_attempts,
-                escalation_cooldown=self.escalation_cooldown,
-                tiers=tiers,
-                halt_until_ack=self.halt_until_ack,
-            )
-        return self._trackers[key]
-
-    def _load_persisted_state(self) -> None:
-        if self.state_store is None:
-            return
-        data = self.state_store.load()
-        targets = data.get("targets") or {}
-        for raw_key, entry in targets.items():
-            if not isinstance(entry, dict):
-                continue
-            try:
-                domain, target = parse_target_key(raw_key)
-            except ValueError:
-                continue
-            tracker = self._get_tracker(domain, target)
-            tracker.load_state_dict(entry)
-            last_ts = float(entry.get("last_action_ts", 0.0) or 0.0)
-            if last_ts > 0.0:
-                self._last_action_ts[(domain, target)] = last_ts
-        if self.chatops is not None and isinstance(data.get("chatops"), dict):
-            self.chatops.load_state_dict(data["chatops"])
+        return self._state_coordinator.get_tracker(domain, target)
 
     def _persist_state(self, now: float) -> None:
-        if self.state_store is None:
-            return
-        existing = self.state_store.load()
-        targets_map: dict[str, Any] = dict(existing.get("targets") or {})
-        all_keys = set(self._trackers.keys()) | set(self._last_action_ts.keys())
-        for domain, target in all_keys:
-            canonical = make_target_key(domain, target)
-            tracker = self._get_tracker(domain, target)
-            entry = tracker.to_state_dict(now)
-            entry["domain"] = domain
-            entry["target"] = target
-            entry["last_action_ts"] = float(self._last_action_ts.get((domain, target), 0.0))
-            targets_map[canonical] = entry
-
-        chatops_state = (
-            self.chatops.to_state_dict()
-            if self.chatops is not None
-            else existing.get("chatops", {"telegram_offset": 0, "tickets": {}})
-        )
-        payload = {
-            "active_plugins": sorted(self.plugins.keys()),
-            "mode": self._mode_name(),
-            "targets": targets_map,
-            "chatops": chatops_state,
-        }
-        self.state_store.save(payload)
-
-    def _sync_external_ack_if_needed(self, domain: str, target: str) -> None:
-        """If `sysadmin ack` cleared a halt in state.json from another process, honor it."""
-        if self.state_store is None:
-            return
-        tracker = self._get_tracker(domain, target)
-        if not tracker.halted:
-            return
-        data = self.state_store.load()
-        entry = (data.get("targets") or {}).get(make_target_key(domain, target))
-        if isinstance(entry, dict) and not entry.get("halted", False):
-            log.info("Detected external `sysadmin ack` for %s:%s; clearing in-memory halt", domain, target)
-            tracker.clear_halt()
+        self._state_coordinator.persist(now)
 
     def _is_throttled(self, domain: str, target: str, now: float) -> bool:
-        self._sync_external_ack_if_needed(domain, target)
-        tracker = self._get_tracker(domain, target)
-        if tracker.is_escalated(now):
-            if tracker.should_remind(now):
-                reminder_num = tracker.reminder_count + 1
-                backoff = tracker.record_reminder(now)
-                reminder_reason = (
-                    f"[Reminder #{reminder_num}] Target {domain}:{target} remains halted "
-                    f"(next reminder in {int(backoff)}s; run `sysadmin ack {domain}:{target}` to clear): "
-                    f"{tracker.halt_reason}"
-                )
-                log.warning("%s", reminder_reason)
-                alert = send_escalation_alert_detailed(
-                    iface=target,
-                    reason=reminder_reason,
-                    webhook_url=self.webhook_url,
-                    dry_run=self.dry_run or self.shadow,
-                    domain=domain,
-                )
-                self.audit.log_escalation(
-                    iface=target,
-                    reason=reminder_reason,
-                    attempts=tracker.to_audit_list(now),
-                    notified=alert.notified,
-                    domain=domain,
-                    webhook_notified=alert.webhook_notified,
-                    desktop_notified=alert.desktop_notified,
-                )
-                self._persist_state(now)
-            else:
-                log.warning(
-                    "Escalation halt active for %s:%s (halted=%s, next_reminder=%ds)",
-                    domain,
-                    target,
-                    tracker.halted,
-                    tracker.escalation_remaining(now),
-                )
-            return True
-
-        last_ts = self._last_action_ts.get((domain, target), 0.0)
-        if last_ts > 0.0 and (now - last_ts) < self.cooldown:
-            remaining = int(self.cooldown - (now - last_ts))
-            log.info("Cooldown active for %s:%s (%ds remaining)", domain, target, remaining)
-            return True
-        return False
+        return self._state_coordinator.is_throttled(domain, target, now)
 
     def _suggest_hitl_action(
         self,
@@ -431,7 +348,7 @@ class MultiDomainOrchestrator:
                 incident_id=ticket.incident_id,
             )
             exec_now = self._now()
-            self._last_action_ts[(ticket.domain, ticket.target)] = exec_now
+            self._state_coordinator.record_action(ticket.domain, ticket.target, exec_now)
 
             recovered = False
             plugin = self.plugins.get(ticket.domain)
@@ -481,13 +398,13 @@ class MultiDomainOrchestrator:
             now = self._now()
             tracker = self._get_tracker(ticket.domain, ticket.target)
             tracker.snooze(now, seconds)
-            self._last_action_ts[(ticket.domain, ticket.target)] = now
+            self._state_coordinator.record_action(ticket.domain, ticket.target, now)
 
         def _on_resolve(ticket: ChatOpsTicket, reason: str) -> None:
             now = self._now()
             tracker = self._get_tracker(ticket.domain, ticket.target)
             tracker.clear_halt()
-            self._last_action_ts.pop((ticket.domain, ticket.target), None)
+            self._state_coordinator.clear_cooldown(ticket.domain, ticket.target)
             self.audit.log_halt_cleared(
                 ticket.domain,
                 ticket.target,
@@ -689,7 +606,6 @@ class MultiDomainOrchestrator:
         correlation_id: str | None = None,
     ) -> str:
         plugin = self.plugins[event.domain]
-        key = (event.domain, event.target)
         tracker = self._get_tracker(event.domain, event.target)
         now = self._now()
 
@@ -804,7 +720,7 @@ class MultiDomainOrchestrator:
                     incident_id=incident_id,
                     correlation_id=correlation_id,
                 )
-                self._last_action_ts[key] = post_llm_now
+                self._state_coordinator.record_action(event.domain, event.target, post_llm_now)
                 self._persist_state(post_llm_now)
                 plugin.reset_target(event.target)
                 return "shadow"
@@ -833,7 +749,7 @@ class MultiDomainOrchestrator:
                 dec.confidence,
             )
             tracker.record(dec.action, executed=False, recovered=False, now=post_llm_now)
-            self._last_action_ts[key] = post_llm_now
+            self._state_coordinator.record_action(event.domain, event.target, post_llm_now)
             self._persist_state(post_llm_now)
             plugin.reset_target(event.target)
             if not self.shadow and tracker.should_escalate(post_llm_now):
@@ -866,7 +782,7 @@ class MultiDomainOrchestrator:
                     incident_id=incident_id,
                     correlation_id=correlation_id,
                 )
-                self._last_action_ts[key] = post_llm_now
+                self._state_coordinator.record_action(event.domain, event.target, post_llm_now)
                 self._persist_state(post_llm_now)
                 plugin.reset_target(event.target)
                 return "shadow"
@@ -901,7 +817,7 @@ class MultiDomainOrchestrator:
                 incident_id=incident_id,
                 correlation_id=correlation_id,
             )
-            self._last_action_ts[key] = post_llm_now
+            self._state_coordinator.record_action(event.domain, event.target, post_llm_now)
             self._persist_state(post_llm_now)
             plugin.reset_target(event.target)
             return "shadow"
@@ -929,7 +845,7 @@ class MultiDomainOrchestrator:
         )
         exec_result = self.executor.last_result
         post_exec_now = self._now()
-        self._last_action_ts[key] = post_exec_now
+        self._state_coordinator.record_action(event.domain, event.target, post_exec_now)
         plugin.reset_target(event.target)
 
         if not executed and exec_result is not None and exec_result.permission_denied:
@@ -1034,23 +950,7 @@ class MultiDomainOrchestrator:
         unhealthy_targets: set[str],
     ) -> None:
         """Auto-clear escalation halt when a previously halted target is observed healthy."""
-        for (domain, target), tracker in list(self._trackers.items()):
-            if domain != plugin.name or not tracker.halted:
-                continue
-            if target in unhealthy_targets:
-                continue
-            try:
-                ver = plugin.verify(target)
-            except Exception:
-                continue
-            if ver.recovered:
-                log.info("Halted target %s:%s observed healthy; clearing escalation halt", domain, target)
-                tracker.clear_halt()
-                self._last_action_ts.pop((domain, target), None)
-                self.audit.log_halt_cleared(domain, target, "Observed healthy during poll cycle")
-                now = self._now()
-                self.correlator.mark_root_resolved(domain, target, now)
-                self._persist_state(now)
+        self._state_coordinator.check_halted_recovered(plugin, unhealthy_targets)
 
     def _collect_and_handle(self, scheduled: ScheduledCandidate) -> tuple[bool, str]:
         """Gate throttling, lazily collect context, and handle a single scheduled candidate.
@@ -1103,13 +1003,7 @@ class MultiDomainOrchestrator:
             self._check_halted_targets_recovered(plugin, unhealthy_targets)
 
             # Sync external acks for halted root-cause targets before checking root-cause health
-            halted_targets: set[str] = set()
-            for (dom, tgt), tracker in list(self._trackers.items()):
-                if dom != plugin.name:
-                    continue
-                self._sync_external_ack_if_needed(dom, tgt)
-                if tracker.halted:
-                    halted_targets.add(tgt)
+            halted_targets = self._state_coordinator.sync_all_external_acks(plugin.name)
 
             self.correlator.sync_root_health(plugin.name, unhealthy_targets, halted_targets, self._now())
             all_candidates.extend(candidates)
