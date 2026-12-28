@@ -8,7 +8,6 @@ import logging
 import signal
 import sys
 import threading
-import time
 from collections.abc import Callable
 from pathlib import Path
 
@@ -159,105 +158,20 @@ def cmd_daemon(args):
 
 def cmd_status(args):
     """Display active plugins, cooldowns, active escalation halts, and recent incidents."""
-    from .audit import DEFAULT_PATH as DEFAULT_AUDIT_PATH
-    from .shared.audit_io import read_audit_records
-    from .state import DEFAULT_STATE_PATH, StateStore
+    from .services.status_service import collect_status_summary, format_status_summary
 
     cfg = _load_app_config(args)
-    state_path = cfg.state_path or DEFAULT_STATE_PATH
-    audit_path = Path(cfg.audit_path or DEFAULT_AUDIT_PATH).expanduser()
-    store = StateStore(state_path)
-    state = store.load()
-    now = time.time()
-
-    targets = state.get("targets") or {}
-    active_halts: list[dict] = []
-    active_cooldowns: list[dict] = []
-
-    for key, entry in sorted(targets.items()):
-        if not isinstance(entry, dict):
-            continue
-        if entry.get("halted"):
-            halted_at = float(entry.get("halted_at") or 0.0)
-            elapsed = max(0, int(now - halted_at)) if halted_at > 0 else 0
-            active_halts.append(
-                {
-                    "target": key,
-                    "reason": entry.get("halt_reason", ""),
-                    "elapsed_sec": elapsed,
-                    "attempts": len(entry.get("attempts") or []),
-                    "reminders": int(entry.get("reminder_count") or 0),
-                }
-            )
-        last_ts = float(entry.get("last_action_ts") or 0.0)
-        if last_ts > 0.0 and (now - last_ts) < cfg.cooldown:
-            active_cooldowns.append(
-                {
-                    "target": key,
-                    "remaining_sec": int(cfg.cooldown - (now - last_ts)),
-                }
-            )
-
-    recent_incidents: list[dict] = []
-    limit = max(1, int(getattr(args, "limit", 5)))
-    records, _ = read_audit_records(audit_path)
-    for rec in reversed(records):
-        if rec.get("event") in ("decision", "escalation", "shadow_action", "llm_unavailable"):
-            recent_incidents.append(rec)
-            if len(recent_incidents) >= limit:
-                break
-    recent_incidents.reverse()
-
-    summary = {
-        "state_path": str(store.path),
-        "audit_path": str(audit_path),
-        "updated_at": state.get("updated_at"),
-        "mode": state.get("mode", "enforce"),
-        "active_plugins": state.get("active_plugins") or cfg.domains,
-        "active_halts": active_halts,
-        "active_cooldowns": active_cooldowns,
-        "recent_incidents": recent_incidents,
-    }
-
+    summary = collect_status_summary(
+        state_path=cfg.state_path,
+        audit_path=cfg.audit_path,
+        cooldown=cfg.cooldown,
+        default_domains=cfg.domains,
+        limit=getattr(args, "limit", 5),
+    )
     if getattr(args, "json", False):
         print(json.dumps(summary, ensure_ascii=False, indent=2))
         return
-
-    print("SysAdmin Agent Status:")
-    print(f"  State file:      {summary['state_path']}")
-    print(f"  Last updated:    {summary['updated_at'] or 'never'}")
-    print(f"  Mode:            {summary['mode']}")
-    print(f"  Active plugins:  {', '.join(summary['active_plugins']) or 'none'}")
-
-    print(f"\nActive Escalation Halts ({len(active_halts)}):")
-    if not active_halts:
-        print("  None")
-    else:
-        for h in active_halts:
-            print(
-                f"  - {h['target']} (halted {h['elapsed_sec']}s ago, attempts={h['attempts']}, "
-                f"reminders={h['reminders']}): {h['reason']}"
-            )
-            print(f"    Clear with: sysadmin ack {h['target']}")
-
-    print(f"\nActive Cooldowns ({len(active_cooldowns)}):")
-    if not active_cooldowns:
-        print("  None")
-    else:
-        for c in active_cooldowns:
-            print(f"  - {c['target']}: {c['remaining_sec']}s remaining")
-
-    print(f"\nRecent Incidents (last {len(recent_incidents)}):")
-    if not recent_incidents:
-        print("  None")
-    else:
-        for rec in recent_incidents:
-            ev = rec.get("event")
-            dom = rec.get("domain", "?")
-            tgt = rec.get("target") or rec.get("interface") or "?"
-            ts = rec.get("ts", "")
-            detail = rec.get("would_execute") or rec.get("reason") or (rec.get("decision") or {}).get("action", "")
-            print(f"  - [{ts}] {ev} {dom}:{tgt} -> {detail}")
+    print(format_status_summary(summary))
 
 
 def cmd_ack(args):
@@ -278,98 +192,30 @@ def cmd_ack(args):
 
 def cmd_resolve(args):
     """Record a verified human manual resolution label (for DSPy training) and clear any active halt."""
-    from .audit import DEFAULT_PATH as DEFAULT_AUDIT_PATH
-    from .audit import AuditLogger
-    from .chatops import ChatOpsManager, validate_human_labels
-    from .incidents import query_incidents
-    from .state import DEFAULT_STATE_PATH, StateStore, make_target_key
+    from .services.resolution_service import resolve_incident_manually
 
     cfg = _load_app_config(args)
     try:
-        v_itype, v_sev, v_act = validate_human_labels(
+        res = resolve_incident_manually(
+            ref=args.ref,
+            reason=args.reason,
+            actor=args.actor,
+            audit_path=args.audit_path or cfg.audit_path,
+            state_path=args.state_path or cfg.state_path,
             issue_type=args.issue_type,
             severity=args.severity,
             action=args.action,
         )
-    except ValueError as e:
+    except (ValueError, TypeError) as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(2)
-
-    audit_path = args.audit_path or cfg.audit_path or DEFAULT_AUDIT_PATH
-    state_path = args.state_path or cfg.state_path or DEFAULT_STATE_PATH
-    store = StateStore(state_path)
-    state = store.load()
-
-    # 1. Try matching a persisted ChatOps ticket by token or incident_id
-    chatops = ChatOpsManager()
-    chatops.load_state_dict(state.get("chatops"))
-    ticket = chatops.get_ticket(args.ref)
-
-    incident_id: str | None = None
-    domain: str | None = None
-    target: str | None = None
-    ticket_token: str | None = None
-    correlation_id: str | None = None
-
-    if ticket is not None:
-        incident_id = ticket.incident_id
-        domain = ticket.domain
-        target = ticket.target
-        ticket_token = ticket.token
-        correlation_id = ticket.correlation_id
-    else:
-        # 2. Fallback: look up incident directly in audit.jsonl by exact incident_id
-        try:
-            q = query_incidents(audit_path=audit_path, days=0, limit=1, incident_id=args.ref)
-        except (ValueError, TypeError) as e:
-            print(f"Error: {e}", file=sys.stderr)
-            sys.exit(2)
-        if q["incidents"]:
-            inc = q["incidents"][0]
-            incident_id = inc["incident_id"]
-            domain = inc["domain"]
-            target = inc["target"]
-            correlation_id = inc.get("correlation_id")
-
-    if not incident_id or not domain or not target:
-        print(f"Error: No matching ticket or incident found for '{args.ref}'.", file=sys.stderr)
+    except LookupError as e:
+        print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
 
-    audit = AuditLogger(audit_path, mode="enforce", simulated=False)
-    audit.log_human_resolution(
-        domain=domain,
-        target=target,
-        resolution="resolved_manually",
-        reason=args.reason,
-        actor=f"cli:{args.actor}",
-        verified_issue_type=v_itype,
-        verified_severity=v_sev,
-        verified_action=v_act or "escalate",
-        recovered=True,
-        ticket_token=ticket_token,
-        incident_id=incident_id,
-        correlation_id=correlation_id,
-    )
-
-    if ticket is not None:
-        ticket.status = "resolved"
-        ticket.resolved_by = f"cli:{args.actor}"
-        ticket.resolution_reason = args.reason
-        if v_itype is not None:
-            ticket.verified_issue_type = v_itype
-        if v_sev is not None:
-            ticket.verified_severity = v_sev
-        if v_act is not None:
-            ticket.verified_action = v_act
-        ticket.recovered = True
-        state["chatops"] = chatops.to_state_dict()
-        store.save(state)
-
-    canonical = make_target_key(domain, target)
-    ack_ok, _ack_msg = store.ack(canonical)
     print(
-        f"Recorded verified human resolution for {canonical} (incident={incident_id}, "
-        f"halt_cleared={ack_ok}): {args.reason}"
+        f"Recorded verified human resolution for {res.canonical_target} (incident={res.incident_id}, "
+        f"halt_cleared={res.halt_cleared}): {res.reason}"
     )
 
 

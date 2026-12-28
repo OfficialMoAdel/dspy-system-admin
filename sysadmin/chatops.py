@@ -60,6 +60,78 @@ class ChatOpsTicket:
     telegram_message_id: int | None = None
     slack_ts: str | None = None
 
+    def set_token(self, token: str) -> None:
+        """Assign ticket token when hydrating legacy dict entries without an inline token."""
+        self.token = str(token)
+
+    def record_telegram_message(self, message_id: int) -> None:
+        """Record the outbound Telegram message identifier for this ticket."""
+        self.telegram_message_id = int(message_id)
+
+    def record_slack_ts(self, slack_ts: str) -> None:
+        """Record the outbound Slack message timestamp for this ticket."""
+        self.slack_ts = str(slack_ts)
+
+    def mark_expired(self) -> None:
+        """Transition ticket to ``expired``."""
+        self.status = "expired"
+
+    def mark_approved(
+        self,
+        *,
+        resolved_by: str,
+        resolution_reason: str,
+        resolved_at: float,
+        verified_action: str | None = None,
+        recovered: bool | None = None,
+    ) -> None:
+        """Transition ticket to ``approved`` after shadow or live operator approval."""
+        self.status = "approved"
+        self.resolved_at = resolved_at
+        self.resolved_by = resolved_by
+        self.resolution_reason = resolution_reason
+        if verified_action is not None:
+            self.verified_action = verified_action
+        if recovered is not None:
+            self.recovered = bool(recovered)
+
+    def mark_snoozed(
+        self,
+        *,
+        resolved_by: str,
+        resolution_reason: str,
+        resolved_at: float,
+    ) -> None:
+        """Transition ticket to ``snoozed``."""
+        self.status = "snoozed"
+        self.resolved_at = resolved_at
+        self.resolved_by = resolved_by
+        self.resolution_reason = resolution_reason
+
+    def mark_resolved(
+        self,
+        *,
+        resolved_by: str,
+        resolution_reason: str,
+        resolved_at: float | None = None,
+        verified_issue_type: str | None = None,
+        verified_severity: str | None = None,
+        verified_action: str | None = None,
+    ) -> None:
+        """Transition ticket to ``resolved`` while preserving optional timestamp/label parity."""
+        self.status = "resolved"
+        if resolved_at is not None:
+            self.resolved_at = resolved_at
+        self.resolved_by = resolved_by
+        self.resolution_reason = resolution_reason
+        if verified_issue_type is not None:
+            self.verified_issue_type = verified_issue_type
+        if verified_severity is not None:
+            self.verified_severity = verified_severity
+        if verified_action is not None:
+            self.verified_action = verified_action
+        self.recovered = True
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "token": self.token,
@@ -581,7 +653,7 @@ class ChatOpsManager:
                     if ticket.token:
                         self._tickets[ticket.token] = ticket
                     elif tok:
-                        ticket.token = str(tok)
+                        ticket.set_token(str(tok))
                         self._tickets[ticket.token] = ticket
         self._prune_tickets()
 
@@ -669,7 +741,7 @@ class ChatOpsManager:
                 tg_ok = 200 <= status < 300 and bool(body.get("ok", True))
                 res = body.get("result")
                 if tg_ok and isinstance(res, dict) and res.get("message_id") is not None:
-                    ticket.telegram_message_id = int(res["message_id"])
+                    ticket.record_telegram_message(int(res["message_id"]))
             except Exception as e:
                 log.warning("Telegram ChatOps alert failed for %s:%s: %s", domain, target, e)
 
@@ -686,7 +758,7 @@ class ChatOpsManager:
                     )
                     slack_ok = 200 <= status < 300 and bool(body.get("ok", False))
                     if slack_ok and body.get("ts"):
-                        ticket.slack_ts = str(body["ts"])
+                        ticket.record_slack_ts(str(body["ts"]))
                 elif validate_http_url(self.slack_webhook_url):
                     slack_payload = build_slack_alert_payload(ticket)
                     status, _body = self._http_post(self.slack_webhook_url, slack_payload, None, 5.0)
@@ -866,7 +938,7 @@ class ChatOpsManager:
                     False, op.verb, ticket.token, ticket.incident_id, ticket.domain, ticket.target, msg
                 )
             if ticket.expires_at > 0.0 and now > ticket.expires_at:
-                ticket.status = "expired"
+                ticket.mark_expired()
                 msg = f"Ticket '{ticket.token}' expired before operator response."
                 self._answer_telegram_callback(op.callback_query_id, msg)
                 return ChatOpsOutcome(
@@ -882,10 +954,11 @@ class ChatOpsManager:
                 )
             if self.shadow:
                 msg = f"[SHADOW] Approval noted for '{ticket.proposed_action}' on {ticket.domain}:{ticket.target} (zero sudo)."
-                ticket.status = "approved"
-                ticket.resolved_at = now
-                ticket.resolved_by = op.actor
-                ticket.resolution_reason = op.reason or "Approved in shadow mode"
+                ticket.mark_approved(
+                    resolved_by=op.actor,
+                    resolution_reason=op.reason or "Approved in shadow mode",
+                    resolved_at=now,
+                )
                 if audit is not None:
                     audit.log_shadow_action(
                         domain=ticket.domain,
@@ -901,12 +974,13 @@ class ChatOpsManager:
                 )
 
             executed, recovered = on_approve(ticket)
-            ticket.status = "approved"
-            ticket.resolved_at = now
-            ticket.resolved_by = op.actor
-            ticket.resolution_reason = op.reason or f"Approved '{ticket.proposed_action}' via {op.actor}"
-            ticket.verified_action = ticket.proposed_action
-            ticket.recovered = bool(recovered)
+            ticket.mark_approved(
+                resolved_by=op.actor,
+                resolution_reason=op.reason or f"Approved '{ticket.proposed_action}' via {op.actor}",
+                resolved_at=now,
+                verified_action=ticket.proposed_action,
+                recovered=bool(recovered),
+            )
 
             if audit is not None:
                 audit.log_human_resolution(
@@ -941,10 +1015,11 @@ class ChatOpsManager:
 
         if op.verb == "snooze":
             on_snooze(ticket, self.snooze_seconds)
-            ticket.status = "snoozed"
-            ticket.resolved_at = now
-            ticket.resolved_by = op.actor
-            ticket.resolution_reason = op.reason or f"Snoozed for {round(self.snooze_seconds / 60)}m via {op.actor}"
+            ticket.mark_snoozed(
+                resolved_by=op.actor,
+                resolution_reason=op.reason or f"Snoozed for {round(self.snooze_seconds / 60)}m via {op.actor}",
+                resolved_at=now,
+            )
             if audit is not None:
                 audit.log_human_resolution(
                     domain=ticket.domain,
@@ -973,17 +1048,14 @@ class ChatOpsManager:
             reason = op.reason or "Resolved manually by operator"
             if not is_resolve_enrichment:
                 on_resolve(ticket, reason)
-            ticket.status = "resolved"
-            ticket.resolved_at = now
-            ticket.resolved_by = op.actor
-            ticket.resolution_reason = reason
-            if v_itype is not None:
-                ticket.verified_issue_type = v_itype
-            if v_sev is not None:
-                ticket.verified_severity = v_sev
-            if v_act is not None:
-                ticket.verified_action = v_act
-            ticket.recovered = True
+            ticket.mark_resolved(
+                resolved_by=op.actor,
+                resolution_reason=reason,
+                resolved_at=now,
+                verified_issue_type=v_itype,
+                verified_severity=v_sev,
+                verified_action=v_act,
+            )
 
             if audit is not None:
                 audit.log_human_resolution(
