@@ -60,9 +60,11 @@ def write_text_atomic(
             )
             tmp_path = Path(tmp_name)
             fd_owned = True
+            fchmod_ok = False
             if hasattr(os, "fchmod"):
                 with contextlib.suppress(OSError):
                     os.fchmod(fd, mode)
+                    fchmod_ok = True
             f = os.fdopen(fd, "w", encoding="utf-8", newline=newline)
             fd_owned = False
             with f:
@@ -70,7 +72,7 @@ def write_text_atomic(
                 f.flush()
                 if fsync:
                     os.fsync(f.fileno())
-            if not hasattr(os, "fchmod"):
+            if not fchmod_ok:
                 with contextlib.suppress(OSError):
                     os.chmod(tmp_path, mode)
         else:

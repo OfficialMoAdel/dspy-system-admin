@@ -147,7 +147,7 @@ class TargetStateCoordinator:
                 targets_map[canonical] = entry
 
             chatops_state = (
-                self._chatops.to_state_dict()
+                self._chatops.merge_from_disk(existing.get("chatops"))
                 if self._chatops is not None
                 else existing.get("chatops", {"telegram_offset": 0, "tickets": {}})
             )
@@ -157,6 +157,13 @@ class TargetStateCoordinator:
             existing["chatops"] = chatops_state
 
         self._state_store.update(_merge_state)
+
+    def sync_external_chatops(self) -> None:
+        """Merge externally persisted ChatOps ticket resolutions/offsets into in-memory ChatOps state."""
+        if self._state_store is None or self._chatops is None:
+            return
+        data = self._state_store.load()
+        self._chatops.merge_from_disk(data.get("chatops"))
 
     def sync_external_ack(self, domain: str, target: str) -> None:
         """If ``sysadmin ack`` cleared a halt in state.json from another process, honor it."""

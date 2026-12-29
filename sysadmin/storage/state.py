@@ -59,11 +59,17 @@ def _default_state() -> dict[str, Any]:
 
 
 class StateStore:
-    """Thread- and process-safe JSON state store using atomic write-and-rename (``os.replace``)."""
+    """Thread- and POSIX process-safe JSON state store using atomic write-and-rename (``os.replace``).
+
+    Cross-process exclusion uses ``fcntl.flock`` on POSIX; on Windows (where ``fcntl`` is
+    unavailable) or filesystems that reject locking, operations degrade to an in-process
+    ``threading.Lock`` only.
+    """
 
     def __init__(self, path: str | Path = DEFAULT_STATE_PATH):
         self.path = Path(path).expanduser()
         self._lock = threading.Lock()
+        self._lock_warned = False
 
     @property
     def _lock_path(self) -> Path:
@@ -87,7 +93,15 @@ class StateStore:
                 )
                 fcntl.flock(lock_fd, fcntl.LOCK_EX)
             except OSError as e:
-                log.debug("StateStore file lock unavailable for %s (%s); continuing with thread lock", self.path, e)
+                if not self._lock_warned:
+                    self._lock_warned = True
+                    log.warning(
+                        "StateStore file lock unavailable for %s (%s); continuing with in-process thread lock only",
+                        self.path,
+                        e,
+                    )
+                else:
+                    log.debug("StateStore file lock unavailable for %s (%s); continuing with thread lock", self.path, e)
                 if lock_fd is not None:
                     with contextlib.suppress(OSError):
                         os.close(lock_fd)
@@ -167,7 +181,14 @@ class StateStore:
         *,
         save_if: Callable[[_T], bool] | None = None,
     ) -> tuple[bool, _T]:
-        """Atomically load, mutate, and persist state under the exclusive store lock."""
+        """Atomically load, mutate, and persist state under the exclusive store lock.
+
+        ``mutator`` runs while both ``self._lock`` (non-reentrant ``threading.Lock``) and
+        the POSIX ``fcntl.flock`` lock are held. It must only modify the passed ``state``
+        dict in-place, must NEVER re-enter ``load()``, ``save()``, ``update()``, or ``ack()``
+        on the same ``StateStore`` instance (which will deadlock), and should avoid blocking
+        or network I/O.
+        """
         with self._exclusive_lock(create_parent=True):
             state = self._load_unlocked()
             result = mutator(state)
@@ -194,7 +215,13 @@ class StateStore:
             return False
 
     @classmethod
-    def clear_halt_in_state(cls, state: dict[str, Any], target_key: str) -> tuple[bool, str, bool]:
+    def clear_halt_in_state(
+        cls,
+        state: dict[str, Any],
+        target_key: str,
+        *,
+        state_path: Path | None = None,
+    ) -> tuple[bool, str, bool]:
         """Clear halt on ``state`` in-place; returns ``(ok, message, modified)``."""
         targets = state.get("targets")
         if not isinstance(targets, dict):
@@ -215,7 +242,8 @@ class StateStore:
         canonical = make_target_key(domain, target)
         entry = targets.get(canonical)
         if not isinstance(entry, dict):
-            return False, f"Target '{canonical}' not found.", False
+            suffix = f" in {state_path}" if state_path is not None else ""
+            return False, f"Target '{canonical}' not found{suffix}.", False
 
         if not cls._is_entry_halted(entry):
             return False, f"Target '{canonical}' is not currently halted.", False
@@ -227,12 +255,8 @@ class StateStore:
         """Clear an escalation halt (and failed attempts) for `<domain>:<target>` or `all`."""
         with self._exclusive_lock(create_parent=False):
             state = self._load_unlocked()
-            ok, message, modified = self.clear_halt_in_state(state, target_key)
+            ok, message, modified = self.clear_halt_in_state(state, target_key, state_path=self.path)
             if not modified:
-                if "not found." in message:
-                    domain, target = parse_target_key(target_key)
-                    canonical = make_target_key(domain, target)
-                    return False, f"Target '{canonical}' not found in {self.path}."
                 return ok, message
             if not self._save_unlocked(state):
                 return False, f"Failed to write updated state to {self.path}."

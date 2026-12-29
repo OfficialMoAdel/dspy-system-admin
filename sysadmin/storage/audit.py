@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import socket
+import threading
 from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
@@ -17,6 +18,10 @@ DEFAULT_MAX_BYTES = 10 * 1024 * 1024  # 10 MiB per audit file
 DEFAULT_BACKUP_COUNT = 5
 MAX_STDERR_LEN = 500
 MAX_LOG_SNIPPET_LEN = 1200
+
+
+def _is_posix() -> bool:
+    return os.name != "nt"
 
 
 class AuditLogger:
@@ -36,6 +41,7 @@ class AuditLogger:
         self.host = host or socket.gethostname()
         self.max_bytes = max(0, int(max_bytes))
         self.backup_count = max(0, int(backup_count))
+        self._lock = threading.Lock()
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
         except OSError as e:
@@ -71,7 +77,7 @@ class AuditLogger:
                     os.chmod(first_backup, 0o600)
 
     def _write(self, record: dict, *, incident_id: str | None = None) -> bool:
-        """Append a JSONL record without mutating `record` or crashing on ENOSPC/OSError."""
+        """Append a JSONL record thread-safely without mutating `record` or crashing on I/O/encoding errors."""
         payload = dict(record)
         payload["ts"] = datetime.now(timezone.utc).isoformat()
         payload.setdefault("host", self.host)
@@ -79,27 +85,42 @@ class AuditLogger:
         payload.setdefault("simulated", self.simulated)
         if incident_id is not None:
             payload["incident_id"] = incident_id
-        line = json.dumps(payload, ensure_ascii=False) + "\n"
         try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            self._rotate_if_needed(len(line.encode("utf-8")))
-            if os.name != "nt":
-                fd = os.open(
-                    str(self.path),
-                    os.O_WRONLY | os.O_CREAT | os.O_APPEND,
-                    0o600,
-                )
-                try:
-                    with os.fdopen(fd, "a", encoding="utf-8") as f:
+            raw_line = json.dumps(payload, ensure_ascii=False, default=str) + "\n"
+            line_bytes = raw_line.encode("utf-8", errors="replace")
+            line = line_bytes.decode("utf-8")
+            with self._lock:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                self._rotate_if_needed(len(line_bytes))
+                if _is_posix():
+                    fd = os.open(
+                        str(self.path),
+                        os.O_WRONLY | os.O_CREAT | os.O_APPEND,
+                        0o600,
+                    )
+                    fd_owned = True
+                    fchmod_ok = False
+                    try:
+                        if hasattr(os, "fchmod"):
+                            with contextlib.suppress(OSError):
+                                os.fchmod(fd, 0o600)
+                                fchmod_ok = True
+                        f = os.fdopen(fd, "a", encoding="utf-8")
+                        fd_owned = False
+                        with f:
+                            f.write(line)
+                    finally:
+                        if fd_owned:
+                            with contextlib.suppress(OSError):
+                                os.close(fd)
+                        if not fchmod_ok:
+                            with contextlib.suppress(OSError):
+                                os.chmod(self.path, 0o600)
+                else:
+                    with self.path.open("a", encoding="utf-8") as f:
                         f.write(line)
-                finally:
-                    with contextlib.suppress(OSError):
-                        os.chmod(self.path, 0o600)
-            else:
-                with self.path.open("a", encoding="utf-8") as f:
-                    f.write(line)
             return True
-        except OSError as e:
+        except Exception as e:
             log.warning(
                 "Audit write failed for %s (%s); fallback event=%s",
                 self.path,

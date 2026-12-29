@@ -345,6 +345,7 @@ def generate_report(
         include_simulated=include_simulated,
         now_utc=now_utc,
     )
+
     def _count_malformed(_line_no: int, _raw_line: str) -> None:
         acc.malformed_lines += 1
 

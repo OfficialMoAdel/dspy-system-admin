@@ -3,7 +3,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
+from ..clients.chatops.models import ChatOpsTicket
 from ..storage.audit import DEFAULT_PATH as DEFAULT_AUDIT_PATH
 from ..storage.audit import AuditLogger
 from ..storage.state import DEFAULT_STATE_PATH, StateStore, make_target_key
@@ -105,16 +107,7 @@ def resolve_incident_manually(
 
     canonical = make_target_key(domain, target)
 
-    if ticket is not None:
-        ticket.mark_resolved(
-            resolved_by=actor_label,
-            resolution_reason=reason,
-            verified_issue_type=v_itype,
-            verified_severity=v_sev,
-            verified_action=v_act,
-        )
-
-    def _apply_resolution_to_state(fresh_state: dict) -> tuple[bool, bool]:
+    def _apply_resolution_to_state(fresh_state: dict[str, Any]) -> tuple[bool, bool]:
         modified = False
         if ticket is not None:
             chatops_state = fresh_state.get("chatops")
@@ -125,7 +118,21 @@ def resolve_incident_manually(
             if not isinstance(tickets_map, dict):
                 tickets_map = {}
                 chatops_state["tickets"] = tickets_map
-            tickets_map[ticket.token] = ticket.to_dict()
+            fresh_raw = tickets_map.get(ticket.token)
+            if isinstance(fresh_raw, dict):
+                target_ticket = ChatOpsTicket.from_dict(fresh_raw)
+                if not target_ticket.token:
+                    target_ticket.set_token(ticket.token)
+            else:
+                target_ticket = ticket
+            target_ticket.mark_resolved(
+                resolved_by=actor_label,
+                resolution_reason=reason,
+                verified_issue_type=v_itype,
+                verified_severity=v_sev,
+                verified_action=v_act,
+            )
+            tickets_map[ticket.token] = target_ticket.to_dict()
             modified = True
 
         ack_ok, _ack_msg, ack_modified = StateStore.clear_halt_in_state(fresh_state, canonical)

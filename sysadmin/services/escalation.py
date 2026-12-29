@@ -21,6 +21,8 @@ from ..shared.http import validate_http_url
 log = logging.getLogger(__name__)
 
 MAX_REMINDER_INTERVAL = 86400.0  # Cap exponential reminder backoff at 24h
+MAX_REMINDER_COUNT = 1_000_000  # Upper bound for loaded reminder_count against tampered state
+_MAX_BACKOFF_SHIFT = 30  # 2**30 > MAX_REMINDER_INTERVAL for all valid cooldowns; prevents float OverflowError
 
 
 def _safe_non_negative_int(raw: Any) -> int:
@@ -168,7 +170,8 @@ class RemediationTracker:
         """Advance next reminder timestamp using exponential backoff without re-executing actions."""
         ts = time.time() if now is None else now
         self._reminder_count += 1
-        backoff = min(self.escalation_cooldown * (2 ** self._reminder_count), MAX_REMINDER_INTERVAL)
+        shift = min(self._reminder_count, _MAX_BACKOFF_SHIFT)
+        backoff = min(self.escalation_cooldown * (1 << shift), MAX_REMINDER_INTERVAL)
         self._escalated_until = ts + backoff
         return backoff
 
@@ -264,7 +267,7 @@ class RemediationTracker:
         self._halt_reason = str(data.get("halt_reason", "") or "")
         self._halted_at = parse_non_negative_float(data.get("halted_at")) or 0.0
         self._escalated_until = parse_non_negative_float(data.get("escalated_until")) or 0.0
-        self._reminder_count = _safe_non_negative_int(data.get("reminder_count"))
+        self._reminder_count = min(_safe_non_negative_int(data.get("reminder_count")), MAX_REMINDER_COUNT)
 
 
 def validate_webhook_url(url: str) -> bool:

@@ -221,7 +221,8 @@ def generate_sudoers(
             unit = normalize_unit_name(svc)
             if not SAFE_SERVICE_RE.match(unit):
                 raise ValueError(
-                    f"Invalid systemd service '{svc}': wildcards, spaces, and shell/sudoers metacharacters are forbidden."
+                    f"Invalid systemd service '{svc}' (normalized '{unit}'): only .service units are allowed and "
+                    "wildcards, spaces, and shell/sudoers metacharacters are forbidden."
                 )
             validated_services.append(unit)
 

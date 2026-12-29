@@ -556,7 +556,7 @@ class TestPhase2CorrectnessAndResilience:
         from sysadmin.config import AppConfig
         from sysadmin.services.doctor import _expected_sudoers_markers
 
-        with pytest.raises(ValueError, match="Invalid systemd service"):
+        with pytest.raises(ValueError, match=r"Invalid systemd service.*\.service"):
             generate_sudoers(
                 user="sysadmin-agent",
                 allowed_services=["backup.timer"],
@@ -610,3 +610,58 @@ class TestPhase2CorrectnessAndResilience:
 
         with pytest.raises(TypeError):
             ping_host("127.0.0.1", timeout="bad")  # type: ignore[arg-type]
+
+    def test_validate_http_url_and_redact_url_handle_malformed_hosts_ports_and_tokens(self):
+        from sysadmin.shared import http
+
+        bad_urls = [
+            "http://[::1",
+            "http://@",
+            "http://:8080",
+            "http://example.com:99999",
+            "http://example.com:notaport",
+            "https://example.com/a\nb",
+            "https://example.com/has space",
+            "",
+            "   ",
+        ]
+        for bad in bad_urls:
+            assert http.validate_http_url(bad) is False
+
+        assert http.validate_http_url("http://[::1]:8080/api") is True
+        assert http.validate_http_url("  https://hooks.example.test/path  ") is True
+
+        status, detail = http.http_get_text("http://[::1")
+        assert status == 0
+        assert "invalid url" in detail
+
+        assert http.redact_url("htps://hooks.slack.com/services/T00/B00/SECRET_TOKEN") == (
+            "htps://hooks.slack.com/<redacted>"
+        )
+        assert "SECRET_TOKEN" not in http.redact_url("https://user:pass@example.com/hook/SECRET_TOKEN?key=1")
+        assert "pass" not in http.redact_url("https://user:pass@example.com/hook/SECRET_TOKEN?key=1")
+        assert http.redact_url("http://[::1/SECRET_TOKEN") == "http://<redacted>"
+        assert http.redact_url("not-a-url") == "<unparseable>"
+
+    def test_write_text_atomic_falls_back_to_chmod_when_fchmod_raises_oserror(self, tmp_path, monkeypatch):
+        from sysadmin.shared import atomic_io
+
+        target = tmp_path / "metrics.prom"
+        chmod_calls: list[tuple[str, int]] = []
+
+        def failing_fchmod(_fd: int, _mode: int) -> None:
+            raise OSError("fchmod unsupported on filesystem")
+
+        def tracking_chmod(path, mode: int) -> None:
+            chmod_calls.append((str(path), mode))
+
+        monkeypatch.setattr(atomic_io, "_is_posix", lambda: True)
+        monkeypatch.setattr(atomic_io.os, "fchmod", failing_fchmod, raising=False)
+        monkeypatch.setattr(atomic_io.os, "chmod", tracking_chmod)
+
+        atomic_io.write_text_atomic(target, "metric 1\n", mode=0o644, fsync=False, restrictive_create=True)
+        assert target.read_text(encoding="utf-8") == "metric 1\n"
+        assert len(chmod_calls) == 1
+        assert chmod_calls[0][1] == 0o644
+
+

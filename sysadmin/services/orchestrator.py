@@ -36,18 +36,21 @@ from .correlation import EventCorrelator, ScheduledCandidate
 from .escalation import RemediationTracker
 from .fallback import FallbackDiagnoser, LlmHealthGuard
 from .metrics import PrometheusTextfileExporter
-from .policy import PolicyEngine, format_config_drift_escalation_reason
+from .policy import (
+    DOMAIN_ISSUE_TO_ACTION,
+    PolicyEngine,
+    format_config_drift_escalation_reason,
+)
 from .signatures import ActionDecision, DiagnosisResult
 from .target_state import OrchestratorRuntimeConfig, TargetStateCoordinator
 
 log = logging.getLogger(__name__)
 
 ESCALATE_ONLY_ISSUE_TYPES: frozenset[str] = frozenset(
-    {
-        "disk_data_growth",
-        "disk_inode_exhaustion",
-        "service_config_error",
-    }
+    issue_type
+    for domain_map in DOMAIN_ISSUE_TO_ACTION.values()
+    for issue_type, action in domain_map.items()
+    if action is None
 )
 
 

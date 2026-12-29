@@ -604,6 +604,56 @@ class TestDoctorPreflight:
             cli.main()
         assert exc.value.code == 0
 
+    def test_doctor_fails_with_actionable_config_fix_on_non_service_allowed_units(self):
+        cfg = AppConfig(domains=["systemd"], allowed_services=["nginx", "backup.timer"])
+        run_cmd = MagicMock(return_value=(0, "", ""))
+        results = run_doctor(
+            cfg,
+            service_user="sysadmin-agent",
+            run_cmd=run_cmd,
+            which_fn=lambda name: f"/usr/bin/{name}",
+            http_get=lambda _u, _t: (200, json.dumps({"models": [{"name": "qwen3:1.7b"}]})),
+            get_groups_fn=lambda _u: {"systemd-journal"},
+            platform_name="Linux",
+        )
+        by_name = {r.name: r for r in results}
+        assert by_name["sudoers_rules"].status == "FAIL"
+        assert "backup.timer" in by_name["sudoers_rules"].detail
+        assert ".service" in by_name["sudoers_rules"].detail
+        assert "SYSADMIN_ALLOWED_SERVICES" in by_name["sudoers_rules"].fix
+        assert "sysadmin generate-sudoers" not in by_name["sudoers_rules"].fix
+
+    def test_cli_generate_sudoers_respects_env_domains_and_cli_override(self, tmp_path, monkeypatch, capsys):
+        env_file = tmp_path / "sysadmin.env"
+        env_file.write_text(
+            "SYSADMIN_DOMAINS=wifi,systemd\n"
+            "SYSADMIN_WIFI_INTERFACE=wlan0\n"
+            "SYSADMIN_ALLOWED_SERVICES=nginx.service\n",
+            encoding="utf-8",
+        )
+        monkeypatch.delenv("SYSADMIN_DOMAINS", raising=False)
+        monkeypatch.delenv("SYSADMIN_WIFI_INTERFACE", raising=False)
+        monkeypatch.delenv("SYSADMIN_ALLOWED_SERVICES", raising=False)
+
+        with patch.object(sys, "argv", ["sysadmin", "generate-sudoers", "--env-file", str(env_file)]):
+            cli.main()
+        out_env = capsys.readouterr().out
+        assert "SYSADMIN_WIFI_L1" in out_env
+        assert "wlan0" in out_env
+        assert "SYSADMIN_SYSTEMD" in out_env
+        assert "SYSADMIN_DISK" not in out_env
+
+        with patch.object(
+            sys,
+            "argv",
+            ["sysadmin", "generate-sudoers", "--env-file", str(env_file), "--domains", "disk"],
+        ):
+            cli.main()
+        out_cli = capsys.readouterr().out
+        assert "SYSADMIN_DISK" in out_cli
+        assert "SYSADMIN_WIFI_L1" not in out_cli
+        assert "SYSADMIN_SYSTEMD" not in out_cli
+
 
 class TestServerFirstIdentityAndLinuxCI:
     def test_default_domains_server_first_and_pep621_v2(self):

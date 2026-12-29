@@ -36,6 +36,11 @@ _WIFI_FW_HANG_LOGS: tuple[str, ...] = (
     "[kernel]\nmt7925e 0000:0b:00.0: MCU command 00040002 timed out after 3000ms\n"
     "mt7925e 0000:0b:00.0: driver ring stalled, kernel module reload required",
 )
+_WIFI_INTERFACE_DOWN_CLEAN_LOGS: tuple[str, ...] = (
+    "No recent WiFi or NetworkManager errors in system logs.",
+    "[kernel]\n{iface}: link is not ready (carrier lost; no driver or firmware errors)",
+    "[NetworkManager]\nNetworkManager: <info> device ({iface}): state change: disconnected -> unavailable (carrier-changed)",
+)
 _WIFI_HEALTHY_LOGS: tuple[str, ...] = (
     "No recent WiFi or NetworkManager errors in system logs.",
     "[NetworkManager]\nNetworkManager: <info> device ({iface}): connectivity state is FULL",
@@ -138,12 +143,18 @@ def generate_examples(
     (0 = train, 1 = val, 2 = test) so held-out splits test generalization beyond
     verbatim log string memorization.
     """
+    num_variants = len(_WIFI_RX_DEGRADED_LOGS)
+    if isinstance(variant, bool) or not isinstance(variant, int) or not (0 <= variant < num_variants):
+        raise ValueError(
+            f"variant must be an integer in 0..{num_variants - 1} (0=train, 1=val, 2=test); got {variant!r}"
+        )
     rng = random.Random(seed)
     examples: list[dict[str, Any]] = []
-    rx_log = _WIFI_RX_DEGRADED_LOGS[variant % len(_WIFI_RX_DEGRADED_LOGS)].format(iface=iface)
-    auth_log = _WIFI_AUTH_DHCP_LOGS[variant % len(_WIFI_AUTH_DHCP_LOGS)].format(iface=iface)
-    fw_log = _WIFI_FW_HANG_LOGS[variant % len(_WIFI_FW_HANG_LOGS)].format(iface=iface)
-    healthy_log = _WIFI_HEALTHY_LOGS[variant % len(_WIFI_HEALTHY_LOGS)].format(iface=iface)
+    rx_log = _WIFI_RX_DEGRADED_LOGS[variant].format(iface=iface)
+    auth_log = _WIFI_AUTH_DHCP_LOGS[variant].format(iface=iface)
+    fw_log = _WIFI_FW_HANG_LOGS[variant].format(iface=iface)
+    down_log = _WIFI_INTERFACE_DOWN_CLEAN_LOGS[variant].format(iface=iface)
+    healthy_log = _WIFI_HEALTHY_LOGS[variant].format(iface=iface)
 
     for _ in range(max(1, int(n))):
         # 1. MT7925 driver bug: RX stuck very low while TX stays high
@@ -201,7 +212,7 @@ def generate_examples(
                 rx=0.0,
                 tx=0.0,
                 signal=rng.randint(-100, -90),
-                recent_logs="No recent WiFi or NetworkManager errors in system logs.",
+                recent_logs=down_log,
                 previous_attempts="None (first attempt in current window).",
                 issue=True,
                 itype="interface_down",
@@ -235,7 +246,7 @@ def generate_examples(
                 rx=low_rx,
                 tx=low_tx,
                 signal=rng.randint(-85, -72),
-                recent_logs="No recent WiFi or NetworkManager errors in system logs.",
+                recent_logs=healthy_log,
                 previous_attempts="None (first attempt in current window).",
                 issue=False,
                 itype="none",

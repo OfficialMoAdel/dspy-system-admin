@@ -101,9 +101,12 @@ class FallbackDiagnoser:
         return handler(event)
 
 
+_DEFAULT_FALLBACK_DIAGNOSER = FallbackDiagnoser()
+
+
 def deterministic_fallback_diagnosis(event: IncidentEvent) -> DiagnosisResult | None:
     """Strictly opt-in fallback diagnosis for unambiguous high-severity events when LLM is unreachable."""
-    return FallbackDiagnoser().diagnose(event)
+    return _DEFAULT_FALLBACK_DIAGNOSER.diagnose(event)
 
 
 class LlmHealthGuard:

@@ -648,10 +648,19 @@ class TestPhase2DatasetAndOptimizeValidation:
         import logging
 
         train, val, test = build_three_way_splits(target="agent", train_n=1, val_n=1, test_n=1)
-        # First 3 fault scenarios (wifi_rx_degraded, auth_or_dhcp_error, firmware_hang) use distinct log phrasing per split
-        for idx in (0, 1, 2):
+        # All 6 scenarios use distinct per-split log phrasing families across train / val / test
+        for idx in range(6):
             logs = {train[idx].recent_logs, val[idx].recent_logs, test[idx].recent_logs}
             assert len(logs) == 3
+
+        # Scenario 4 (interface_down, idx=3) must never reuse healthy connectivity/lease phrasing
+        for split_ex in (train[3], val[3], test[3]):
+            assert "connectivity state is FULL" not in split_ex.recent_logs
+            assert "lease valid" not in split_ex.recent_logs
+
+        for bad_variant in (3, -1, True):
+            with pytest.raises(ValueError, match="variant must be an integer"):
+                generate_examples(n=1, seed=42, variant=bad_variant)
 
         with caplog.at_level(logging.WARNING, logger="sysadmin.services.dataset"):
             t_inc, v_inc, te_inc = build_three_way_splits(target="incident", train_n=5, val_n=2, test_n=2)

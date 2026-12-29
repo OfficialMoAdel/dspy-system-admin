@@ -90,6 +90,7 @@ class ForensicCollector:
                 check=False,
                 capture_output=True,
                 text=True,
+                errors="replace",
                 timeout=self.timeout,
             )
             out = (proc.stdout or "").strip()
@@ -136,21 +137,21 @@ class ForensicCollector:
         diagnosis: dict[str, Any] | None = None,
     ) -> Path | None:
         """Capture and save a bounded forensic snapshot; returns Path or None on failure."""
-        payload = {
-            "ts": datetime.now(timezone.utc).isoformat(),
-            "incident_id": incident_id,
-            "domain": domain,
-            "target": target,
-            "planned_action": action,
-            "diagnosis": diagnosis or {},
-            "metrics": metrics or {},
-            "recent_logs": (recent_logs or "")[: self.max_section_chars],
-            "probes": self._collect_probes(domain, target),
-        }
-        encoded = json.dumps(payload, ensure_ascii=False, indent=2, default=str) + "\n"
-        out_path = self.output_dir / safe_filename(incident_id)
-
         try:
+            payload = {
+                "ts": datetime.now(timezone.utc).isoformat(),
+                "incident_id": incident_id,
+                "domain": domain,
+                "target": target,
+                "planned_action": action,
+                "diagnosis": diagnosis or {},
+                "metrics": metrics or {},
+                "recent_logs": (recent_logs or "")[: self.max_section_chars],
+                "probes": self._collect_probes(domain, target),
+            }
+            encoded = json.dumps(payload, ensure_ascii=False, indent=2, default=str) + "\n"
+            encoded = encoded.encode("utf-8", errors="replace").decode("utf-8")
+            out_path = self.output_dir / safe_filename(incident_id)
             write_text_atomic(
                 out_path,
                 encoded,
@@ -160,7 +161,7 @@ class ForensicCollector:
             )
             self._enforce_retention()
             return out_path
-        except OSError as e:
+        except Exception as e:
             log.warning(
                 "Forensic snapshot write failed for incident %s (%s); continuing remediation",
                 incident_id,

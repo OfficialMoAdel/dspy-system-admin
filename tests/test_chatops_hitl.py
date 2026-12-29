@@ -921,3 +921,180 @@ class TestPhase3And4ChatOpsPollAndPublicHelpers:
         assert is_approvable_action("systemd", "service_reload") is False
         assert is_approvable_action("disk", "service_restart") is False
         assert is_approvable_action("systemd", "escalate") is False
+
+    def test_daemon_persist_and_poll_preserve_external_cli_resolution_and_monotonic_offset(self, tmp_path):
+        from sysadmin.services.resolution_service import resolve_incident_manually
+
+        audit_path = tmp_path / "audit.jsonl"
+        state_path = tmp_path / "state.json"
+        store = StateStore(state_path)
+        audit = AuditLogger(str(audit_path), mode="enforce")
+        exe = SecureExecutor(audit, dry_run=True, allowed_services=["nginx.service"], automated=True)
+
+        queued_updates: list[dict] = []
+
+        def fake_http_post(url: str, _payload: dict, _headers=None, _timeout=5.0):
+            if url.endswith("/getUpdates"):
+                batch = list(queued_updates)
+                queued_updates.clear()
+                return 200, {"ok": True, "result": batch}
+            return 200, {"ok": True, "result": {"message_id": 77}}
+
+        chatops = ChatOpsManager(
+            telegram_bot_token="tok",
+            telegram_chat_id="55501",
+            http_post=fake_http_post,
+        )
+        ticket = chatops.create_ticket(
+            incident_id="inc-sync-1",
+            domain="systemd",
+            target="nginx.service",
+            diagnosis={"issue_detected": True, "issue_type": "service_crash", "severity": "critical"},
+            proposed_action="service_restart",
+            reason="crashed",
+        )
+        ticket.record_telegram_message(77)
+
+        orch = MultiDomainOrchestrator(
+            plugins=[_StubServicePlugin("nginx.service", auto_allowed=True)],
+            executor=exe,
+            audit=audit,
+            diagnoser=MagicMock(),
+            state_store=store,
+            chatops=chatops,
+            cooldown=0.0,
+            post_reset_sleep=0.0,
+            dry_run=False,
+        )
+        # Seed a halted target in state so CLI resolution clears it too
+        orch._state_coordinator.get_tracker("systemd", "nginx.service").mark_escalated(100.0, reason="halted")
+        orch._state_coordinator.persist(100.0)
+
+        # External CLI resolves the ticket and advances offset on disk
+        res = resolve_incident_manually(
+            ref=ticket.token,
+            reason="Fixed nginx upstream",
+            actor="ops",
+            audit_path=audit_path,
+            state_path=state_path,
+            issue_type="service_config_error",
+        )
+        assert res.halt_cleared is True
+        disk_state = store.load()
+        disk_state["chatops"]["telegram_offset"] = 900
+        store.save(disk_state)
+
+        # Daemon persists unrelated state: must NOT revert CLI resolution or regress telegram_offset
+        orch._state_coordinator.persist(200.0)
+        after_persist = store.load()
+        assert after_persist["chatops"]["telegram_offset"] == 900
+        assert after_persist["chatops"]["tickets"][ticket.token]["status"] == "resolved"
+        assert after_persist["chatops"]["tickets"][ticket.token]["verified_issue_type"] == "service_config_error"
+        assert after_persist["chatops"]["tickets"][ticket.token]["telegram_message_id"] == 77
+        assert chatops.get_ticket(ticket.token).status == "resolved"
+
+        # A stale Telegram Approve click must now be rejected as already resolved
+        queued_updates.append(
+            {
+                "update_id": 901,
+                "callback_query": {
+                    "id": "cb-stale",
+                    "from": {"id": 9001},
+                    "message": {"message_id": 77, "chat": {"id": 55501}},
+                    "data": f"approve:{ticket.token}",
+                },
+            }
+        )
+        outcomes = orch.poll_chatops()
+        assert len(outcomes) == 1
+        assert outcomes[0].ok is False
+        assert "already resolved" in outcomes[0].message
+
+        # Even BEFORE any daemon persist(), poll_chatops() must sync external CLI resolution first
+        t2 = chatops.create_ticket(
+            incident_id="inc-sync-2",
+            domain="systemd",
+            target="nginx.service",
+            diagnosis={"issue_detected": True, "issue_type": "service_crash", "severity": "critical"},
+            proposed_action="service_restart",
+            reason="crashed again",
+        )
+        orch._state_coordinator.persist(300.0)
+        resolve_incident_manually(
+            ref=t2.token,
+            reason="Resolved before next poll",
+            actor="ops",
+            audit_path=audit_path,
+            state_path=state_path,
+        )
+        assert chatops.get_ticket(t2.token).status == "pending"  # Daemon has not persisted yet
+        queued_updates.append(
+            {
+                "update_id": 902,
+                "callback_query": {
+                    "id": "cb-stale-before-persist",
+                    "from": {"id": 9001},
+                    "message": {"message_id": 78, "chat": {"id": 55501}},
+                    "data": f"approve:{t2.token}",
+                },
+            }
+        )
+        outcomes2 = orch.poll_chatops()
+        assert len(outcomes2) == 1
+        assert outcomes2[0].ok is False
+        assert "already resolved" in outcomes2[0].message
+        assert chatops.get_ticket(t2.token).status == "resolved"
+
+    def test_resolve_incident_manually_preserves_concurrent_ticket_metadata_updates(self, tmp_path):
+        from sysadmin.services.resolution_service import resolve_incident_manually
+
+        audit_path = tmp_path / "audit.jsonl"
+        state_path = tmp_path / "state.json"
+        store = StateStore(state_path)
+        mgr = ChatOpsManager(telegram_bot_token="tok", telegram_chat_id="55501")
+        ticket = mgr.create_ticket(
+            incident_id="inc-meta-race",
+            domain="systemd",
+            target="nginx.service",
+            diagnosis={"issue_detected": True, "issue_type": "service_crash", "severity": "critical"},
+            proposed_action="service_restart",
+            reason="crashed",
+        )
+        store.save(
+            {
+                "active_plugins": ["systemd"],
+                "mode": "enforce",
+                "targets": {"systemd:nginx.service": {"halted": True, "halt_reason": "exhausted", "attempts": []}},
+                "chatops": mgr.to_state_dict(),
+            }
+        )
+
+        orig_log_hr = AuditLogger.log_human_resolution
+
+        def racing_update_same_ticket(self, *args, **kwargs):
+            orig_log_hr(self, *args, **kwargs)
+            s = store.load()
+            t_dict = s["chatops"]["tickets"][ticket.token]
+            t_dict["telegram_message_id"] = 4242
+            t_dict["slack_ts"] = "1700000000.000100"
+            t_dict["verified_severity"] = "critical"
+            store.save(s)
+
+        with patch.object(AuditLogger, "log_human_resolution", racing_update_same_ticket):
+            res = resolve_incident_manually(
+                ref=ticket.token,
+                reason="Repaired nginx config",
+                actor="ops",
+                audit_path=audit_path,
+                state_path=state_path,
+                issue_type="service_config_error",
+            )
+
+        assert res.halt_cleared is True
+        saved_ticket = store.load()["chatops"]["tickets"][ticket.token]
+        assert saved_ticket["status"] == "resolved"
+        assert saved_ticket["verified_issue_type"] == "service_config_error"
+        assert saved_ticket["verified_severity"] == "critical"
+        assert saved_ticket["telegram_message_id"] == 4242
+        assert saved_ticket["slack_ts"] == "1700000000.000100"
+

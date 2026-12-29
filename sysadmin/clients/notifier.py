@@ -55,7 +55,7 @@ class EscalationNotifier:
         if effective_dry_run:
             webhook_valid = bool(effective_webhook) and http.validate_http_url(effective_webhook)
             if effective_webhook and not webhook_valid:
-                log.warning("Ignoring invalid escalation webhook URL scheme: %s", effective_webhook)
+                log.warning("Ignoring invalid escalation webhook URL scheme: %s", http.redact_url(effective_webhook))
             log.warning("DRY RUN ESCALATION ALERT: %s - %s", title, message)
             return AlertResult(
                 notified=True,
@@ -66,7 +66,7 @@ class EscalationNotifier:
         webhook_notified = False
         if effective_webhook:
             if not http.validate_http_url(effective_webhook):
-                log.warning("Ignoring invalid escalation webhook URL scheme: %s", effective_webhook)
+                log.warning("Ignoring invalid escalation webhook URL scheme: %s", http.redact_url(effective_webhook))
             else:
                 post_fn = self._http_post or http.http_post_status
                 try:

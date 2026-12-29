@@ -9,10 +9,41 @@ from typing import Any
 
 def validate_http_url(url: str) -> bool:
     """Return True only for well-formed ``http://`` or ``https://`` URLs."""
-    if not isinstance(url, str) or not url.strip():
+    if not isinstance(url, str):
         return False
-    parsed = urllib.parse.urlparse(url.strip())
-    return parsed.scheme in ("http", "https") and bool(parsed.netloc)
+    stripped = url.strip()
+    if not stripped or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in stripped):
+        return False
+    try:
+        parsed = urllib.parse.urlparse(stripped)
+        _ = parsed.port
+    except ValueError:
+        return False
+    return parsed.scheme in ("http", "https") and bool(parsed.hostname)
+
+
+def redact_url(url: str) -> str:
+    """Return a log-safe URL summary stripping credentials, path tokens, query strings, and fragments."""
+    if not isinstance(url, str):
+        return "<unparseable>"
+    stripped = url.strip()
+    if not stripped:
+        return "<empty>"
+    try:
+        parsed = urllib.parse.urlparse(stripped)
+        scheme = parsed.scheme
+        host = parsed.hostname
+    except ValueError:
+        if "://" in stripped:
+            raw_scheme = stripped.split("://", 1)[0].strip()
+            if raw_scheme and all(c.isalnum() or c in "+-." for c in raw_scheme):
+                return f"{raw_scheme.lower()}://<redacted>"
+        return "<unparseable>"
+    if scheme and host:
+        return f"{scheme}://{host}/<redacted>"
+    if scheme:
+        return f"{scheme}://<redacted>"
+    return "<unparseable>"
 
 
 def http_post_status(
@@ -27,7 +58,7 @@ def http_post_status(
     ``urllib.error.URLError`` on non-2xx or transport errors.
     """
     if not validate_http_url(url):
-        raise ValueError(f"Invalid or unsupported HTTP(S) URL: {url!r}")
+        raise ValueError(f"Invalid or unsupported HTTP(S) URL: {redact_url(url)}")
     req_headers = {"Content-Type": "application/json"}
     if headers:
         req_headers.update(headers)
@@ -49,7 +80,7 @@ def http_json_post(
     ``urllib.error.URLError`` on non-2xx or transport errors.
     """
     if not validate_http_url(url):
-        raise ValueError(f"Invalid or unsupported HTTP(S) URL: {url!r}")
+        raise ValueError(f"Invalid or unsupported HTTP(S) URL: {redact_url(url)}")
     req_headers = {"Content-Type": "application/json"}
     if headers:
         req_headers.update(headers)
@@ -69,7 +100,7 @@ def http_json_post(
 def http_get_text(url: str, timeout: float = 3.0, max_bytes: int = 32768) -> tuple[int, str]:
     """GET ``url`` up to ``max_bytes`` and return ``(status, text)``, or ``(0, error)`` on failure."""
     if not validate_http_url(url):
-        return 0, f"invalid url: {url!r}"
+        return 0, f"invalid url: {redact_url(url)}"
     try:
         req = urllib.request.Request(url.strip(), method="GET")
         with urllib.request.urlopen(req, timeout=timeout) as resp:

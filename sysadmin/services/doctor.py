@@ -18,6 +18,7 @@ from ..config import AppConfig
 from ..shared.distro import detect_package_manager, get_pkg_clean_command, resolve_binary
 from ..shared.http import http_get_text
 from ..shared.units import normalize_unit_name
+from ..shared.validation import SAFE_SERVICE_RE
 
 CheckStatus = Literal["OK", "WARN", "FAIL"]
 
@@ -193,6 +194,17 @@ def _expected_sudoers_markers(
     return markers
 
 
+def _invalid_allowed_services(cfg: AppConfig) -> list[str]:
+    if "systemd" not in cfg.domains:
+        return []
+    invalid: list[str] = []
+    for svc in cfg.allowed_services:
+        unit = normalize_unit_name(svc)
+        if not unit or not SAFE_SERVICE_RE.match(unit):
+            invalid.append(unit or svc)
+    return invalid
+
+
 def _check_sudoers(
     cfg: AppConfig,
     service_user: str,
@@ -201,6 +213,17 @@ def _check_sudoers(
     run_cmd: Callable[[list[str], int], tuple[int, str, str]],
     which_fn: Callable[[str], str | None],
 ) -> CheckResult:
+    invalid_units = _invalid_allowed_services(cfg)
+    if invalid_units:
+        return CheckResult(
+            name="sudoers_rules",
+            status="FAIL",
+            detail=(
+                f"Unsupported or invalid systemd unit(s) in SYSADMIN_ALLOWED_SERVICES: "
+                f"{', '.join(invalid_units[:3])} (only .service units are allowed)."
+            ),
+            fix="Update SYSADMIN_ALLOWED_SERVICES to include only valid *.service units (remove non-.service entries such as .timer/.socket).",
+        )
     domains_csv = ",".join(cfg.domains)
     gen_fix = (
         f"sysadmin generate-sudoers --user {service_user} --domains {domains_csv} "

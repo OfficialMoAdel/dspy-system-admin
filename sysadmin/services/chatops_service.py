@@ -171,6 +171,66 @@ class ChatOpsService:
             "tickets": {tok: t.to_dict() for tok, t in self._tickets.items()},
         }
 
+    @staticmethod
+    def _merge_ticket_pair(mem_ticket: ChatOpsTicket, disk_ticket: ChatOpsTicket) -> ChatOpsTicket:
+        """Merge an in-memory ticket with a concurrently persisted disk copy without losing external resolutions."""
+        if (mem_ticket.status == "pending" and disk_ticket.status != "pending") or (
+            disk_ticket.status == "resolved" and mem_ticket.status in ("pending", "snoozed", "expired")
+        ):
+            winner, other = disk_ticket, mem_ticket
+        else:
+            winner, other = mem_ticket, disk_ticket
+
+        if winner.telegram_message_id is None and other.telegram_message_id is not None:
+            winner.telegram_message_id = other.telegram_message_id
+        if winner.slack_ts is None and other.slack_ts is not None:
+            winner.slack_ts = other.slack_ts
+        if winner.status == "resolved" and other.status == "resolved":
+            if winner.resolved_at is None and other.resolved_at is not None:
+                winner.resolved_at = other.resolved_at
+            if winner.verified_issue_type is None and other.verified_issue_type is not None:
+                winner.verified_issue_type = other.verified_issue_type
+            if winner.verified_severity is None and other.verified_severity is not None:
+                winner.verified_severity = other.verified_severity
+            if winner.verified_action is None and other.verified_action is not None:
+                winner.verified_action = other.verified_action
+        return winner
+
+    def merge_from_disk(self, data: dict[str, Any] | None) -> dict[str, Any]:
+        """Bidirectionally merge persisted ``chatops`` state into memory and return the merged state dict.
+
+        Preserves monotonic ``telegram_offset``, externally created tickets, and concurrent
+        ``sysadmin resolve`` transitions so daemon ``persist()`` never reverts CLI updates.
+        """
+        if isinstance(data, dict):
+            raw_offset = data.get("telegram_offset", 0)
+            if not isinstance(raw_offset, bool):
+                try:
+                    disk_offset = int(raw_offset or 0)
+                except (TypeError, ValueError):
+                    disk_offset = 0
+                if disk_offset > self.telegram_client.offset:
+                    self.telegram_client.offset = disk_offset
+
+            raw_tickets = data.get("tickets")
+            if isinstance(raw_tickets, dict):
+                for tok, entry in raw_tickets.items():
+                    if not isinstance(entry, dict):
+                        continue
+                    disk_ticket = ChatOpsTicket.from_dict(entry)
+                    if not disk_ticket.token and tok:
+                        disk_ticket.set_token(str(tok))
+                    key = disk_ticket.token
+                    if not key:
+                        continue
+                    mem_ticket = self._tickets.get(key)
+                    if mem_ticket is None:
+                        self._tickets[key] = disk_ticket
+                    else:
+                        self._tickets[key] = self._merge_ticket_pair(mem_ticket, disk_ticket)
+            self._prune_tickets()
+        return self.to_state_dict()
+
     def load_state_dict(self, data: dict[str, Any] | None) -> None:
         if not isinstance(data, dict):
             return

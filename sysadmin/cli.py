@@ -367,7 +367,7 @@ def cmd_generate_sudoers(args):
     from .shared.units import normalize_unit_name
 
     cfg = _load_app_config(args)
-    domains = cfg.domains if getattr(args, "domains", None) is not None else ["systemd", "disk"]
+    domains = cfg.domains
     if not domains:
         log.error("At least one domain must be specified. Valid: %s", VALID_DOMAINS)
         sys.exit(2)
@@ -708,7 +708,11 @@ def main():
     p.add_argument("--interface", default=None, help="Allowed WiFi interface")
     p.add_argument("--wifi-driver", default=None, help="WiFi kernel driver name (default: mt7925e)")
     p.add_argument("--allowed-services", default=None, help="Comma-separated systemd services whitelist")
-    p.add_argument("--domains", default="systemd,disk", help="Comma-separated domains to include (default: systemd,disk)")
+    p.add_argument(
+        "--domains",
+        default=None,
+        help="Comma-separated domains to include (default: SYSADMIN_DOMAINS or systemd,disk)",
+    )
     p.add_argument(
         "--pkg-manager",
         choices=list(PACKAGE_MANAGERS.keys()),
