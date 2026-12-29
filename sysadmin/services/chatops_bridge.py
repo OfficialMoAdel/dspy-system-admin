@@ -195,6 +195,7 @@ class ChatOpsActionBridge:
                 message="ChatOps manager is not configured.",
             )
 
+        self._state_coordinator.sync_external_chatops()
         outcome = self._chatops.apply_operator_action(
             op,
             on_approve=lambda ticket: self._approve_ticket(ticket, actor=op.actor),

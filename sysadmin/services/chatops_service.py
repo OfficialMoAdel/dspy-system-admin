@@ -20,6 +20,7 @@ from ..clients.chatops.models import (
 from ..clients.chatops.slack_client import SlackClient
 from ..clients.chatops.telegram_client import TelegramClient
 from ..config.constants import DEFAULT_CHATOPS_SNOOZE_SEC, DEFAULT_CHATOPS_TICKET_TTL
+from ..shared.audit_io import parse_non_negative_int
 from .signatures import AllowedActionName, IssueType, SeverityLevel
 
 if TYPE_CHECKING:
@@ -175,7 +176,8 @@ class ChatOpsService:
     def _merge_ticket_pair(mem_ticket: ChatOpsTicket, disk_ticket: ChatOpsTicket) -> ChatOpsTicket:
         """Merge an in-memory ticket with a concurrently persisted disk copy without losing external resolutions."""
         if (mem_ticket.status == "pending" and disk_ticket.status != "pending") or (
-            disk_ticket.status == "resolved" and mem_ticket.status in ("pending", "snoozed", "expired")
+            disk_ticket.status == "resolved"
+            and mem_ticket.status in ("pending", "snoozed", "expired", "approved")
         ):
             winner, other = disk_ticket, mem_ticket
         else:
@@ -185,7 +187,7 @@ class ChatOpsService:
             winner.telegram_message_id = other.telegram_message_id
         if winner.slack_ts is None and other.slack_ts is not None:
             winner.slack_ts = other.slack_ts
-        if winner.status == "resolved" and other.status == "resolved":
+        if winner.status == "resolved" and other.status in ("resolved", "approved"):
             if winner.resolved_at is None and other.resolved_at is not None:
                 winner.resolved_at = other.resolved_at
             if winner.verified_issue_type is None and other.verified_issue_type is not None:
@@ -203,14 +205,9 @@ class ChatOpsService:
         ``sysadmin resolve`` transitions so daemon ``persist()`` never reverts CLI updates.
         """
         if isinstance(data, dict):
-            raw_offset = data.get("telegram_offset", 0)
-            if not isinstance(raw_offset, bool):
-                try:
-                    disk_offset = int(raw_offset or 0)
-                except (TypeError, ValueError):
-                    disk_offset = 0
-                if disk_offset > self.telegram_client.offset:
-                    self.telegram_client.offset = disk_offset
+            disk_offset = parse_non_negative_int(data.get("telegram_offset"), 0)
+            if disk_offset > self.telegram_client.offset:
+                self.telegram_client.offset = disk_offset
 
             raw_tickets = data.get("tickets")
             if isinstance(raw_tickets, dict):
@@ -234,10 +231,7 @@ class ChatOpsService:
     def load_state_dict(self, data: dict[str, Any] | None) -> None:
         if not isinstance(data, dict):
             return
-        try:
-            self.telegram_client.offset = int(data.get("telegram_offset", 0) or 0)
-        except (TypeError, ValueError):
-            self.telegram_client.offset = 0
+        self.telegram_client.offset = parse_non_negative_int(data.get("telegram_offset"), 0)
         raw_tickets = data.get("tickets")
         if isinstance(raw_tickets, dict):
             for tok, entry in raw_tickets.items():

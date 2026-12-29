@@ -623,6 +623,59 @@ class TestDoctorPreflight:
         assert "SYSADMIN_ALLOWED_SERVICES" in by_name["sudoers_rules"].fix
         assert "sysadmin generate-sudoers" not in by_name["sudoers_rules"].fix
 
+    def test_doctor_invalid_units_and_missing_rules_report_counts_and_skip_blanks(self):
+        invalid_cfg = AppConfig(
+            domains=["systemd"],
+            allowed_services=["nginx", "backup.timer", "nginx service", "foo;bar.service", "web*.service", "app.socket"],
+        )
+        res_invalid = run_doctor(
+            invalid_cfg,
+            service_user="sysadmin-agent",
+            run_cmd=MagicMock(return_value=(0, "", "")),
+            which_fn=lambda name: f"/usr/bin/{name}",
+            http_get=lambda _u, _t: (200, json.dumps({"models": [{"name": "qwen3:1.7b"}]})),
+            get_groups_fn=lambda _u: {"systemd-journal"},
+            platform_name="Linux",
+        )
+        sudo_invalid = {r.name: r for r in res_invalid}["sudoers_rules"]
+        assert sudo_invalid.status == "FAIL"
+        assert "(+2 more)" in sudo_invalid.detail
+        assert "without spaces, wildcards, or metacharacters" in sudo_invalid.detail
+        assert "spaces, wildcards, or invalid characters" in sudo_invalid.fix
+
+        # Blank/whitespace entries are skipped identically to generate_sudoers()
+        blank_cfg = AppConfig(domains=["systemd"], allowed_services=["nginx", "", "   "])
+        res_blank = run_doctor(
+            blank_cfg,
+            service_user="sysadmin-agent",
+            run_cmd=MagicMock(return_value=(0, "/usr/bin/systemctl restart nginx.service\n", "")),
+            which_fn=lambda name: f"/usr/bin/{name}",
+            http_get=lambda _u, _t: (200, json.dumps({"models": [{"name": "qwen3:1.7b"}]})),
+            get_groups_fn=lambda _u: {"systemd-journal"},
+            platform_name="Linux",
+        )
+        sudo_blank = {r.name: r for r in res_blank}["sudoers_rules"]
+        assert sudo_blank.status == "OK"
+
+        # 5 missing sudoers rules report (+2 more)
+        missing_cfg = AppConfig(
+            domains=["systemd"],
+            allowed_services=["svc1", "svc2", "svc3", "svc4", "svc5"],
+        )
+        res_missing = run_doctor(
+            missing_cfg,
+            service_user="sysadmin-agent",
+            run_cmd=MagicMock(return_value=(0, "", "")),
+            which_fn=lambda name: f"/usr/bin/{name}",
+            http_get=lambda _u, _t: (200, json.dumps({"models": [{"name": "qwen3:1.7b"}]})),
+            get_groups_fn=lambda _u: {"systemd-journal"},
+            platform_name="Linux",
+        )
+        sudo_missing = {r.name: r for r in res_missing}["sudoers_rules"]
+        assert sudo_missing.status == "FAIL"
+        assert "Missing 5 expected NOPASSWD sudo rule(s):" in sudo_missing.detail
+        assert "(+2 more)" in sudo_missing.detail
+
     def test_cli_generate_sudoers_respects_env_domains_and_cli_override(self, tmp_path, monkeypatch, capsys):
         env_file = tmp_path / "sysadmin.env"
         env_file.write_text(

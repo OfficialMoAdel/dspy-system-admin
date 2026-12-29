@@ -4,14 +4,14 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
-import os
 import threading
 from collections.abc import Callable, Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, TypeVar
 
-from ..shared.atomic_io import write_text_atomic
+from ..shared.atomic_io import exclusive_file_lock, write_text_atomic
+from ..shared.audit_io import parse_non_negative_int
 
 try:
     import fcntl
@@ -75,45 +75,28 @@ class StateStore:
     def _lock_path(self) -> Path:
         return self.path.parent / f".{self.path.name}.lock"
 
+    def _warn_lock_unavailable(self, exc: OSError) -> None:
+        if not self._lock_warned:
+            self._lock_warned = True
+            log.warning(
+                "StateStore file lock unavailable for %s (%s); continuing with in-process thread lock only",
+                self.path,
+                exc,
+            )
+        else:
+            log.debug("StateStore file lock unavailable for %s (%s); continuing with thread lock", self.path, exc)
+
     @contextlib.contextmanager
     def _exclusive_lock(self, *, create_parent: bool = True) -> Iterator[None]:
         """Acquire in-process threading lock and, on POSIX, a cross-process ``fcntl.flock`` lock."""
-        with self._lock:
-            if fcntl is None or (not create_parent and not self.path.parent.is_dir()):
-                yield
-                return
-            lock_fd: int | None = None
-            try:
-                if create_parent:
-                    self.path.parent.mkdir(parents=True, exist_ok=True)
-                lock_fd = os.open(
-                    str(self._lock_path),
-                    os.O_CREAT | os.O_RDWR,
-                    0o600,
-                )
-                fcntl.flock(lock_fd, fcntl.LOCK_EX)
-            except OSError as e:
-                if not self._lock_warned:
-                    self._lock_warned = True
-                    log.warning(
-                        "StateStore file lock unavailable for %s (%s); continuing with in-process thread lock only",
-                        self.path,
-                        e,
-                    )
-                else:
-                    log.debug("StateStore file lock unavailable for %s (%s); continuing with thread lock", self.path, e)
-                if lock_fd is not None:
-                    with contextlib.suppress(OSError):
-                        os.close(lock_fd)
-                    lock_fd = None
-            try:
-                yield
-            finally:
-                if lock_fd is not None:
-                    with contextlib.suppress(OSError):
-                        fcntl.flock(lock_fd, fcntl.LOCK_UN)
-                    with contextlib.suppress(OSError):
-                        os.close(lock_fd)
+        with exclusive_file_lock(
+            self.path,
+            thread_lock=self._lock,
+            create_parent=create_parent,
+            on_lock_unavailable=self._warn_lock_unavailable,
+            fcntl_module=fcntl,
+        ):
+            yield
 
     def _load_unlocked(self) -> dict[str, Any]:
         if not self.path.is_file():
@@ -128,10 +111,10 @@ class StateStore:
             return _default_state()
 
         state = _default_state()
-        try:
-            state["version"] = int(data.get("version", STATE_SCHEMA_VERSION))
-        except (TypeError, ValueError):
-            state["version"] = STATE_SCHEMA_VERSION
+        state["version"] = parse_non_negative_int(
+            data.get("version", STATE_SCHEMA_VERSION),
+            STATE_SCHEMA_VERSION,
+        )
         state["updated_at"] = data.get("updated_at")
         plugins = data.get("active_plugins")
         if isinstance(plugins, list):

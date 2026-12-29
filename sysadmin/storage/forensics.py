@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from ..shared.atomic_io import safe_filename, write_text_atomic
+from ..shared.atomic_io import safe_filename, sanitize_utf8, write_text_atomic
 
 log = logging.getLogger(__name__)
 
@@ -150,7 +150,7 @@ class ForensicCollector:
                 "probes": self._collect_probes(domain, target),
             }
             encoded = json.dumps(payload, ensure_ascii=False, indent=2, default=str) + "\n"
-            encoded = encoded.encode("utf-8", errors="replace").decode("utf-8")
+            encoded = sanitize_utf8(encoded)
             out_path = self.output_dir / safe_filename(incident_id)
             write_text_atomic(
                 out_path,

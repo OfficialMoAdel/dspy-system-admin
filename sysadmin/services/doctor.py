@@ -17,8 +17,7 @@ from typing import Any, Literal
 from ..config import AppConfig
 from ..shared.distro import detect_package_manager, get_pkg_clean_command, resolve_binary
 from ..shared.http import http_get_text
-from ..shared.units import normalize_unit_name
-from ..shared.validation import SAFE_SERVICE_RE
+from ..shared.units import normalize_unit_name, partition_service_units
 
 CheckStatus = Literal["OK", "WARN", "FAIL"]
 
@@ -182,7 +181,8 @@ def _expected_sudoers_markers(
         systemctl_bin = resolve_binary("systemctl", "/usr/bin/systemctl", which_fn=which_fn)
         for svc in cfg.allowed_services:
             clean = normalize_unit_name(svc)
-            markers.append(f"{systemctl_bin} restart {clean}")
+            if clean:
+                markers.append(f"{systemctl_bin} restart {clean}")
     if "disk" in cfg.domains:
         journalctl_bin = resolve_binary("journalctl", "/usr/bin/journalctl", which_fn=which_fn)
         markers.append(f"{journalctl_bin} --vacuum-size=500M")
@@ -197,12 +197,8 @@ def _expected_sudoers_markers(
 def _invalid_allowed_services(cfg: AppConfig) -> list[str]:
     if "systemd" not in cfg.domains:
         return []
-    invalid: list[str] = []
-    for svc in cfg.allowed_services:
-        unit = normalize_unit_name(svc)
-        if not unit or not SAFE_SERVICE_RE.match(unit):
-            invalid.append(unit or svc)
-    return invalid
+    _valid, invalid_pairs = partition_service_units(cfg.allowed_services)
+    return [unit or raw for raw, unit in invalid_pairs]
 
 
 def _check_sudoers(
@@ -215,14 +211,19 @@ def _check_sudoers(
 ) -> CheckResult:
     invalid_units = _invalid_allowed_services(cfg)
     if invalid_units:
+        extra = f" (+{len(invalid_units) - 3} more)" if len(invalid_units) > 3 else ""
         return CheckResult(
             name="sudoers_rules",
             status="FAIL",
             detail=(
                 f"Unsupported or invalid systemd unit(s) in SYSADMIN_ALLOWED_SERVICES: "
-                f"{', '.join(invalid_units[:3])} (only .service units are allowed)."
+                f"{', '.join(invalid_units[:3])}{extra} "
+                "(only valid *.service units without spaces, wildcards, or metacharacters are allowed)."
             ),
-            fix="Update SYSADMIN_ALLOWED_SERVICES to include only valid *.service units (remove non-.service entries such as .timer/.socket).",
+            fix=(
+                "Update SYSADMIN_ALLOWED_SERVICES to include only valid *.service units "
+                "(remove non-.service entries such as .timer/.socket and fix any spaces, wildcards, or invalid characters)."
+            ),
         )
     domains_csv = ",".join(cfg.domains)
     gen_fix = (
@@ -248,10 +249,11 @@ def _check_sudoers(
     expected = _expected_sudoers_markers(cfg, which_fn=which_fn)
     missing = [m for m in expected if m not in out]
     if missing:
+        extra = f" (+{len(missing) - 3} more)" if len(missing) > 3 else ""
         return CheckResult(
             name="sudoers_rules",
             status="FAIL",
-            detail=f"Missing {len(missing)} expected NOPASSWD sudo rule(s): {', '.join(missing[:3])}",
+            detail=f"Missing {len(missing)} expected NOPASSWD sudo rule(s): {', '.join(missing[:3])}{extra}",
             fix=gen_fix,
         )
     return CheckResult(

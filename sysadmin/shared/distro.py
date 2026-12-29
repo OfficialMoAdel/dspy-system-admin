@@ -7,11 +7,10 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
-from .units import normalize_unit_name
+from .units import partition_service_units
 from .validation import (
     SAFE_DRIVER_RE,
     SAFE_IFACE_RE,
-    SAFE_SERVICE_RE,
     SAFE_USER_RE,
 )
 
@@ -214,17 +213,15 @@ def generate_sudoers(
                 f"Invalid WiFi kernel driver '{wifi_driver}': must match ^[A-Za-z0-9_-]{{1,64}}$."
             )
 
-    raw_services = [s.strip() for s in (allowed_services or []) if s and s.strip()]
     validated_services: list[str] = []
     if "systemd" in domain_set:
-        for svc in raw_services:
-            unit = normalize_unit_name(svc)
-            if not SAFE_SERVICE_RE.match(unit):
-                raise ValueError(
-                    f"Invalid systemd service '{svc}' (normalized '{unit}'): only .service units are allowed and "
-                    "wildcards, spaces, and shell/sudoers metacharacters are forbidden."
-                )
-            validated_services.append(unit)
+        validated_services, invalid_services = partition_service_units(allowed_services)
+        if invalid_services:
+            svc, unit = invalid_services[0]
+            raise ValueError(
+                f"Invalid systemd service '{svc}' (normalized '{unit}'): only .service units are allowed and "
+                "wildcards, spaces, and shell/sudoers metacharacters are forbidden."
+            )
 
     pm = detect_package_manager(override=pkg_manager, which_fn=which_fn)
 

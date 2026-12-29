@@ -83,7 +83,7 @@ class EscalationNotifier:
                     )
                     webhook_notified = 200 <= status < 300
                 except Exception as e:
-                    log.warning("Escalation webhook failed: %s", e)
+                    log.warning("Escalation webhook failed: %s", http.redact_exception(e, effective_webhook))
 
         desktop_notified = False
         runner = self._run_cmd or subprocess.run

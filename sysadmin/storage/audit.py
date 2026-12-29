@@ -7,9 +7,12 @@ import logging
 import os
 import socket
 import threading
+import weakref
 from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
+
+from ..shared.atomic_io import exclusive_file_lock, is_posix, sanitize_utf8_with_bytes
 
 log = logging.getLogger(__name__)
 
@@ -20,11 +23,39 @@ MAX_STDERR_LEN = 500
 MAX_LOG_SNIPPET_LEN = 1200
 
 
-def _is_posix() -> bool:
-    return os.name != "nt"
+class _PathLock:
+    """Weak-referenceable wrapper around ``threading.Lock`` for per-path registries."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+
+
+_PATH_LOCKS_GUARD = threading.Lock()
+_PATH_LOCKS: weakref.WeakValueDictionary[Path, _PathLock] = weakref.WeakValueDictionary()
+
+
+def _acquire_path_lock(path: Path) -> _PathLock:
+    """Return a shared ``_PathLock`` keyed by resolved path without leaking unused entries."""
+    key = path.resolve(strict=False)
+    with _PATH_LOCKS_GUARD:
+        entry = _PATH_LOCKS.get(key)
+        if entry is None:
+            entry = _PathLock()
+            _PATH_LOCKS[key] = entry
+        return entry
 
 
 class AuditLogger:
+    """Append-only JSONL audit logger with bounded rotation and ENOSPC resilience.
+
+    In-process serialization uses a weak-referenced lock registry keyed by resolved
+    audit file path so separate ``AuditLogger`` instances targeting the same file do
+    not race on rotation. Cross-process rotation and append safety on POSIX uses a
+    sidecar ``fcntl.flock`` lock (degrading to the in-process per-path thread lock
+    on Windows or lock-hostile filesystems, where rotation cannot be serialized
+    across processes).
+    """
+
     def __init__(
         self,
         path: str = DEFAULT_PATH,
@@ -41,11 +72,28 @@ class AuditLogger:
         self.host = host or socket.gethostname()
         self.max_bytes = max(0, int(max_bytes))
         self.backup_count = max(0, int(backup_count))
-        self._lock = threading.Lock()
+        self._path_lock = _acquire_path_lock(self.path)
+        self._lock = self._path_lock.lock
+        self._lock_warned = False
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
         except OSError as e:
             log.warning("Unable to create audit directory %s: %s", self.path.parent, e)
+
+    def _warn_lock_unavailable(self, exc: OSError) -> None:
+        if not self._lock_warned:
+            self._lock_warned = True
+            log.warning(
+                "AuditLogger file lock unavailable for %s (%s); continuing with in-process thread lock only",
+                self.path,
+                exc,
+            )
+        else:
+            log.debug(
+                "AuditLogger file lock unavailable for %s (%s); continuing with thread lock",
+                self.path,
+                exc,
+            )
 
     def _rotate_if_needed(self, incoming_bytes: int) -> None:
         if self.max_bytes <= 0 or not self.path.exists():
@@ -72,12 +120,12 @@ class AuditLogger:
         first_backup = Path(f"{self.path}.1")
         with contextlib.suppress(OSError):
             self.path.replace(first_backup)
-            if os.name != "nt":
+            if is_posix():
                 with contextlib.suppress(OSError):
                     os.chmod(first_backup, 0o600)
 
     def _write(self, record: dict, *, incident_id: str | None = None) -> bool:
-        """Append a JSONL record thread-safely without mutating `record` or crashing on I/O/encoding errors."""
+        """Append a JSONL record under per-path thread + POSIX ``flock`` without mutating `record`."""
         payload = dict(record)
         payload["ts"] = datetime.now(timezone.utc).isoformat()
         payload.setdefault("host", self.host)
@@ -87,12 +135,16 @@ class AuditLogger:
             payload["incident_id"] = incident_id
         try:
             raw_line = json.dumps(payload, ensure_ascii=False, default=str) + "\n"
-            line_bytes = raw_line.encode("utf-8", errors="replace")
-            line = line_bytes.decode("utf-8")
-            with self._lock:
+            line, line_bytes = sanitize_utf8_with_bytes(raw_line)
+            with exclusive_file_lock(
+                self.path,
+                thread_lock=self._lock,
+                create_parent=True,
+                on_lock_unavailable=self._warn_lock_unavailable,
+            ):
                 self.path.parent.mkdir(parents=True, exist_ok=True)
                 self._rotate_if_needed(len(line_bytes))
-                if _is_posix():
+                if is_posix():
                     fd = os.open(
                         str(self.path),
                         os.O_WRONLY | os.O_CREAT | os.O_APPEND,

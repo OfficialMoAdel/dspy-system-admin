@@ -2,9 +2,23 @@
 from __future__ import annotations
 
 import json
+import re
 import urllib.parse
 import urllib.request
+from collections.abc import Iterable
 from typing import Any
+
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_WS_CTRL_RE = re.compile(r"[\t\r\n]+")
+_EMBEDDED_URL_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s'\"<>]+")
+_TG_BOT_PATH_RE = re.compile(r"/bot[A-Za-z0-9:_-]+/")
+_SLACK_HOOK_PATH_RE = re.compile(r"/services/[A-Za-z0-9/_-]+")
+_MAX_REDACTED_EXC_LEN = 300
+
+
+def _sanitize_log_text(text: str) -> str:
+    """Normalize line/tab whitespace and replace C0, DEL, and C1 control characters."""
+    return _CTRL_RE.sub("?", _WS_CTRL_RE.sub(" ", text))
 
 
 def validate_http_url(url: str) -> bool:
@@ -36,14 +50,51 @@ def redact_url(url: str) -> str:
     except ValueError:
         if "://" in stripped:
             raw_scheme = stripped.split("://", 1)[0].strip()
-            if raw_scheme and all(c.isalnum() or c in "+-." for c in raw_scheme):
+            if raw_scheme and all((c.isascii() and c.isalnum()) or c in "+-." for c in raw_scheme):
                 return f"{raw_scheme.lower()}://<redacted>"
         return "<unparseable>"
     if scheme and host:
-        return f"{scheme}://{host}/<redacted>"
+        return f"{_sanitize_log_text(scheme)}://{_sanitize_log_text(host)}/<redacted>"
     if scheme:
-        return f"{scheme}://<redacted>"
+        return f"{_sanitize_log_text(scheme)}://<redacted>"
     return "<unparseable>"
+
+
+def redact_exception(
+    exc: BaseException,
+    url: str = "",
+    *,
+    secrets: Iterable[str] = (),
+) -> str:
+    """Return a log-safe exception summary preserving class/HTTP status without leaking URLs or tokens."""
+    url_stripped = url.strip() if isinstance(url, str) else ""
+    safe_target = redact_url(url_stripped) if url_stripped else ""
+
+    def _replace_embedded_url(match: re.Match[str]) -> str:
+        raw = match.group(0)
+        trimmed = raw.rstrip(".,;:)]}'\"")
+        trailing = raw[len(trimmed) :]
+        return f"{redact_url(trimmed)}{trailing}"
+
+    msg = _EMBEDDED_URL_RE.sub(_replace_embedded_url, str(exc) or "")
+    if url_stripped:
+        msg = msg.replace(url_stripped, safe_target)
+    msg = _TG_BOT_PATH_RE.sub("/bot<redacted>/", msg)
+    msg = _SLACK_HOOK_PATH_RE.sub("/services/<redacted>", msg)
+    for sec in secrets:
+        if isinstance(sec, str):
+            sec_clean = sec.strip()
+            if len(sec_clean) >= 8:
+                msg = msg.replace(sec_clean, "<redacted>")
+    safe_msg = _sanitize_log_text(msg).strip()[:_MAX_REDACTED_EXC_LEN]
+
+    header = type(exc).__name__
+    code = getattr(exc, "code", None)
+    if isinstance(code, int) and not isinstance(code, bool):
+        header = f"{header} HTTP {code}"
+    if safe_target:
+        header = f"{header} ({safe_target})"
+    return f"{header}: {safe_msg}" if safe_msg else header
 
 
 def http_post_status(
@@ -107,4 +158,4 @@ def http_get_text(url: str, timeout: float = 3.0, max_bytes: int = 32768) -> tup
             body = resp.read(max_bytes).decode("utf-8", errors="replace")
             return int(resp.status), body
     except Exception as e:
-        return 0, str(e)
+        return 0, redact_exception(e, url)

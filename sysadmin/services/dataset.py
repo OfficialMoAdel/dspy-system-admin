@@ -46,6 +46,25 @@ _WIFI_HEALTHY_LOGS: tuple[str, ...] = (
     "[NetworkManager]\nNetworkManager: <info> device ({iface}): connectivity state is FULL",
     "[NetworkManager]\nNetworkManager: <info> dhcp4 ({iface}): state changed bound, lease valid",
 )
+_WIFI_LOG_FAMILIES: dict[str, tuple[str, ...]] = {
+    "_WIFI_RX_DEGRADED_LOGS": _WIFI_RX_DEGRADED_LOGS,
+    "_WIFI_AUTH_DHCP_LOGS": _WIFI_AUTH_DHCP_LOGS,
+    "_WIFI_FW_HANG_LOGS": _WIFI_FW_HANG_LOGS,
+    "_WIFI_INTERFACE_DOWN_CLEAN_LOGS": _WIFI_INTERFACE_DOWN_CLEAN_LOGS,
+    "_WIFI_HEALTHY_LOGS": _WIFI_HEALTHY_LOGS,
+}
+
+
+def _validate_wifi_log_families(families: dict[str, tuple[str, ...]]) -> int:
+    """Validate that all WiFi log template families are non-empty and equal-length."""
+    lengths = {name: len(entries) for name, entries in families.items()}
+    unique_lengths = set(lengths.values())
+    if len(unique_lengths) != 1 or 0 in unique_lengths:
+        raise ValueError(f"WiFi log template families must be non-empty and equal-length; got {lengths}")
+    return next(iter(unique_lengths))
+
+
+_NUM_WIFI_LOG_VARIANTS = _validate_wifi_log_families(_WIFI_LOG_FAMILIES)
 
 
 def _make_record(
@@ -143,10 +162,11 @@ def generate_examples(
     (0 = train, 1 = val, 2 = test) so held-out splits test generalization beyond
     verbatim log string memorization.
     """
-    num_variants = len(_WIFI_RX_DEGRADED_LOGS)
+    num_variants = _NUM_WIFI_LOG_VARIANTS
     if isinstance(variant, bool) or not isinstance(variant, int) or not (0 <= variant < num_variants):
+        split_hint = " (0=train, 1=val, 2=test)" if num_variants == 3 else ""
         raise ValueError(
-            f"variant must be an integer in 0..{num_variants - 1} (0=train, 1=val, 2=test); got {variant!r}"
+            f"variant must be an integer in 0..{num_variants - 1}{split_hint}; got {variant!r}"
         )
     rng = random.Random(seed)
     examples: list[dict[str, Any]] = []

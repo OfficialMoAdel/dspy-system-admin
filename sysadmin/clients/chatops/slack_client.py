@@ -11,7 +11,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
-from ...shared.http import http_json_post, validate_http_url
+from ...shared.http import http_json_post, redact_exception, validate_http_url
 from .models import (
     SLACK_SIGNATURE_TOLERANCE_SEC,
     ChatOpsTicket,
@@ -218,11 +218,13 @@ class SlackClient:
         """Send an interactive Block Kit alert for ``ticket`` and record its Slack ``ts`` when using Web API."""
         if not self.enabled:
             return False
+        target_url = ""
         try:
             if self.bot_token and self.channel:
+                target_url = "https://slack.com/api/chat.postMessage"
                 slack_payload = build_slack_alert_payload(ticket, channel=self.channel)
                 status, body = self._http_post(
-                    "https://slack.com/api/chat.postMessage",
+                    target_url,
                     slack_payload,
                     {"Authorization": f"Bearer {self.bot_token}"},
                     5.0,
@@ -232,9 +234,16 @@ class SlackClient:
                     ticket.record_slack_ts(str(body["ts"]))
                 return slack_ok
             if validate_http_url(self.webhook_url):
+                target_url = self.webhook_url
                 slack_payload = build_slack_alert_payload(ticket)
-                status, _body = self._http_post(self.webhook_url, slack_payload, None, 5.0)
+                status, _body = self._http_post(target_url, slack_payload, None, 5.0)
                 return 200 <= status < 300
         except Exception as e:
-            log.warning("Slack ChatOps alert failed for %s:%s: %s", ticket.domain, ticket.target, e)
+            secrets = (self.bot_token,) if self.bot_token else ()
+            log.warning(
+                "Slack ChatOps alert failed for %s:%s: %s",
+                ticket.domain,
+                ticket.target,
+                redact_exception(e, target_url, secrets=secrets),
+            )
         return False

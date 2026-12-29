@@ -7,7 +7,7 @@ import socket
 from collections.abc import Callable, Iterable
 from typing import Any
 
-from ...shared.http import http_json_post
+from ...shared.http import http_json_post, redact_exception
 from .models import ChatOpsTicket, OperatorAction, is_approvable_action, is_valid_token
 
 log = logging.getLogger(__name__)
@@ -121,43 +121,57 @@ class TelegramClient:
         """Send an interactive escalation alert for ``ticket`` and record its Telegram message_id."""
         if not self.enabled:
             return False
+        url = self._url("sendMessage")
         try:
             tg_payload = build_telegram_alert_payload(ticket, self.chat_id)
-            status, body = self._http_post(self._url("sendMessage"), tg_payload, None, 5.0)
+            status, body = self._http_post(url, tg_payload, None, 5.0)
             tg_ok = 200 <= status < 300 and bool(body.get("ok", True))
             res = body.get("result")
             if tg_ok and isinstance(res, dict) and res.get("message_id") is not None:
                 ticket.record_telegram_message(int(res["message_id"]))
             return tg_ok
         except Exception as e:
-            log.warning("Telegram ChatOps alert failed for %s:%s: %s", ticket.domain, ticket.target, e)
+            log.warning(
+                "Telegram ChatOps alert failed for %s:%s: %s",
+                ticket.domain,
+                ticket.target,
+                redact_exception(e, url, secrets=(self.bot_token,)),
+            )
             return False
 
     def answer_callback(self, callback_query_id: str | None, text: str) -> None:
         if not callback_query_id or not self.enabled or self.dry_run or self.shadow:
             return
+        url = self._url("answerCallbackQuery")
         try:
             self._http_post(
-                self._url("answerCallbackQuery"),
+                url,
                 {"callback_query_id": callback_query_id, "text": text[:190]},
                 None,
                 5.0,
             )
         except Exception as e:
-            log.debug("Telegram answerCallbackQuery failed: %s", e)
+            log.debug(
+                "Telegram answerCallbackQuery failed: %s",
+                redact_exception(e, url, secrets=(self.bot_token,)),
+            )
 
     def send_reply(self, text: str) -> None:
         if not self.enabled or self.dry_run or self.shadow:
             return
+        url = self._url("sendMessage")
         try:
             self._http_post(
-                self._url("sendMessage"),
+                url,
                 {"chat_id": self.chat_id, "text": text[:3900]},
                 None,
                 5.0,
             )
         except Exception as e:
-            log.debug("Telegram confirmation message failed: %s", e)
+            log.debug(
+                "Telegram confirmation message failed: %s",
+                redact_exception(e, url, secrets=(self.bot_token,)),
+            )
 
     def poll_updates(
         self,
@@ -173,10 +187,14 @@ class TelegramClient:
             "timeout": 0,
             "allowed_updates": ["callback_query", "message"],
         }
+        url = self._url("getUpdates")
         try:
-            status, body = self._http_post(self._url("getUpdates"), payload, None, 5.0)
+            status, body = self._http_post(url, payload, None, 5.0)
         except Exception as e:
-            log.debug("Telegram getUpdates poll failed: %s", e)
+            log.debug(
+                "Telegram getUpdates poll failed: %s",
+                redact_exception(e, url, secrets=(self.bot_token,)),
+            )
             return []
 
         if not (200 <= status < 300) or not body.get("ok"):

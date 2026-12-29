@@ -641,6 +641,57 @@ class TestPhase2ChatOpsAndResolutionResilience:
         assert client.poll_updates() == []
         assert called is False
 
+    def test_telegram_and_slack_clients_redact_exception_secrets_and_controls(self, caplog):
+        import logging
+
+        from sysadmin.clients.chatops.models import ChatOpsTicket
+        from sysadmin.clients.chatops.slack_client import SlackClient
+        from sysadmin.clients.chatops.telegram_client import TelegramClient
+
+        tg_token = "123456789:TG_SUPER_SECRET_TOKEN"
+        slack_token = "xoxb-SLACK_SUPER_SECRET_TOKEN"
+        slack_hook = "https://hooks.slack.com/services/T99/B88/HOOK_SECRET_VALUE"
+
+        def raising_tg_post(url, _payload, _headers=None, _timeout=5.0):
+            raise RuntimeError(f"boom calling {url} token={tg_token}\x1b[31m")
+
+        def raising_slack_api_post(url, _payload, _headers=None, _timeout=5.0):
+            raise RuntimeError(f"boom calling {url} bearer={slack_token}\x1b[31m")
+
+        def raising_slack_hook_post(url, _payload, _headers=None, _timeout=5.0):
+            raise RuntimeError(f"boom calling {url}?retry=1\x1b[31m")
+
+        ticket = ChatOpsTicket(
+            token="tok_redact_1",
+            incident_id="inc-redact-1",
+            domain="systemd",
+            target="nginx.service",
+            diagnosis={"issue_detected": True, "issue_type": "service_crash", "severity": "critical"},
+            proposed_action="service_restart",
+            reason="crashed",
+        )
+
+        tg = TelegramClient(bot_token=tg_token, chat_id="55501", http_post=raising_tg_post)
+        slack_api = SlackClient(bot_token=slack_token, channel="C123", http_post=raising_slack_api_post)
+        slack_webhook = SlackClient(webhook_url=slack_hook, http_post=raising_slack_hook_post)
+
+        with caplog.at_level(logging.DEBUG):
+            assert tg.send_alert(ticket) is False
+            tg.answer_callback("cb-1", "ok")
+            tg.send_reply("hello")
+            assert tg.poll_updates() == []
+            assert slack_api.send_alert(ticket) is False
+            assert slack_webhook.send_alert(ticket) is False
+
+        joined = "\n".join(caplog.messages)
+        for secret in (tg_token, slack_token, "HOOK_SECRET_VALUE", "retry=1"):
+            assert secret not in joined
+        assert "https://api.telegram.org/<redacted>" in joined
+        assert "https://slack.com/<redacted>" in joined
+        assert "https://hooks.slack.com/<redacted>" in joined
+        assert "RuntimeError" in joined
+        assert all(not any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in m) for m in caplog.messages)
+
     def test_approve_execution_failure_logs_failed_resolution_and_returns_ok_false(self, tmp_path):
         from sysadmin.clients.chatops.models import OperatorAction
 
@@ -1097,4 +1148,233 @@ class TestPhase3And4ChatOpsPollAndPublicHelpers:
         assert saved_ticket["verified_severity"] == "critical"
         assert saved_ticket["telegram_message_id"] == 4242
         assert saved_ticket["slack_ts"] == "1700000000.000100"
+
+    def test_chatops_offset_parsing_handles_non_finite_bool_negative_and_fractional_values(self, tmp_path):
+        mgr = ChatOpsManager(telegram_bot_token="tok", telegram_chat_id="55501")
+        mgr.telegram_client.offset = 100
+
+        for bad in (float("inf"), float("-inf"), float("nan"), True, False, -5, 10.9, "9" * 5000, None, "bad"):
+            mgr.merge_from_disk({"telegram_offset": bad, "tickets": {}})
+            assert mgr.telegram_client.offset == 100
+
+        mgr.merge_from_disk({"telegram_offset": 120.0, "tickets": {}})
+        assert mgr.telegram_client.offset == 120
+        mgr.merge_from_disk({"telegram_offset": "150", "tickets": {}})
+        assert mgr.telegram_client.offset == 150
+        mgr.merge_from_disk({"telegram_offset": 50, "tickets": {}})
+        assert mgr.telegram_client.offset == 150
+
+        for bad in (float("inf"), float("-inf"), float("nan"), True, False, -5, 10.9, "9" * 5000, None, "bad"):
+            mgr.load_state_dict({"telegram_offset": bad, "tickets": {}})
+            assert mgr.telegram_client.offset == 0
+
+        mgr.load_state_dict({"telegram_offset": "42", "tickets": {}})
+        assert mgr.telegram_client.offset == 42
+        mgr.load_state_dict({"telegram_offset": 12.0, "tickets": {}})
+        assert mgr.telegram_client.offset == 12
+
+        # End-to-end raw JSON containing Infinity literal via StateStore.load()
+        state_path = tmp_path / "state.json"
+        state_path.write_text('{"chatops": {"telegram_offset": Infinity, "tickets": {}}}', encoding="utf-8")
+        loaded = StateStore(state_path).load()
+        mgr.merge_from_disk(loaded.get("chatops"))
+        assert mgr.telegram_client.offset == 12
+        mgr.load_state_dict(loaded.get("chatops"))
+        assert mgr.telegram_client.offset == 0
+
+    def test_merge_ticket_pair_lets_external_resolved_supersede_approved_with_metadata_backfill(self):
+        from sysadmin.clients.chatops.models import ChatOpsTicket
+
+        mem_approved = ChatOpsTicket(
+            token="tok_appr_1",
+            incident_id="inc-appr-1",
+            domain="systemd",
+            target="nginx.service",
+            diagnosis={"issue_detected": True, "issue_type": "service_crash", "severity": "critical"},
+            proposed_action="service_restart",
+            reason="crashed",
+            status="approved",
+            created_at=10.0,
+            expires_at=500.0,
+            resolved_at=100.0,
+            resolved_by="telegram:9001",
+            resolution_reason="Approved restart",
+            verified_action="service_restart",
+            recovered=False,
+            telegram_message_id=77,
+            slack_ts="1700000000.100",
+        )
+        disk_resolved_no_action = ChatOpsTicket(
+            token="tok_appr_1",
+            incident_id="inc-appr-1",
+            domain="systemd",
+            target="nginx.service",
+            diagnosis={"issue_detected": True, "issue_type": "service_crash", "severity": "critical"},
+            proposed_action="service_restart",
+            reason="crashed",
+            status="resolved",
+            created_at=10.0,
+            expires_at=500.0,
+            resolved_at=None,
+            resolved_by="cli:ops",
+            resolution_reason="Fixed upstream config",
+            verified_issue_type="service_config_error",
+            verified_severity="high",
+            verified_action=None,
+            recovered=True,
+        )
+
+        merged = ChatOpsManager._merge_ticket_pair(mem_approved, disk_resolved_no_action)
+        assert merged.status == "resolved"
+        assert merged.resolved_by == "cli:ops"
+        assert merged.verified_issue_type == "service_config_error"
+        assert merged.verified_severity == "high"
+        assert merged.verified_action == "service_restart"
+        assert merged.resolved_at == 100.0
+        assert merged.telegram_message_id == 77
+        assert merged.slack_ts == "1700000000.100"
+
+        # Explicit CLI verified_action must win over in-memory approved action
+        mem_approved_2 = ChatOpsTicket.from_dict(mem_approved.to_dict())
+        disk_resolved_with_action = ChatOpsTicket.from_dict(disk_resolved_no_action.to_dict())
+        disk_resolved_with_action.verified_action = "escalate"
+        merged_2 = ChatOpsManager._merge_ticket_pair(mem_approved_2, disk_resolved_with_action)
+        assert merged_2.status == "resolved"
+        assert merged_2.verified_action == "escalate"
+
+    def test_process_chatops_action_syncs_external_cli_resolution_before_slack_approve(self, tmp_path):
+        from sysadmin.services.resolution_service import resolve_incident_manually
+
+        audit_path = tmp_path / "audit.jsonl"
+        state_path = tmp_path / "state.json"
+        store = StateStore(state_path)
+        audit = AuditLogger(str(audit_path), mode="enforce")
+        exe = SecureExecutor(audit, dry_run=True, allowed_services=["nginx.service"], automated=True)
+
+        queued_updates: list[dict] = []
+
+        def fake_http_post(url: str, _payload: dict, _headers=None, _timeout=5.0):
+            if url.endswith("/getUpdates"):
+                batch = list(queued_updates)
+                queued_updates.clear()
+                return 200, {"ok": True, "result": batch}
+            return 200, {"ok": True, "result": {"message_id": 88}}
+
+        chatops = ChatOpsManager(
+            telegram_bot_token="tok",
+            telegram_chat_id="55501",
+            http_post=fake_http_post,
+        )
+        t_slack = chatops.create_ticket(
+            incident_id="inc-slack-sync",
+            domain="systemd",
+            target="nginx.service",
+            diagnosis={"issue_detected": True, "issue_type": "service_crash", "severity": "critical"},
+            proposed_action="service_restart",
+            reason="crashed",
+        )
+        orch = MultiDomainOrchestrator(
+            plugins=[_StubServicePlugin("nginx.service", auto_allowed=True)],
+            executor=exe,
+            audit=audit,
+            diagnoser=MagicMock(),
+            state_store=store,
+            chatops=chatops,
+            cooldown=0.0,
+            post_reset_sleep=0.0,
+            dry_run=False,
+        )
+        orch._state_coordinator.persist(100.0)
+
+        # Resolve externally via CLI while daemon memory still shows "pending"
+        resolve_incident_manually(
+            ref=t_slack.token,
+            reason="Resolved externally before Slack click",
+            actor="ops",
+            audit_path=audit_path,
+            state_path=state_path,
+        )
+        assert chatops.get_ticket(t_slack.token).status == "pending"
+
+        slack_op = parse_slack_interaction(
+            {
+                "user": {"id": "U999"},
+                "actions": [{"action_id": "sysadmin_approve", "value": t_slack.token}],
+            }
+        )
+        assert slack_op is not None
+        with patch.object(exe, "execute_detailed", wraps=exe.execute_detailed) as spy_exec:
+            outcome = orch.process_chatops_action(slack_op)
+        assert outcome.ok is False
+        assert "already resolved" in outcome.message
+        assert spy_exec.call_count == 0
+        assert chatops.get_ticket(t_slack.token).status == "resolved"
+
+        # Intra-batch poll(): if action #1's execution coincides with external CLI resolution of ticket #2,
+        # action #2 must re-sync disk state inside process_action() even when _persist=False.
+        t_batch_1 = chatops.create_ticket(
+            incident_id="inc-batch-1",
+            domain="systemd",
+            target="nginx.service",
+            diagnosis={"issue_detected": True, "issue_type": "service_crash", "severity": "critical"},
+            proposed_action="service_restart",
+            reason="crashed 1",
+        )
+        t_batch_2 = chatops.create_ticket(
+            incident_id="inc-batch-2",
+            domain="systemd",
+            target="nginx.service",
+            diagnosis={"issue_detected": True, "issue_type": "service_crash", "severity": "critical"},
+            proposed_action="service_restart",
+            reason="crashed 2",
+        )
+        orch._state_coordinator.persist(200.0)
+
+        orig_exec = exe.execute_detailed
+        exec_calls: list[str] = []
+
+        def exec_then_resolve_second(action_name, target, reason, *, incident_id=None):
+            exec_calls.append(str(incident_id))
+            res = orig_exec(action_name, target, reason, incident_id=incident_id)
+            if incident_id == t_batch_1.incident_id:
+                resolve_incident_manually(
+                    ref=t_batch_2.token,
+                    reason="Resolved mid-batch",
+                    actor="ops",
+                    audit_path=audit_path,
+                    state_path=state_path,
+                )
+            return res
+
+        queued_updates.extend(
+            [
+                {
+                    "update_id": 1001,
+                    "callback_query": {
+                        "id": "cb-b1",
+                        "from": {"id": 9001},
+                        "message": {"message_id": 89, "chat": {"id": 55501}},
+                        "data": f"approve:{t_batch_1.token}",
+                    },
+                },
+                {
+                    "update_id": 1002,
+                    "callback_query": {
+                        "id": "cb-b2",
+                        "from": {"id": 9001},
+                        "message": {"message_id": 90, "chat": {"id": 55501}},
+                        "data": f"approve:{t_batch_2.token}",
+                    },
+                },
+            ]
+        )
+        with patch.object(exe, "execute_detailed", side_effect=exec_then_resolve_second):
+            outcomes = orch.poll_chatops()
+
+        assert len(outcomes) == 2
+        assert outcomes[0].ok is True
+        assert outcomes[1].ok is False
+        assert "already resolved" in outcomes[1].message
+        assert exec_calls == [t_batch_1.incident_id]
+        assert chatops.get_ticket(t_batch_2.token).status == "resolved"
 

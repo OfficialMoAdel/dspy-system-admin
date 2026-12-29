@@ -22,6 +22,24 @@ def parse_non_negative_float(raw: Any) -> float | None:
     return val
 
 
+def parse_non_negative_int(raw: Any, default: int = 0) -> int:
+    """Parse a finite non-negative integer, rejecting booleans, fractional floats, and invalid values."""
+    if raw is None or isinstance(raw, bool):
+        return default
+    if isinstance(raw, float):
+        if not math.isfinite(raw) or not raw.is_integer():
+            return default
+        val = int(raw)
+        return val if val >= 0 else default
+    if isinstance(raw, int):
+        return raw if raw >= 0 else default
+    try:
+        val = int(raw)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return val if val >= 0 else default
+
+
 def _as_dict(raw: Any) -> dict[str, Any]:
     return raw if isinstance(raw, dict) else {}
 

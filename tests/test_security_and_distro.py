@@ -533,7 +533,7 @@ class TestPhase1SecurityHardening:
             events.append(("close", fd))
             real_close(fd)
 
-        monkeypatch.setattr(atomic_io, "_is_posix", lambda: True)
+        monkeypatch.setattr(atomic_io, "is_posix", lambda: True)
         monkeypatch.setattr(atomic_io.os, "fchmod", fake_fchmod, raising=False)
         monkeypatch.setattr(atomic_io.os, "close", tracking_close)
 
@@ -568,6 +568,34 @@ class TestPhase2CorrectnessAndResilience:
         assert "/usr/bin/systemctl restart nginx.service" in markers
         assert "/usr/bin/systemctl restart backup.timer" in markers
         assert "/usr/bin/systemctl restart backup.timer.service" not in markers
+
+    def test_partition_service_units_parity_with_generate_sudoers_and_doctor(self):
+        from sysadmin.config import AppConfig
+        from sysadmin.services.doctor import _expected_sudoers_markers, _invalid_allowed_services
+        from sysadmin.shared.units import partition_service_units
+
+        valid, invalid = partition_service_units(
+            ["nginx", "", "   ", "backup.timer", "nginx service", "foo;bar.service", "caddy.service"]
+        )
+        assert valid == ["nginx.service", "caddy.service"]
+        assert invalid == [
+            ("backup.timer", "backup.timer"),
+            ("nginx service", "nginx service.service"),
+            ("foo;bar.service", "foo;bar.service"),
+        ]
+
+        # Blank entries are skipped identically across generate_sudoers, _invalid_allowed_services, and markers
+        sudoers_text = generate_sudoers(
+            user="sysadmin-agent",
+            allowed_services=["nginx", "", "   "],
+            domains=["systemd"],
+        )
+        assert "/usr/bin/systemctl restart nginx.service" in sudoers_text
+        blank_cfg = AppConfig(domains=["systemd"], allowed_services=["nginx", "", "   "])
+        assert _invalid_allowed_services(blank_cfg) == []
+        assert _expected_sudoers_markers(blank_cfg, which_fn=lambda name: f"/usr/bin/{name}") == [
+            "/usr/bin/systemctl restart nginx.service"
+        ]
 
     def test_ping_host_darwin_uses_ms_timeout_and_b_interface_flag(self):
         from sysadmin.shared.net import ping_host
@@ -643,6 +671,64 @@ class TestPhase2CorrectnessAndResilience:
         assert http.redact_url("http://[::1/SECRET_TOKEN") == "http://<redacted>"
         assert http.redact_url("not-a-url") == "<unparseable>"
 
+        # C0, DEL, and C1 control characters in host/scheme must never survive into redacted output
+        for bad_ctrl_url in (
+            "https://evil\x1b[31mhost.test/hook?tok=SECRET",
+            "https://evil\x00host.test/hook?tok=SECRET",
+            "https://evil\x7fhost.test/hook?tok=SECRET",
+            "https://evil\x9b31mhost.test/hook?tok=SECRET",
+        ):
+            redacted = http.redact_url(bad_ctrl_url)
+            assert "SECRET" not in redacted
+            assert not any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in redacted)
+        # Non-ASCII scheme on unparseable URL must not pass raw_scheme fallback
+        assert http.redact_url("h\u00e9ttp://[::1/SECRET") == "<unparseable>"
+
+    def test_redact_exception_and_http_get_text_hide_secrets_and_control_chars(self):
+        import urllib.error
+
+        from sysadmin.shared import http
+
+        secret_url = "https://hooks.slack.com/services/T00/B00/SUPER_SECRET_TOKEN"
+        raw_exc = RuntimeError(f"failed calling {secret_url}?retry=1\x1b[31m\nwith extra info")
+        summary = http.redact_exception(raw_exc, secret_url)
+        assert "RuntimeError" in summary
+        assert "SUPER_SECRET_TOKEN" not in summary
+        assert "retry=1" not in summary
+        assert "https://hooks.slack.com/<redacted>" in summary
+        assert not any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in summary)
+
+        # Bare Telegram/Slack paths and explicit secrets are redacted while preserving HTTP code
+        tg_err = urllib.error.HTTPError(
+            "https://api.telegram.org/bot999999:REAL_BOT_TOKEN/sendMessage",
+            401,
+            "Unauthorized (/bot999999:REAL_BOT_TOKEN/sendMessage)",
+            hdrs=None,  # type: ignore[arg-type]
+            fp=None,
+        )
+        tg_summary = http.redact_exception(
+            tg_err,
+            "https://api.telegram.org/bot999999:REAL_BOT_TOKEN/sendMessage",
+            secrets=("999999:REAL_BOT_TOKEN",),
+        )
+        assert "HTTPError" in tg_summary
+        assert "HTTP 401" in tg_summary
+        assert "REAL_BOT_TOKEN" not in tg_summary
+        assert "https://api.telegram.org/<redacted>" in tg_summary
+
+        # http_get_text redacts exception details containing secrets or query strings
+        get_url = "https://ollama.example.test/api/tags?api_key=TOP_SECRET_KEY"
+        with patch(
+            "sysadmin.shared.http.urllib.request.urlopen",
+            side_effect=RuntimeError(f"connection reset for {get_url}\x1b[32m"),
+        ):
+            status, detail = http.http_get_text(get_url)
+        assert status == 0
+        assert "RuntimeError" in detail
+        assert "TOP_SECRET_KEY" not in detail
+        assert "https://ollama.example.test/<redacted>" in detail
+        assert not any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in detail)
+
     def test_write_text_atomic_falls_back_to_chmod_when_fchmod_raises_oserror(self, tmp_path, monkeypatch):
         from sysadmin.shared import atomic_io
 
@@ -655,7 +741,7 @@ class TestPhase2CorrectnessAndResilience:
         def tracking_chmod(path, mode: int) -> None:
             chmod_calls.append((str(path), mode))
 
-        monkeypatch.setattr(atomic_io, "_is_posix", lambda: True)
+        monkeypatch.setattr(atomic_io, "is_posix", lambda: True)
         monkeypatch.setattr(atomic_io.os, "fchmod", failing_fchmod, raising=False)
         monkeypatch.setattr(atomic_io.os, "chmod", tracking_chmod)
 
@@ -663,5 +749,64 @@ class TestPhase2CorrectnessAndResilience:
         assert target.read_text(encoding="utf-8") == "metric 1\n"
         assert len(chmod_calls) == 1
         assert chmod_calls[0][1] == 0o644
+
+    def test_sanitize_utf8_with_bytes_and_exclusive_file_lock_behavior(self, tmp_path):
+        import threading
+        from types import SimpleNamespace
+
+        from sysadmin.shared import atomic_io
+
+        clean, raw_bytes = atomic_io.sanitize_utf8_with_bytes("ok-\u00e9-bad-\udc80-\ud800")
+        assert clean == "ok-\u00e9-bad-?-?"
+        assert raw_bytes == clean.encode("utf-8")
+        assert atomic_io.sanitize_utf8("bad-\udc80") == "bad-?"
+
+        calls: list[tuple[str, int]] = []
+        fake_fcntl = SimpleNamespace(
+            LOCK_EX=2,
+            LOCK_UN=8,
+            flock=lambda fd, op: calls.append(("flock", op)),
+        )
+        lock = threading.Lock()
+        target = tmp_path / "sub" / "state.json"
+        # create_parent=False with missing parent skips flock and does not create directory
+        with atomic_io.exclusive_file_lock(
+            target,
+            thread_lock=lock,
+            create_parent=False,
+            fcntl_module=fake_fcntl,
+        ):
+            assert not target.parent.exists()
+        assert calls == []
+
+        # create_parent=True acquires LOCK_EX and releases LOCK_UN
+        with atomic_io.exclusive_file_lock(
+            target,
+            thread_lock=lock,
+            create_parent=True,
+            fcntl_module=fake_fcntl,
+        ):
+            assert calls == [("flock", 2)]
+        assert calls == [("flock", 2), ("flock", 8)]
+        assert (target.parent / ".state.json.lock").exists()
+
+        # OSError from flock invokes callback and degrades gracefully
+        seen_errors: list[OSError] = []
+        failing_fcntl = SimpleNamespace(
+            LOCK_EX=2,
+            LOCK_UN=8,
+            flock=MagicMock(side_effect=OSError("lockd down")),
+        )
+        with atomic_io.exclusive_file_lock(
+            target,
+            thread_lock=lock,
+            create_parent=True,
+            on_lock_unavailable=seen_errors.append,
+            fcntl_module=failing_fcntl,
+        ):
+            entered = True
+        assert entered is True
+        assert len(seen_errors) == 1
+        assert "lockd down" in str(seen_errors[0])
 
 

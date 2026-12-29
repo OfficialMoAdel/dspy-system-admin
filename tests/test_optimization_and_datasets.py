@@ -666,3 +666,22 @@ class TestPhase2DatasetAndOptimizeValidation:
             t_inc, v_inc, te_inc = build_three_way_splits(target="incident", train_n=5, val_n=2, test_n=2)
         assert (len(t_inc), len(v_inc), len(te_inc)) == (18, 9, 9)
         assert any("ignoring train_n=5" in m for m in caplog.messages)
+
+    def test_wifi_log_family_length_validation_and_generalized_variant_error(self, monkeypatch):
+        from sysadmin.services import dataset as dataset_mod
+
+        assert dataset_mod._validate_wifi_log_families(dataset_mod._WIFI_LOG_FAMILIES) == 3
+
+        with pytest.raises(ValueError, match="non-empty and equal-length"):
+            dataset_mod._validate_wifi_log_families(
+                {"a": ("x", "y"), "b": ("x",)},
+            )
+
+        with pytest.raises(ValueError, match="non-empty and equal-length"):
+            dataset_mod._validate_wifi_log_families(
+                {"a": (), "b": ()},
+            )
+
+        monkeypatch.setattr(dataset_mod, "_NUM_WIFI_LOG_VARIANTS", 4)
+        with pytest.raises(ValueError, match=r"^variant must be an integer in 0\.\.3; got 4$"):
+            generate_examples(n=1, seed=42, variant=4)

@@ -1449,6 +1449,50 @@ class TestPhase2FallbackForensicsAndStateRobustness:
         assert "SUPER_SECRET_TOKEN" not in joined
         assert "htps://hooks.slack.com/<redacted>" in joined
 
+    def test_notifier_redacts_live_webhook_exception_secrets_and_keeps_http_status(self, caplog):
+        import logging
+        import urllib.error
+
+        from sysadmin.clients.notifier import EscalationNotifier
+
+        live_secret_url = "https://hooks.slack.com/services/T11/B22/LIVE_SECRET_TOKEN"
+
+        def failing_post_secret(_url, _payload, timeout=5.0):
+            raise RuntimeError(f"transport failed for {live_secret_url}?bearer=XYZ\x1b[31m")
+
+        def failing_post_http(_url, _payload, timeout=5.0):
+            raise urllib.error.HTTPError(
+                live_secret_url,
+                503,
+                "Service Unavailable",
+                hdrs=None,  # type: ignore[arg-type]
+                fp=None,
+            )
+
+        with (
+            caplog.at_level(logging.WARNING, logger="sysadmin.clients.notifier"),
+            patch("sysadmin.clients.notifier.subprocess.run", side_effect=FileNotFoundError),
+        ):
+            res_secret = EscalationNotifier(
+                webhook_url=live_secret_url,
+                dry_run=False,
+                http_post=failing_post_secret,
+            ).send_detailed("nginx.service", "crash", domain="systemd")
+            res_http = EscalationNotifier(
+                webhook_url=live_secret_url,
+                dry_run=False,
+                http_post=failing_post_http,
+            ).send_detailed("nginx.service", "crash", domain="systemd")
+
+        assert res_secret.webhook_notified is False
+        assert res_http.webhook_notified is False
+        joined = "\n".join(caplog.messages)
+        assert "LIVE_SECRET_TOKEN" not in joined
+        assert "bearer=XYZ" not in joined
+        assert "https://hooks.slack.com/<redacted>" in joined
+        assert "HTTP 503" in joined
+        assert all(not any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in m) for m in caplog.messages)
+
     def test_reminder_backoff_bounds_tampered_and_large_reminder_counts(self):
         from sysadmin.services.escalation import MAX_REMINDER_COUNT, MAX_REMINDER_INTERVAL, RemediationTracker
 
@@ -1631,6 +1675,7 @@ class TestPhase2FallbackForensicsAndStateRobustness:
         assert s_logger._write({"event": "custom", "bad": cyclic}) is False
 
         # Simulated POSIX: failing os.fdopen must close raw fd via os.close and return False
+        failed_fds: list[int] = []
         closed_fds: list[int] = []
         real_close = os.close
 
@@ -1638,13 +1683,142 @@ class TestPhase2FallbackForensicsAndStateRobustness:
             closed_fds.append(fd)
             real_close(fd)
 
-        def failing_fdopen(_fd: int, *_args, **_kwargs):
+        def failing_fdopen(fd: int, *_args, **_kwargs):
+            failed_fds.append(fd)
             raise ValueError("simulated fdopen failure")
 
-        monkeypatch.setattr(audit_mod, "_is_posix", lambda: True)
+        monkeypatch.setattr(audit_mod, "is_posix", lambda: True)
         monkeypatch.setattr(audit_mod.os, "fdopen", failing_fdopen)
         monkeypatch.setattr(audit_mod.os, "close", tracking_close)
         assert s_logger._write({"event": "error", "stage": "posix", "error": "should close fd"}) is False
-        assert len(closed_fds) == 1
+        assert len(failed_fds) == 1
+        assert failed_fds[0] in closed_fds
+
+    def test_audit_logger_shared_path_lock_weakref_eviction_and_posix_flock(self, tmp_path, monkeypatch, caplog):
+        import gc
+        import logging
+        import threading
+        from types import SimpleNamespace
+
+        from sysadmin.shared import atomic_io
+        from sysadmin.storage import audit as audit_mod
+
+        audit_dir = tmp_path / "logs"
+        audit_dir.mkdir()
+        audit_path = audit_dir / "shared_audit.jsonl"
+        alt_path = audit_dir / ".." / "logs" / "shared_audit.jsonl"
+
+        logger_a = AuditLogger(str(audit_path), max_bytes=1200, backup_count=5)
+        logger_b = AuditLogger(str(alt_path), max_bytes=1200, backup_count=5)
+        assert logger_a._lock is logger_b._lock
+        resolved_key = audit_path.resolve(strict=False)
+        assert resolved_key in audit_mod._PATH_LOCKS
+
+        results: list[bool] = []
+        results_lock = threading.Lock()
+        barrier = threading.Barrier(6)
+
+        def worker(tid: int, active: AuditLogger) -> None:
+            barrier.wait()
+            for seq in range(20):
+                ok = active._write(
+                    {"event": "error", "stage": f"multi:{tid}", "error": f"msg-{tid}-{seq}-" + ("b" * 30)}
+                )
+                with results_lock:
+                    results.append(ok)
+
+        threads = [threading.Thread(target=worker, args=(i, logger_a if i % 2 == 0 else logger_b)) for i in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        assert len(results) == 120
+        assert all(results)
+        log_files = [audit_path] + [audit_dir / f"shared_audit.jsonl.{i}" for i in range(1, 6)]
+        parsed_count = 0
+        for lf in log_files:
+            if lf.is_file():
+                for line in lf.read_text(encoding="utf-8").splitlines():
+                    parsed = json.loads(line)
+                    assert parsed["event"] == "error"
+                    parsed_count += 1
+        assert parsed_count > 0
+
+        # Ordering check: flock LOCK_EX wraps _rotate_if_needed(), followed by LOCK_UN
+        events: list[str] = []
+        fake_fcntl = SimpleNamespace(
+            LOCK_EX=2,
+            LOCK_UN=8,
+            flock=lambda _fd, op: events.append("LOCK_EX" if op == 2 else "LOCK_UN"),
+        )
+        orig_rotate = logger_a._rotate_if_needed
+
+        def tracking_rotate(incoming_bytes: int) -> None:
+            events.append("rotate")
+            orig_rotate(incoming_bytes)
+
+        monkeypatch.setattr(atomic_io, "fcntl", fake_fcntl)
+        monkeypatch.setattr(logger_a, "_rotate_if_needed", tracking_rotate)
+        assert logger_a._write({"event": "error", "stage": "order", "error": "ok"}) is True
+        assert events == ["LOCK_EX", "rotate", "LOCK_UN"]
+
+        # Rotation chmod check uses shared is_posix() helper
+        rot_path = audit_dir / "rot_chmod.jsonl"
+        rot_logger = AuditLogger(str(rot_path), max_bytes=10, backup_count=2)
+        rot_path.write_text('{"event":"old"}\n', encoding="utf-8")
+        chmod_calls: list[tuple[str, int]] = []
+        monkeypatch.setattr(audit_mod, "is_posix", lambda: True)
+        monkeypatch.setattr(audit_mod.os, "chmod", lambda p, m: chmod_calls.append((str(p), m)))
+        rot_logger._rotate_if_needed(20)
+        assert any(path.endswith("rot_chmod.jsonl.1") and mode == 0o600 for path, mode in chmod_calls)
+
+        # Degrades cleanly with a single warning when flock raises OSError
+        warn_path = audit_dir / "warn_flock.jsonl"
+        warn_logger = AuditLogger(str(warn_path))
+        failing_fcntl = SimpleNamespace(
+            LOCK_EX=2,
+            LOCK_UN=8,
+            flock=MagicMock(side_effect=OSError("flock unsupported")),
+        )
+        monkeypatch.setattr(atomic_io, "fcntl", failing_fcntl)
+        with caplog.at_level(logging.WARNING, logger="sysadmin.storage.audit"):
+            assert warn_logger._write({"event": "error", "stage": "warn", "error": "first"}) is True
+            assert warn_logger._write({"event": "error", "stage": "warn", "error": "second"}) is True
+        lock_warnings = [r for r in caplog.records if "AuditLogger file lock unavailable" in r.getMessage()]
+        assert len(lock_warnings) == 1
+
+        # Dropping all instances allows WeakValueDictionary to evict unused path locks
+        ephemeral_path = audit_dir / "ephemeral_audit.jsonl"
+        ephemeral_key = ephemeral_path.resolve(strict=False)
+        ephemeral_logger = AuditLogger(str(ephemeral_path))
+        assert ephemeral_key in audit_mod._PATH_LOCKS
+        del ephemeral_logger
+        gc.collect()
+        assert ephemeral_key not in audit_mod._PATH_LOCKS
+
+    def test_state_store_load_guards_non_finite_bool_and_negative_schema_version(self, tmp_path):
+        from sysadmin.shared.audit_io import parse_non_negative_int
+        from sysadmin.storage.state import STATE_SCHEMA_VERSION
+
+        assert parse_non_negative_int(10**5000, 0) == 10**5000
+        assert parse_non_negative_int("9" * 5000, 0) == 0
+        assert parse_non_negative_int(None, 7) == 7
+        assert parse_non_negative_int("", 7) == 7
+        assert parse_non_negative_int(10.0, 0) == 10
+        assert parse_non_negative_int(10.9, 7) == 7
+        assert parse_non_negative_int(-1, 7) == 7
+        assert parse_non_negative_int(True, 7) == 7
+
+        state_path = tmp_path / "version_state.json"
+        store = StateStore(state_path)
+        for raw_ver in ("Infinity", "-Infinity", "NaN", "true", "false", "-3", "2.7"):
+            state_path.write_text(f'{{"version": {raw_ver}, "targets": {{}}}}', encoding="utf-8")
+            assert store.load()["version"] == STATE_SCHEMA_VERSION
+
+        state_path.write_text('{"version": "2", "targets": {}}', encoding="utf-8")
+        assert store.load()["version"] == 2
+        state_path.write_text('{"version": 0, "targets": {}}', encoding="utf-8")
+        assert store.load()["version"] == 0
 
 
