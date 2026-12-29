@@ -213,8 +213,6 @@ class ChatOpsActionBridge:
             return []
         prev_offset = self._chatops.telegram_client.offset
         actions = self._chatops.poll_telegram()
-        if actions:
-            self._state_coordinator.sync_external_chatops()
         outcomes: list[ChatOpsOutcome] = []
         for op in actions:
             try:

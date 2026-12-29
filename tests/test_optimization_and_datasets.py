@@ -682,6 +682,14 @@ class TestPhase2DatasetAndOptimizeValidation:
                 {"a": (), "b": ()},
             )
 
+        for bad_families in (
+            {"a": ("",), "b": ("ok",)},
+            {"a": ("   ",), "b": ("ok",)},
+            {"a": (123,), "b": ("ok",)},  # type: ignore[dict-item]
+        ):
+            with pytest.raises(ValueError, match="empty or non-string template"):
+                dataset_mod._validate_wifi_log_families(bad_families)  # type: ignore[arg-type]
+
         monkeypatch.setattr(dataset_mod, "_NUM_WIFI_LOG_VARIANTS", 4)
         with pytest.raises(ValueError, match=r"^variant must be an integer in 0\.\.3; got 4$"):
             generate_examples(n=1, seed=42, variant=4)

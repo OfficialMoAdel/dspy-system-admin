@@ -194,11 +194,16 @@ def _expected_sudoers_markers(
     return markers
 
 
+def _format_preview(items: list[str], limit: int = 3) -> str:
+    extra = f" (+{len(items) - limit} more)" if len(items) > limit else ""
+    return f"{', '.join(items[:limit])}{extra}"
+
+
 def _invalid_allowed_services(cfg: AppConfig) -> list[str]:
     if "systemd" not in cfg.domains:
         return []
     _valid, invalid_pairs = partition_service_units(cfg.allowed_services)
-    return [unit or raw for raw, unit in invalid_pairs]
+    return [raw for raw, _unit in invalid_pairs]
 
 
 def _check_sudoers(
@@ -211,13 +216,12 @@ def _check_sudoers(
 ) -> CheckResult:
     invalid_units = _invalid_allowed_services(cfg)
     if invalid_units:
-        extra = f" (+{len(invalid_units) - 3} more)" if len(invalid_units) > 3 else ""
         return CheckResult(
             name="sudoers_rules",
             status="FAIL",
             detail=(
                 f"Unsupported or invalid systemd unit(s) in SYSADMIN_ALLOWED_SERVICES: "
-                f"{', '.join(invalid_units[:3])}{extra} "
+                f"{_format_preview(invalid_units)} "
                 "(only valid *.service units without spaces, wildcards, or metacharacters are allowed)."
             ),
             fix=(
@@ -249,11 +253,10 @@ def _check_sudoers(
     expected = _expected_sudoers_markers(cfg, which_fn=which_fn)
     missing = [m for m in expected if m not in out]
     if missing:
-        extra = f" (+{len(missing) - 3} more)" if len(missing) > 3 else ""
         return CheckResult(
             name="sudoers_rules",
             status="FAIL",
-            detail=f"Missing {len(missing)} expected NOPASSWD sudo rule(s): {', '.join(missing[:3])}{extra}",
+            detail=f"Missing {len(missing)} expected NOPASSWD sudo rule(s): {_format_preview(missing)}",
             fix=gen_fix,
         )
     return CheckResult(

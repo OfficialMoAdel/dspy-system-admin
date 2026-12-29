@@ -1368,10 +1368,18 @@ class TestPhase3And4ChatOpsPollAndPublicHelpers:
                 },
             ]
         )
-        with patch.object(exe, "execute_detailed", side_effect=exec_then_resolve_second):
+        with (
+            patch.object(exe, "execute_detailed", side_effect=exec_then_resolve_second),
+            patch.object(
+                orch._state_coordinator,
+                "sync_external_chatops",
+                wraps=orch._state_coordinator.sync_external_chatops,
+            ) as spy_sync,
+        ):
             outcomes = orch.poll_chatops()
 
         assert len(outcomes) == 2
+        assert spy_sync.call_count == 2
         assert outcomes[0].ok is True
         assert outcomes[1].ok is False
         assert "already resolved" in outcomes[1].message

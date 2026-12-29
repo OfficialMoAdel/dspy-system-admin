@@ -13,11 +13,6 @@ from typing import Any, TypeVar
 from ..shared.atomic_io import exclusive_file_lock, write_text_atomic
 from ..shared.audit_io import parse_non_negative_int
 
-try:
-    import fcntl
-except ImportError:  # pragma: no cover - Windows fallback
-    fcntl = None  # type: ignore[assignment]
-
 log = logging.getLogger(__name__)
 
 DEFAULT_STATE_PATH = "~/.local/share/sysadmin/state.json"
@@ -71,10 +66,6 @@ class StateStore:
         self._lock = threading.Lock()
         self._lock_warned = False
 
-    @property
-    def _lock_path(self) -> Path:
-        return self.path.parent / f".{self.path.name}.lock"
-
     def _warn_lock_unavailable(self, exc: OSError) -> None:
         if not self._lock_warned:
             self._lock_warned = True
@@ -94,7 +85,6 @@ class StateStore:
             thread_lock=self._lock,
             create_parent=create_parent,
             on_lock_unavailable=self._warn_lock_unavailable,
-            fcntl_module=fcntl,
         ):
             yield
 

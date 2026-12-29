@@ -639,7 +639,8 @@ class TestDoctorPreflight:
         )
         sudo_invalid = {r.name: r for r in res_invalid}["sudoers_rules"]
         assert sudo_invalid.status == "FAIL"
-        assert "(+2 more)" in sudo_invalid.detail
+        assert "backup.timer, nginx service, foo;bar.service (+2 more)" in sudo_invalid.detail
+        assert "nginx service.service" not in sudo_invalid.detail
         assert "without spaces, wildcards, or metacharacters" in sudo_invalid.detail
         assert "spaces, wildcards, or invalid characters" in sudo_invalid.fix
 

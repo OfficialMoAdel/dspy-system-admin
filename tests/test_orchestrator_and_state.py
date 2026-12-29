@@ -1554,10 +1554,13 @@ class TestPhase2FallbackForensicsAndStateRobustness:
         import logging
         from types import SimpleNamespace
 
+        from sysadmin.shared import atomic_io
         from sysadmin.storage import state as state_mod
 
         state_path = tmp_path / "state.json"
         store = StateStore(state_path)
+        assert not hasattr(store, "_lock_path")
+        assert not hasattr(state_mod, "fcntl")
 
         ok, msg = store.ack("systemd:missing.service")
         assert ok is False
@@ -1571,7 +1574,7 @@ class TestPhase2FallbackForensicsAndStateRobustness:
             LOCK_UN=8,
             flock=MagicMock(side_effect=OSError("locking unsupported")),
         )
-        monkeypatch.setattr(state_mod, "fcntl", fake_fcntl)
+        monkeypatch.setattr(atomic_io, "fcntl", fake_fcntl)
         with caplog.at_level(logging.WARNING, logger="sysadmin.storage.state"):
             assert store.save({"targets": {}}) is True
             assert store.save({"targets": {}}) is True

@@ -597,6 +597,20 @@ class TestPhase2CorrectnessAndResilience:
             "/usr/bin/systemctl restart nginx.service"
         ]
 
+        # Bare string is normalized as a single unit rather than iterated character-by-character
+        assert partition_service_units("nginx") == (["nginx.service"], [])
+
+        # Non-string entries are surfaced as invalid rather than silently dropped or coerced to valid units
+        valid_mixed, invalid_mixed = partition_service_units([123, False, None, "nginx"])  # type: ignore[list-item]
+        assert valid_mixed == ["nginx.service"]
+        assert invalid_mixed == [("123", "123"), ("False", "False"), ("None", "None")]
+        with pytest.raises(ValueError, match="Invalid systemd service '123'"):
+            generate_sudoers(
+                user="sysadmin-agent",
+                allowed_services=[123],  # type: ignore[list-item]
+                domains=["systemd"],
+            )
+
     def test_ping_host_darwin_uses_ms_timeout_and_b_interface_flag(self):
         from sysadmin.shared.net import ping_host
 
@@ -650,6 +664,9 @@ class TestPhase2CorrectnessAndResilience:
             "http://example.com:notaport",
             "https://example.com/a\nb",
             "https://example.com/has space",
+            "https://example.com/c1\x9b31m",
+            "https://example.com/bidi\u202etest",
+            "https://example.com/line\u2028break",
             "",
             "   ",
         ]
@@ -671,16 +688,21 @@ class TestPhase2CorrectnessAndResilience:
         assert http.redact_url("http://[::1/SECRET_TOKEN") == "http://<redacted>"
         assert http.redact_url("not-a-url") == "<unparseable>"
 
-        # C0, DEL, and C1 control characters in host/scheme must never survive into redacted output
+        # C0, DEL, C1, Unicode line breaks, and bidi controls must never survive into redacted output
         for bad_ctrl_url in (
             "https://evil\x1b[31mhost.test/hook?tok=SECRET",
             "https://evil\x00host.test/hook?tok=SECRET",
             "https://evil\x7fhost.test/hook?tok=SECRET",
             "https://evil\x9b31mhost.test/hook?tok=SECRET",
+            "https://evil\u2028host.test/hook?tok=SECRET",
+            "https://evil\u2029host.test/hook?tok=SECRET",
+            "https://evil\u202ehost.test/hook?tok=SECRET",
+            "https://evil\u2066host.test/hook?tok=SECRET",
         ):
             redacted = http.redact_url(bad_ctrl_url)
             assert "SECRET" not in redacted
             assert not any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in redacted)
+            assert not any(ch in "\u2028\u2029\u202e\u2066" for ch in redacted)
         # Non-ASCII scheme on unparseable URL must not pass raw_scheme fallback
         assert http.redact_url("h\u00e9ttp://[::1/SECRET") == "<unparseable>"
 
@@ -728,6 +750,30 @@ class TestPhase2CorrectnessAndResilience:
         assert "TOP_SECRET_KEY" not in detail
         assert "https://ollama.example.test/<redacted>" in detail
         assert not any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in detail)
+
+        # Pathless URLs must not double-redact into <redacted>/<redacted> or <redacted><redacted>
+        for bare_url in ("https://hooks.slack.com", "https://hooks.slack.com/"):
+            bare_summary = http.redact_exception(RuntimeError(f"failed calling {bare_url}"), bare_url)
+            assert "<redacted>/<redacted>" not in bare_summary
+            assert "<redacted><redacted>" not in bare_summary
+            assert "https://hooks.slack.com/<redacted>" in bare_summary
+
+        # Non-ASCII scheme URL still redacts via literal fallback without leaking secret path
+        non_ascii_url = "h\u00e9ttp://[::1/SECRET_TOKEN"
+        non_ascii_summary = http.redact_exception(RuntimeError(f"bad {non_ascii_url}"), non_ascii_url)
+        assert "SECRET_TOKEN" not in non_ascii_summary
+        assert "<unparseable>" in non_ascii_summary
+
+        # Bare str passed to secrets= redacts full token; short (<8) secrets do not corrupt HTTP codes
+        bare_secret_summary = http.redact_exception(
+            RuntimeError("HTTP 401 token=999999:REAL_BOT_TOKEN\u2028forged\u202eline"),
+            secrets="999999:REAL_BOT_TOKEN",
+        )
+        assert "REAL_BOT_TOKEN" not in bare_secret_summary
+        assert "\u2028" not in bare_secret_summary
+        assert "\u202e" not in bare_secret_summary
+        short_secret_summary = http.redact_exception(RuntimeError("HTTP 401 Unauthorized"), secrets=("401",))
+        assert "HTTP 401 Unauthorized" in short_secret_summary
 
     def test_write_text_atomic_falls_back_to_chmod_when_fchmod_raises_oserror(self, tmp_path, monkeypatch):
         from sysadmin.shared import atomic_io
@@ -808,5 +854,42 @@ class TestPhase2CorrectnessAndResilience:
         assert entered is True
         assert len(seen_errors) == 1
         assert "lockd down" in str(seen_errors[0])
+
+        # String path input works identically to Path input
+        calls.clear()
+        with atomic_io.exclusive_file_lock(
+            str(target),
+            thread_lock=lock,
+            create_parent=True,
+            fcntl_module=fake_fcntl,
+        ):
+            assert calls == [("flock", 2)]
+        assert calls == [("flock", 2), ("flock", 8)]
+
+        # lock_fd is closed BEFORE on_lock_unavailable runs, preventing fd leaks if callback raises
+        events: list[str] = []
+        orig_close = atomic_io.os.close
+
+        def tracking_close(fd: int) -> None:
+            events.append("close")
+            orig_close(fd)
+
+        def raising_callback(_exc: OSError) -> None:
+            events.append("callback")
+            raise RuntimeError("logging handler failed")
+
+        with (
+            patch.object(atomic_io.os, "close", side_effect=tracking_close),
+            pytest.raises(RuntimeError, match="logging handler failed"),
+            atomic_io.exclusive_file_lock(
+                target,
+                thread_lock=lock,
+                create_parent=True,
+                on_lock_unavailable=raising_callback,
+                fcntl_module=failing_fcntl,
+            ),
+        ):
+            pass
+        assert events == ["close", "callback"]
 
 

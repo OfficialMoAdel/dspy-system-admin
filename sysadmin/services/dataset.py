@@ -56,11 +56,14 @@ _WIFI_LOG_FAMILIES: dict[str, tuple[str, ...]] = {
 
 
 def _validate_wifi_log_families(families: dict[str, tuple[str, ...]]) -> int:
-    """Validate that all WiFi log template families are non-empty and equal-length."""
+    """Validate that all WiFi log template families are equal-length and contain only non-empty strings."""
     lengths = {name: len(entries) for name, entries in families.items()}
     unique_lengths = set(lengths.values())
     if len(unique_lengths) != 1 or 0 in unique_lengths:
         raise ValueError(f"WiFi log template families must be non-empty and equal-length; got {lengths}")
+    for name, entries in families.items():
+        if any(not isinstance(e, str) or not e.strip() for e in entries):
+            raise ValueError(f"WiFi log template family {name} contains an empty or non-string template")
     return next(iter(unique_lengths))
 
 

@@ -29,18 +29,25 @@ def normalize_unit_name(name: str) -> str:
 
 
 def partition_service_units(
-    services: Iterable[str] | None,
+    services: str | Iterable[str] | None,
 ) -> tuple[list[str], list[tuple[str, str]]]:
     """Normalize and partition systemd service entries into ``(valid_units, invalid_pairs)``.
 
-    Strips and skips blank/whitespace entries (matching ``generate_sudoers``,
-    ``doctor``, and ``SecureExecutor``). Each item in ``invalid_pairs`` is
+    Accepts a single service string or an iterable of strings. Strips and skips
+    blank/whitespace string entries (matching ``generate_sudoers``, ``doctor``, and
+    ``SecureExecutor``). Non-string entries are surfaced in ``invalid_pairs`` rather
+    than silently coerced or dropped. Each item in ``invalid_pairs`` is
     ``(raw_stripped, normalized)``.
     """
     valid: list[str] = []
     invalid: list[tuple[str, str]] = []
-    for raw in services or ():
-        clean = raw.strip() if isinstance(raw, str) else str(raw or "").strip()
+    items: Iterable[object] = (services,) if isinstance(services, str) else (services or ())
+    for raw in items:
+        if not isinstance(raw, str):
+            raw_repr = repr(raw)
+            invalid.append((raw_repr, raw_repr))
+            continue
+        clean = raw.strip()
         if not clean:
             continue
         unit = normalize_unit_name(clean)

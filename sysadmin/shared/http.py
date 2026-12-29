@@ -10,6 +10,8 @@ from typing import Any
 
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _WS_CTRL_RE = re.compile(r"[\t\r\n]+")
+_UNICODE_BREAK_RE = re.compile(r"[\u2028\u2029]+")
+_BIDI_CTRL_RE = re.compile(r"[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]")
 _EMBEDDED_URL_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s'\"<>]+")
 _TG_BOT_PATH_RE = re.compile(r"/bot[A-Za-z0-9:_-]+/")
 _SLACK_HOOK_PATH_RE = re.compile(r"/services/[A-Za-z0-9/_-]+")
@@ -17,8 +19,11 @@ _MAX_REDACTED_EXC_LEN = 300
 
 
 def _sanitize_log_text(text: str) -> str:
-    """Normalize line/tab whitespace and replace C0, DEL, and C1 control characters."""
-    return _CTRL_RE.sub("?", _WS_CTRL_RE.sub(" ", text))
+    """Normalize line/tab/Unicode breaks and replace C0, DEL, C1, and bidi format controls."""
+    normalized = _WS_CTRL_RE.sub(" ", text)
+    normalized = _UNICODE_BREAK_RE.sub(" ", normalized)
+    normalized = _BIDI_CTRL_RE.sub("?", normalized)
+    return _CTRL_RE.sub("?", normalized)
 
 
 def validate_http_url(url: str) -> bool:
@@ -26,7 +31,11 @@ def validate_http_url(url: str) -> bool:
     if not isinstance(url, str):
         return False
     stripped = url.strip()
-    if not stripped or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in stripped):
+    if (
+        not stripped
+        or any(ch.isspace() or ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in stripped)
+        or _BIDI_CTRL_RE.search(stripped) is not None
+    ):
         return False
     try:
         parsed = urllib.parse.urlparse(stripped)
@@ -64,9 +73,13 @@ def redact_exception(
     exc: BaseException,
     url: str = "",
     *,
-    secrets: Iterable[str] = (),
+    secrets: str | Iterable[str] = (),
 ) -> str:
-    """Return a log-safe exception summary preserving class/HTTP status without leaking URLs or tokens."""
+    """Return a log-safe exception summary preserving class/HTTP status without leaking URLs or tokens.
+
+    ``secrets`` accepts either a single secret string or an iterable of strings. Only non-empty
+    secrets of at least 8 characters are substring-redacted to avoid corrupting ordinary error text.
+    """
     url_stripped = url.strip() if isinstance(url, str) else ""
     safe_target = redact_url(url_stripped) if url_stripped else ""
 
@@ -77,11 +90,12 @@ def redact_exception(
         return f"{redact_url(trimmed)}{trailing}"
 
     msg = _EMBEDDED_URL_RE.sub(_replace_embedded_url, str(exc) or "")
-    if url_stripped:
+    if url_stripped and not safe_target.startswith(url_stripped):
         msg = msg.replace(url_stripped, safe_target)
     msg = _TG_BOT_PATH_RE.sub("/bot<redacted>/", msg)
     msg = _SLACK_HOOK_PATH_RE.sub("/services/<redacted>", msg)
-    for sec in secrets:
+    secret_items: Iterable[str] = (secrets,) if isinstance(secrets, str) else secrets
+    for sec in secret_items:
         if isinstance(sec, str):
             sec_clean = sec.strip()
             if len(sec_clean) >= 8:

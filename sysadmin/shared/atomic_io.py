@@ -62,10 +62,9 @@ def exclusive_file_lock(
     On Windows (where ``fcntl`` is unavailable) or filesystems that reject locking,
     degrades cleanly to ``thread_lock`` only and invokes ``on_lock_unavailable`` on ``OSError``.
     """
-    if isinstance(path, Path):
-        target = path.expanduser() if str(path).startswith("~") else path
-    else:
-        target = Path(path).expanduser()
+    # Avoid re-wrapping an existing Path via Path(path): on Windows tests that
+    # patch os.name="posix", Path(...) attempts to instantiate PosixPath and raises.
+    target = path.expanduser() if isinstance(path, Path) else Path(path).expanduser()
     lock_path = target.parent / f".{target.name}.lock"
     active_fcntl = fcntl if fcntl_module is _DEFAULT_FCNTL else fcntl_module
     with thread_lock:
@@ -83,12 +82,12 @@ def exclusive_file_lock(
             )
             active_fcntl.flock(lock_fd, active_fcntl.LOCK_EX)
         except OSError as e:
-            if on_lock_unavailable is not None:
-                on_lock_unavailable(e)
             if lock_fd is not None:
                 with contextlib.suppress(OSError):
                     os.close(lock_fd)
                 lock_fd = None
+            if on_lock_unavailable is not None:
+                on_lock_unavailable(e)
         try:
             yield
         finally:
