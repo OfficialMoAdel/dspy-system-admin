@@ -15,22 +15,22 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from sysadmin import cli
-from sysadmin.audit import AuditLogger
-from sysadmin.audit_dataset import audit_to_dspy_examples, extract_verified_incidents
-from sysadmin.escalation import (
+from sysadmin.clients.executor import SecureExecutor
+from sysadmin.plugins import DiskPlugin, SystemdPlugin
+from sysadmin.plugins.base import DomainPlugin, HealthCandidate, IncidentEvent, PluginVerification
+from sysadmin.services.audit_dataset import audit_to_dspy_examples, extract_verified_incidents
+from sysadmin.services.escalation import (
     RemediationTracker,
     send_escalation_alert,
     send_escalation_alert_detailed,
     validate_webhook_url,
 )
-from sysadmin.executor import SecureExecutor
-from sysadmin.forensics import ForensicCollector
-from sysadmin.orchestrator import MultiDomainOrchestrator
-from sysadmin.plugins import DiskPlugin, SystemdPlugin
-from sysadmin.plugins.base import DomainPlugin, HealthCandidate, IncidentEvent, PluginVerification
-from sysadmin.report import format_report, generate_report
-from sysadmin.signatures import ActionDecision, DiagnosisResult
-from sysadmin.state import StateStore, parse_target_key
+from sysadmin.services.orchestrator import MultiDomainOrchestrator
+from sysadmin.services.report import format_report, generate_report
+from sysadmin.services.signatures import ActionDecision, DiagnosisResult
+from sysadmin.storage.audit import AuditLogger
+from sysadmin.storage.forensics import ForensicCollector
+from sysadmin.storage.state import StateStore, parse_target_key
 
 
 class TestRemediationTracker:
@@ -110,13 +110,13 @@ class TestAuditLoggerHardening:
         disk_plugin.verify_result = PluginVerification(recovered=True, details={"space_pct": 62.0})
         executor = SecureExecutor(audit, dry_run=True, automated=True)
         executed_actions: list[tuple[str, str]] = []
-        orig_exec = executor.execute_for_target
+        orig_exec = executor.execute_detailed
 
         def spy_exec(action, target, reason="", **kw):
             executed_actions.append((action, target))
             return orig_exec(action, target, reason, **kw)
 
-        executor.execute_for_target = spy_exec  # type: ignore[method-assign]
+        executor.execute_detailed = spy_exec  # type: ignore[method-assign]
 
         def fake_domain_agent(**_kw):
             return (
@@ -166,10 +166,10 @@ class TestAuditLoggerHardening:
         def fake_chmod(path, mode):
             chmod_calls.append((str(path), mode))
 
-        monkeypatch.setattr("sysadmin.audit.os.name", "posix")
-        monkeypatch.setattr("sysadmin.audit.os.open", fake_os_open)
-        monkeypatch.setattr("sysadmin.audit.os.fdopen", fake_os_fdopen)
-        monkeypatch.setattr("sysadmin.audit.os.chmod", fake_chmod)
+        monkeypatch.setattr("sysadmin.storage.audit.os.name", "posix")
+        monkeypatch.setattr("sysadmin.storage.audit.os.open", fake_os_open)
+        monkeypatch.setattr("sysadmin.storage.audit.os.fdopen", fake_os_fdopen)
+        monkeypatch.setattr("sysadmin.storage.audit.os.chmod", fake_chmod)
 
         assert audit._write({"event": "perm_check"}) is True
         assert open_calls and open_calls[0][2] == 0o600
@@ -310,7 +310,7 @@ class TestOrchestratorSafetyGatesAndLowConfidenceLoop:
 class TestEscalationAlertAndWebhookValidation:
     def test_nonzero_notify_send_without_webhook_returns_false(self):
         failed_proc = subprocess.CompletedProcess(["notify-send"], 1, stdout=b"", stderr=b"no display")
-        with patch("sysadmin.escalation.subprocess.run", return_value=failed_proc):
+        with patch("sysadmin.clients.notifier.subprocess.run", return_value=failed_proc):
             res = send_escalation_alert_detailed("wlP9s9", "3 failures", webhook_url="", dry_run=False)
             ok = send_escalation_alert("wlP9s9", "3 failures", webhook_url="", dry_run=False)
         assert res.notified is False
@@ -325,8 +325,8 @@ class TestEscalationAlertAndWebhookValidation:
     def test_invalid_webhook_schemes_rejected_without_urlopen(self, bad_url):
         assert validate_webhook_url(bad_url) is False
         with (
-            patch("sysadmin.escalation.urllib.request.urlopen") as mock_open,
-            patch("sysadmin.escalation.subprocess.run", side_effect=FileNotFoundError),
+            patch("sysadmin.shared.http.urllib.request.urlopen") as mock_open,
+            patch("sysadmin.clients.notifier.subprocess.run", side_effect=FileNotFoundError),
         ):
             res = send_escalation_alert_detailed("wlP9s9", "test", webhook_url=bad_url, dry_run=False)
         mock_open.assert_not_called()
@@ -344,8 +344,8 @@ class TestEscalationAlertAndWebhookValidation:
                 return False
 
         with (
-            patch("sysadmin.escalation.urllib.request.urlopen", return_value=_FakeResp()),
-            patch("sysadmin.escalation.subprocess.run", return_value=SimpleNamespace(returncode=1)),
+            patch("sysadmin.shared.http.urllib.request.urlopen", return_value=_FakeResp()),
+            patch("sysadmin.clients.notifier.subprocess.run", return_value=SimpleNamespace(returncode=1)),
         ):
             res = send_escalation_alert_detailed(
                 "nginx.service",
@@ -1014,7 +1014,7 @@ class TestShadowModeAndReport:
             shadow=True,
         )
 
-        with patch("sysadmin.executor.subprocess.run") as mock_subproc:
+        with patch("sysadmin.clients.executor.subprocess.run") as mock_subproc:
             assert orch.run_once() == 1
             mock_subproc.assert_not_called()
 
@@ -1120,7 +1120,7 @@ class TestLLMUnavailableResilience:
             clock=lambda: now_box[0],
         )
 
-        with patch("sysadmin.orchestrator.send_escalation_alert_detailed") as mock_alert:
+        with patch("sysadmin.clients.notifier.EscalationNotifier.send_detailed") as mock_alert:
             mock_alert.return_value = SimpleNamespace(notified=True, webhook_notified=True, desktop_notified=False)
             # Failure 1: below threshold (2) -> no llm_unavailable alert yet
             orch.run_once()
@@ -1269,3 +1269,559 @@ class TestForensicSnapshot:
 
         records = [json.loads(ln) for ln in audit_path.read_text(encoding="utf-8").splitlines()]
         assert any(r["event"] == "intent" and r["action"] == "journal_vacuum" for r in records)
+
+
+class TestPhase2FallbackForensicsAndStateRobustness:
+    def test_fallback_escalates_monitor_only_systemd_and_guards_wifi_metrics_and_ratio(self, tmp_path):
+        from sysadmin.services.fallback import FallbackDiagnoser
+
+        fb = FallbackDiagnoser()
+        # #52: Monitor-only systemd crash still produces a diagnosis so PolicyEngine escalates
+        mon_only_event = IncidentEvent(
+            domain="systemd",
+            target="sshd.service",
+            metrics={"unit": "sshd.service", "active_state": "failed"},
+            recent_logs="sshd segfault",
+            auto_remediate_allowed=False,
+        )
+        diag = fb.diagnose(mon_only_event)
+        assert diag is not None and diag.issue_type == "service_crash"
+
+        audit_path = tmp_path / "mon_only_fallback.jsonl"
+        audit = AuditLogger(str(audit_path))
+        exe = SecureExecutor(audit, dry_run=True, allowed_services=["nginx.service"], automated=True)
+        plugin = _StubServicePlugin(target="sshd.service", auto_remediate_allowed=False, logs="sshd segfault")
+        orch = MultiDomainOrchestrator(
+            plugins=[plugin],
+            executor=exe,
+            audit=audit,
+            diagnoser=MagicMock(side_effect=TimeoutError("Ollama down")),
+            cooldown=0.0,
+            post_reset_sleep=0.0,
+            dry_run=True,
+            llm_failure_threshold=1,
+            deterministic_fallback=True,
+        )
+        assert orch.run_once() == 1
+        recs = [json.loads(ln) for ln in audit_path.read_text(encoding="utf-8").splitlines()]
+        assert not any(r["event"] == "intent" for r in recs)
+        assert any(r["event"] == "escalation" and "Monitor Only" in r["reason"] for r in recs)
+
+        # #24: Corrupt WiFi metrics never crash and never falsely trigger wifi_rx_degraded
+        corrupt_wifi = IncidentEvent(
+            domain="wifi",
+            target="wlP9s9",
+            metrics={"state": "up", "rx_mbps": "N/A", "tx_mbps": 120.0},
+            recent_logs="",
+            auto_remediate_allowed=True,
+        )
+        assert fb.diagnose(corrupt_wifi) is None
+
+        # #42: TX/RX ratio guard prevents false positive when rx=8.0, tx=55.0 (ratio=6.875 <= 10.0)
+        ratio_ok_wifi = IncidentEvent(
+            domain="wifi",
+            target="wlP9s9",
+            metrics={"state": "up", "rx_mbps": 8.0, "tx_mbps": 55.0},
+            recent_logs="",
+            auto_remediate_allowed=True,
+        )
+        assert fb.diagnose(ratio_ok_wifi) is None
+
+        ratio_bad_wifi = IncidentEvent(
+            domain="wifi",
+            target="wlP9s9",
+            metrics={"state": "up", "rx_mbps": 5.0, "tx_mbps": 120.0},
+            recent_logs="",
+            auto_remediate_allowed=True,
+        )
+        bad_diag = fb.diagnose(ratio_bad_wifi)
+        assert bad_diag is not None and bad_diag.issue_type == "wifi_rx_degraded"
+
+    def test_forensic_collector_guards_raising_probe_provider_and_non_serializable_metrics(self, tmp_path):
+        def broken_provider(_target: str):
+            raise RuntimeError("boom in custom probe")
+
+        collector = ForensicCollector(
+            output_dir=tmp_path / "forensics",
+            simulate=False,
+            probe_providers={"systemd": broken_provider},
+        )
+        snap_path = collector.capture(
+            incident_id="inc-probe-err",
+            domain="systemd",
+            target="nginx.service",
+            action="service_restart",
+            metrics={"unit": "nginx.service", "path_obj": tmp_path},
+            recent_logs="segfault",
+        )
+        assert snap_path is not None and snap_path.is_file()
+        data = json.loads(snap_path.read_text(encoding="utf-8"))
+        assert "boom in custom probe" in data["probes"]["probe_error"]
+        assert data["metrics"]["path_obj"] == str(tmp_path)
+
+    def test_target_state_and_status_tolerate_corrupt_state_numerics(self, tmp_path):
+        from sysadmin.services.status_service import collect_status_summary, format_status_summary
+
+        state_path = tmp_path / "state.json"
+        audit_path = tmp_path / "audit.jsonl"
+        state_path.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "active_plugins": ["systemd"],
+                    "mode": "enforce",
+                    "targets": {
+                        "systemd:nginx.service": {
+                            "halted": True,
+                            "halted_at": "bad-ts",
+                            "escalated_until": "bad-until",
+                            "last_action_ts": "not-a-float",
+                            "reminder_count": "oops",
+                            "attempts": [{"ts": "bad-attempt-ts", "action": None}],
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        audit_path.write_text(
+            json.dumps({"event": "decision", "domain": "systemd", "target": "nginx.service", "decision": "corrupt"})
+            + "\n",
+            encoding="utf-8",
+        )
+
+        # status_service must tolerate raw corrupt fields directly on disk
+        summary = collect_status_summary(
+            state_path=state_path,
+            audit_path=audit_path,
+            cooldown=300.0,
+            default_domains=["systemd"],
+        )
+        assert summary["active_halts"][0]["reminders"] == 0
+        assert summary["active_halts"][0]["attempts"] == 1
+        rendered = format_status_summary(summary)
+        assert "systemd:nginx.service" in rendered
+
+        # TargetStateCoordinator.load() + RemediationTracker.load_state_dict() must not crash
+        audit = AuditLogger(str(audit_path))
+        exe = SecureExecutor(audit, dry_run=True, allowed_services=["nginx.service"], automated=True)
+        orch = MultiDomainOrchestrator(
+            plugins=[_StubServicePlugin(healthy=True)],
+            executor=exe,
+            audit=audit,
+            diagnoser=MagicMock(),
+            state_store=StateStore(state_path),
+            dry_run=True,
+        )
+        tracker = orch._state_coordinator.get_tracker("systemd", "nginx.service")
+        assert tracker.halted is True
+        assert tracker.halted_at == 0.0
+        assert tracker.reminder_count == 0
+
+    def test_notifier_redacts_invalid_webhook_tokens_and_tolerates_malformed_ipv6(self, caplog):
+        import logging
+
+        from sysadmin.clients.notifier import EscalationNotifier
+
+        secret_url = "htps://hooks.slack.com/services/T00/B00/SUPER_SECRET_TOKEN"
+        with (
+            caplog.at_level(logging.WARNING, logger="sysadmin.clients.notifier"),
+            patch("sysadmin.clients.notifier.subprocess.run", side_effect=FileNotFoundError),
+        ):
+            dry_res = EscalationNotifier(webhook_url=secret_url, dry_run=True).send_detailed(
+                "nginx.service", "crash", domain="systemd"
+            )
+            live_res = EscalationNotifier(webhook_url=secret_url, dry_run=False).send_detailed(
+                "nginx.service", "crash", domain="systemd"
+            )
+            ipv6_dry = EscalationNotifier(webhook_url="http://[::1", dry_run=True).send_detailed(
+                "nginx.service", "crash", domain="systemd"
+            )
+            ipv6_live = EscalationNotifier(webhook_url="http://[::1", dry_run=False).send_detailed(
+                "nginx.service", "crash", domain="systemd"
+            )
+
+        assert dry_res.webhook_notified is False
+        assert live_res.webhook_notified is False
+        assert ipv6_dry.webhook_notified is False
+        assert ipv6_live.webhook_notified is False
+        joined = "\n".join(caplog.messages)
+        assert "SUPER_SECRET_TOKEN" not in joined
+        assert "htps://hooks.slack.com/<redacted>" in joined
+
+    def test_notifier_redacts_live_webhook_exception_secrets_and_keeps_http_status(self, caplog):
+        import logging
+        import urllib.error
+
+        from sysadmin.clients.notifier import EscalationNotifier
+
+        live_secret_url = "https://hooks.slack.com/services/T11/B22/LIVE_SECRET_TOKEN"
+
+        def failing_post_secret(_url, _payload, timeout=5.0):
+            raise RuntimeError(f"transport failed for {live_secret_url}?bearer=XYZ\x1b[31m")
+
+        def failing_post_http(_url, _payload, timeout=5.0):
+            raise urllib.error.HTTPError(
+                live_secret_url,
+                503,
+                "Service Unavailable",
+                hdrs=None,  # type: ignore[arg-type]
+                fp=None,
+            )
+
+        with (
+            caplog.at_level(logging.WARNING, logger="sysadmin.clients.notifier"),
+            patch("sysadmin.clients.notifier.subprocess.run", side_effect=FileNotFoundError),
+        ):
+            res_secret = EscalationNotifier(
+                webhook_url=live_secret_url,
+                dry_run=False,
+                http_post=failing_post_secret,
+            ).send_detailed("nginx.service", "crash", domain="systemd")
+            res_http = EscalationNotifier(
+                webhook_url=live_secret_url,
+                dry_run=False,
+                http_post=failing_post_http,
+            ).send_detailed("nginx.service", "crash", domain="systemd")
+
+        assert res_secret.webhook_notified is False
+        assert res_http.webhook_notified is False
+        joined = "\n".join(caplog.messages)
+        assert "LIVE_SECRET_TOKEN" not in joined
+        assert "bearer=XYZ" not in joined
+        assert "https://hooks.slack.com/<redacted>" in joined
+        assert "HTTP 503" in joined
+        assert all(not any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in m) for m in caplog.messages)
+
+    def test_reminder_backoff_bounds_tampered_and_large_reminder_counts(self):
+        from sysadmin.services.escalation import MAX_REMINDER_COUNT, MAX_REMINDER_INTERVAL, RemediationTracker
+
+        tracker = RemediationTracker(escalation_cooldown=1800.0, halt_until_ack=True)
+        tracker.load_state_dict({"halted": True, "reminder_count": 10**4000})
+        assert tracker.reminder_count == MAX_REMINDER_COUNT
+        backoff = tracker.record_reminder(now=1000.0)
+        assert backoff == MAX_REMINDER_INTERVAL
+        assert tracker.reminder_count == MAX_REMINDER_COUNT + 1
+
+        long_running = RemediationTracker(escalation_cooldown=1800.0, halt_until_ack=True)
+        long_running.load_state_dict({"halted": True, "reminder_count": 5000})
+        assert long_running.record_reminder(now=2000.0) == MAX_REMINDER_INTERVAL
+        assert long_running.reminder_count == 5001
+
+    def test_forensic_collector_sanitizes_lone_surrogates_and_catches_serialization_errors(self, tmp_path):
+        collector = ForensicCollector(output_dir=tmp_path / "forensics", simulate=True)
+        snap = collector.capture(
+            incident_id="inc-surrogate",
+            domain="systemd",
+            target="nginx.service",
+            action="service_restart",
+            metrics={"bad_path": "bad-\udc80-bytes"},
+            recent_logs="log-\ud800-tail",
+        )
+        assert snap is not None and snap.is_file()
+        parsed = json.loads(snap.read_text(encoding="utf-8"))
+        assert parsed["metrics"]["bad_path"] == "bad-?-bytes"
+        assert parsed["recent_logs"] == "log-?-tail"
+
+        class _BoomStr:
+            def __str__(self) -> str:
+                raise RuntimeError("unstringifiable")
+
+        cyclic: dict[str, object] = {}
+        cyclic["self"] = cyclic
+        assert (
+            collector.capture(
+                incident_id="inc-cyclic",
+                domain="systemd",
+                target="nginx.service",
+                action="service_restart",
+                metrics=cyclic,
+            )
+            is None
+        )
+        assert (
+            collector.capture(
+                incident_id="inc-boomstr",
+                domain="systemd",
+                target="nginx.service",
+                action="service_restart",
+                metrics={"bad": _BoomStr()},
+            )
+            is None
+        )
+
+    def test_state_store_ack_path_formatting_and_one_time_lock_warning(self, tmp_path, monkeypatch, caplog):
+        import logging
+        from types import SimpleNamespace
+
+        from sysadmin.shared import atomic_io
+        from sysadmin.storage import state as state_mod
+
+        state_path = tmp_path / "state.json"
+        store = StateStore(state_path)
+        assert not hasattr(store, "_lock_path")
+        assert not hasattr(state_mod, "fcntl")
+
+        ok, msg = store.ack("systemd:missing.service")
+        assert ok is False
+        assert msg == f"Target 'systemd:missing.service' not found in {state_path}."
+
+        ok_raw, msg_raw, mod_raw = StateStore.clear_halt_in_state({"targets": {}}, "systemd:missing.service")
+        assert (ok_raw, msg_raw, mod_raw) == (False, "Target 'systemd:missing.service' not found.", False)
+
+        fake_fcntl = SimpleNamespace(
+            LOCK_EX=2,
+            LOCK_UN=8,
+            flock=MagicMock(side_effect=OSError("locking unsupported")),
+        )
+        monkeypatch.setattr(atomic_io, "fcntl", fake_fcntl)
+        with caplog.at_level(logging.WARNING, logger="sysadmin.storage.state"):
+            assert store.save({"targets": {}}) is True
+            assert store.save({"targets": {}}) is True
+
+        lock_warnings = [r for r in caplog.records if "file lock unavailable" in r.getMessage()]
+        assert len(lock_warnings) == 1
+
+    def test_escalate_only_issue_types_synced_with_policy_and_escalates_service_dependency_error(self, tmp_path):
+        from sysadmin.services.orchestrator import ESCALATE_ONLY_ISSUE_TYPES
+        from sysadmin.services.policy import DOMAIN_ISSUE_TO_ACTION
+
+        expected = frozenset(
+            issue_type
+            for domain_map in DOMAIN_ISSUE_TO_ACTION.values()
+            for issue_type, action in domain_map.items()
+            if action is None
+        )
+        assert expected == ESCALATE_ONLY_ISSUE_TYPES
+        assert "service_dependency_error" in ESCALATE_ONLY_ISSUE_TYPES
+
+        audit_path = tmp_path / "dep_err.jsonl"
+        audit = AuditLogger(str(audit_path))
+        exe = SecureExecutor(audit, dry_run=True, allowed_services=["nginx.service"], automated=True)
+        plugin = _StubServicePlugin(target="nginx.service", auto_remediate_allowed=True)
+
+        def legacy_domain_agent(**_kwargs):
+            return (
+                DiagnosisResult(issue_detected=True, issue_type="service_dependency_error", severity="critical"),
+                ActionDecision(action="none", confidence=0.5),
+                "upstream database socket missing",
+            )
+
+        orch = MultiDomainOrchestrator(
+            plugins=[plugin],
+            executor=exe,
+            audit=audit,
+            domain_agent=legacy_domain_agent,
+            cooldown=0.0,
+            post_reset_sleep=0.0,
+            dry_run=True,
+        )
+        event = IncidentEvent(
+            domain="systemd",
+            target="nginx.service",
+            metrics={"unit": "nginx.service", "active_state": "failed"},
+            recent_logs="dependency failed",
+            auto_remediate_allowed=True,
+        )
+        assert orch.handle_event(event) == "escalated"
+
+    def test_audit_logger_thread_safe_concurrent_writes_surrogate_sanitization_and_posix_fd_cleanup(
+        self, tmp_path, monkeypatch
+    ):
+        import os
+        import threading
+
+        from sysadmin.storage import audit as audit_mod
+
+        audit_path = tmp_path / "concurrent_audit.jsonl"
+        logger = AuditLogger(str(audit_path), max_bytes=1200, backup_count=5)
+
+        results: list[bool] = []
+        results_lock = threading.Lock()
+        barrier = threading.Barrier(6)
+
+        def worker(tid: int) -> None:
+            barrier.wait()
+            for seq in range(20):
+                ok = logger._write({"event": "error", "stage": f"worker:{tid}", "error": f"msg-{tid}-{seq}-" + ("a" * 30)})
+                with results_lock:
+                    results.append(ok)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        assert len(results) == 120
+        assert all(results)
+        # Every line across active log and rotated backups must be valid, uncorrupted JSON
+        log_files = [audit_path] + [tmp_path / f"concurrent_audit.jsonl.{i}" for i in range(1, 6)]
+        parsed_count = 0
+        for lf in log_files:
+            if lf.is_file():
+                for line in lf.read_text(encoding="utf-8").splitlines():
+                    parsed = json.loads(line)
+                    assert parsed["event"] == "error"
+                    parsed_count += 1
+        assert parsed_count > 0
+
+        # Lone surrogates sanitize cleanly; cyclic payload degrades to False instead of raising
+        surrogate_path = tmp_path / "surrogate_audit.jsonl"
+        s_logger = AuditLogger(str(surrogate_path))
+        s_logger.log_error("probe", "bad-\udc80-bytes")
+        rec = json.loads(surrogate_path.read_text(encoding="utf-8").splitlines()[0])
+        assert rec["error"] == "bad-?-bytes"
+
+        cyclic: dict[str, object] = {}
+        cyclic["self"] = cyclic
+        assert s_logger._write({"event": "custom", "bad": cyclic}) is False
+
+        # Simulated POSIX: failing os.fdopen must close raw fd via os.close and return False
+        failed_fds: list[int] = []
+        closed_fds: list[int] = []
+        real_close = os.close
+
+        def tracking_close(fd: int) -> None:
+            closed_fds.append(fd)
+            real_close(fd)
+
+        def failing_fdopen(fd: int, *_args, **_kwargs):
+            failed_fds.append(fd)
+            raise ValueError("simulated fdopen failure")
+
+        monkeypatch.setattr(audit_mod, "is_posix", lambda: True)
+        monkeypatch.setattr(audit_mod.os, "fdopen", failing_fdopen)
+        monkeypatch.setattr(audit_mod.os, "close", tracking_close)
+        assert s_logger._write({"event": "error", "stage": "posix", "error": "should close fd"}) is False
+        assert len(failed_fds) == 1
+        assert failed_fds[0] in closed_fds
+
+    def test_audit_logger_shared_path_lock_weakref_eviction_and_posix_flock(self, tmp_path, monkeypatch, caplog):
+        import gc
+        import logging
+        import threading
+        from types import SimpleNamespace
+
+        from sysadmin.shared import atomic_io
+        from sysadmin.storage import audit as audit_mod
+
+        audit_dir = tmp_path / "logs"
+        audit_dir.mkdir()
+        audit_path = audit_dir / "shared_audit.jsonl"
+        alt_path = audit_dir / ".." / "logs" / "shared_audit.jsonl"
+
+        logger_a = AuditLogger(str(audit_path), max_bytes=1200, backup_count=5)
+        logger_b = AuditLogger(str(alt_path), max_bytes=1200, backup_count=5)
+        assert logger_a._lock is logger_b._lock
+        resolved_key = audit_path.resolve(strict=False)
+        assert resolved_key in audit_mod._PATH_LOCKS
+
+        results: list[bool] = []
+        results_lock = threading.Lock()
+        barrier = threading.Barrier(6)
+
+        def worker(tid: int, active: AuditLogger) -> None:
+            barrier.wait()
+            for seq in range(20):
+                ok = active._write(
+                    {"event": "error", "stage": f"multi:{tid}", "error": f"msg-{tid}-{seq}-" + ("b" * 30)}
+                )
+                with results_lock:
+                    results.append(ok)
+
+        threads = [threading.Thread(target=worker, args=(i, logger_a if i % 2 == 0 else logger_b)) for i in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        assert len(results) == 120
+        assert all(results)
+        log_files = [audit_path] + [audit_dir / f"shared_audit.jsonl.{i}" for i in range(1, 6)]
+        parsed_count = 0
+        for lf in log_files:
+            if lf.is_file():
+                for line in lf.read_text(encoding="utf-8").splitlines():
+                    parsed = json.loads(line)
+                    assert parsed["event"] == "error"
+                    parsed_count += 1
+        assert parsed_count > 0
+
+        # Ordering check: flock LOCK_EX wraps _rotate_if_needed(), followed by LOCK_UN
+        events: list[str] = []
+        fake_fcntl = SimpleNamespace(
+            LOCK_EX=2,
+            LOCK_UN=8,
+            flock=lambda _fd, op: events.append("LOCK_EX" if op == 2 else "LOCK_UN"),
+        )
+        orig_rotate = logger_a._rotate_if_needed
+
+        def tracking_rotate(incoming_bytes: int) -> None:
+            events.append("rotate")
+            orig_rotate(incoming_bytes)
+
+        monkeypatch.setattr(atomic_io, "fcntl", fake_fcntl)
+        monkeypatch.setattr(logger_a, "_rotate_if_needed", tracking_rotate)
+        assert logger_a._write({"event": "error", "stage": "order", "error": "ok"}) is True
+        assert events == ["LOCK_EX", "rotate", "LOCK_UN"]
+
+        # Rotation chmod check uses shared is_posix() helper
+        rot_path = audit_dir / "rot_chmod.jsonl"
+        rot_logger = AuditLogger(str(rot_path), max_bytes=10, backup_count=2)
+        rot_path.write_text('{"event":"old"}\n', encoding="utf-8")
+        chmod_calls: list[tuple[str, int]] = []
+        monkeypatch.setattr(audit_mod, "is_posix", lambda: True)
+        monkeypatch.setattr(audit_mod.os, "chmod", lambda p, m: chmod_calls.append((str(p), m)))
+        rot_logger._rotate_if_needed(20)
+        assert any(path.endswith("rot_chmod.jsonl.1") and mode == 0o600 for path, mode in chmod_calls)
+
+        # Degrades cleanly with a single warning when flock raises OSError
+        warn_path = audit_dir / "warn_flock.jsonl"
+        warn_logger = AuditLogger(str(warn_path))
+        failing_fcntl = SimpleNamespace(
+            LOCK_EX=2,
+            LOCK_UN=8,
+            flock=MagicMock(side_effect=OSError("flock unsupported")),
+        )
+        monkeypatch.setattr(atomic_io, "fcntl", failing_fcntl)
+        with caplog.at_level(logging.WARNING, logger="sysadmin.storage.audit"):
+            assert warn_logger._write({"event": "error", "stage": "warn", "error": "first"}) is True
+            assert warn_logger._write({"event": "error", "stage": "warn", "error": "second"}) is True
+        lock_warnings = [r for r in caplog.records if "AuditLogger file lock unavailable" in r.getMessage()]
+        assert len(lock_warnings) == 1
+
+        # Dropping all instances allows WeakValueDictionary to evict unused path locks
+        ephemeral_path = audit_dir / "ephemeral_audit.jsonl"
+        ephemeral_key = ephemeral_path.resolve(strict=False)
+        ephemeral_logger = AuditLogger(str(ephemeral_path))
+        assert ephemeral_key in audit_mod._PATH_LOCKS
+        del ephemeral_logger
+        gc.collect()
+        assert ephemeral_key not in audit_mod._PATH_LOCKS
+
+    def test_state_store_load_guards_non_finite_bool_and_negative_schema_version(self, tmp_path):
+        from sysadmin.shared.audit_io import parse_non_negative_int
+        from sysadmin.storage.state import STATE_SCHEMA_VERSION
+
+        assert parse_non_negative_int(10**5000, 0) == 10**5000
+        assert parse_non_negative_int("9" * 5000, 0) == 0
+        assert parse_non_negative_int(None, 7) == 7
+        assert parse_non_negative_int("", 7) == 7
+        assert parse_non_negative_int(10.0, 0) == 10
+        assert parse_non_negative_int(10.9, 7) == 7
+        assert parse_non_negative_int(-1, 7) == 7
+        assert parse_non_negative_int(True, 7) == 7
+
+        state_path = tmp_path / "version_state.json"
+        store = StateStore(state_path)
+        for raw_ver in ("Infinity", "-Infinity", "NaN", "true", "false", "-3", "2.7"):
+            state_path.write_text(f'{{"version": {raw_ver}, "targets": {{}}}}', encoding="utf-8")
+            assert store.load()["version"] == STATE_SCHEMA_VERSION
+
+        state_path.write_text('{"version": "2", "targets": {}}', encoding="utf-8")
+        assert store.load()["version"] == 2
+        state_path.write_text('{"version": 0, "targets": {}}', encoding="utf-8")
+        assert store.load()["version"] == 0
+
+

@@ -8,16 +8,16 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from sysadmin import cli
-from sysadmin.audit import AuditLogger
+from sysadmin.clients.executor import SecureExecutor
 from sysadmin.config import AppConfig
-from sysadmin.correlation import DEFAULT_CORRELATION_WINDOW, EventCorrelator
-from sysadmin.executor import SecureExecutor
-from sysadmin.incidents import query_incidents
-from sysadmin.orchestrator import MultiDomainOrchestrator
 from sysadmin.plugins.base import DomainPlugin, HealthCandidate, IncidentEvent, PluginVerification
-from sysadmin.report import format_report, generate_report
-from sysadmin.signatures import DiagnosisResult
-from sysadmin.state import StateStore
+from sysadmin.services.correlation import DEFAULT_CORRELATION_WINDOW, EventCorrelator
+from sysadmin.services.incidents import query_incidents
+from sysadmin.services.orchestrator import MultiDomainOrchestrator
+from sysadmin.services.report import format_report, generate_report
+from sysadmin.services.signatures import DiagnosisResult
+from sysadmin.storage.audit import AuditLogger
+from sysadmin.storage.state import StateStore
 
 
 class _ControllablePlugin(DomainPlugin):
@@ -194,7 +194,7 @@ class TestCrossDomainCausalPriorityAndHolding:
             clock=lambda: clock[0],
         )
 
-        with patch("sysadmin.orchestrator.send_escalation_alert_detailed") as mock_alert:
+        with patch("sysadmin.clients.notifier.EscalationNotifier.send_detailed") as mock_alert:
             mock_alert.return_value = SimpleNamespace(notified=True, webhook_notified=True, desktop_notified=False)
 
             # Tick 1: disk escalates -> nginx.service is HELD (no collect_context, no restart!)
@@ -272,7 +272,7 @@ class TestCrossDomainCausalPriorityAndHolding:
             dry_run=True,
             clock=lambda: clock[0],
         )
-        with patch("sysadmin.orchestrator.send_escalation_alert_detailed") as mock_alert:
+        with patch("sysadmin.clients.notifier.EscalationNotifier.send_detailed") as mock_alert:
             mock_alert.return_value = SimpleNamespace(notified=True, webhook_notified=True, desktop_notified=False)
             orch1.run_once()
 
@@ -348,7 +348,7 @@ class TestAggregationWindow:
             clock=lambda: clock[0],
         )
 
-        with patch("sysadmin.orchestrator.send_escalation_alert_detailed") as mock_alert:
+        with patch("sysadmin.clients.notifier.EscalationNotifier.send_detailed") as mock_alert:
             mock_alert.return_value = SimpleNamespace(notified=True, webhook_notified=True, desktop_notified=False)
 
             # t=5000: postgresql fails, disk quiet -> buffered inside 12s window
@@ -541,8 +541,8 @@ class TestShadowModeAndConfigCliCorrelation:
                 pass
 
         with (
-            patch("sysadmin.agent.configure_lm"),
-            patch("sysadmin.orchestrator.MultiDomainOrchestrator", FakeOrch),
+            patch("sysadmin.services.agent.configure_lm"),
+            patch("sysadmin.services.orchestrator.MultiDomainOrchestrator", FakeOrch),
             patch.object(
                 sys,
                 "argv",
@@ -568,8 +568,8 @@ class TestShadowModeAndConfigCliCorrelation:
         assert captured["kwargs"]["enable_correlation"] is True
 
         with (
-            patch("sysadmin.agent.configure_lm"),
-            patch("sysadmin.orchestrator.MultiDomainOrchestrator", FakeOrch),
+            patch("sysadmin.services.agent.configure_lm"),
+            patch("sysadmin.services.orchestrator.MultiDomainOrchestrator", FakeOrch),
             patch.object(
                 sys,
                 "argv",

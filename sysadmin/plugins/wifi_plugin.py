@@ -3,17 +3,17 @@ from __future__ import annotations
 
 from typing import ClassVar
 
-from ..constants import (
+from ..config.constants import (
     DEFAULT_GATEWAY,
     DEFAULT_INTERFACE,
     DEFAULT_MAX_FAILURES,
     KNOWN_WIFI_ISSUES,
     REMEDIATION_TIERS,
 )
-from ..log_collector import LogCollector, SimulatedLogCollector
-from ..monitor import NetworkMonitor, SimulatedNetworkMonitor
-from ..verifier import NetworkVerifier, SimulatedNetworkVerifier
+from ..shared.log_collector import LogCollector, SimulatedLogCollector
 from .base import DomainPlugin, HealthCandidate, IncidentEvent, PluginVerification
+from .monitor import NetworkMonitor, SimulatedNetworkMonitor
+from .verifier import NetworkVerifier, SimulatedNetworkVerifier
 
 
 class WiFiPlugin(DomainPlugin):

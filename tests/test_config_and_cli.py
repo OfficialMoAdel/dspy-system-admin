@@ -19,17 +19,17 @@ except ModuleNotFoundError:  # pragma: no cover - Python 3.10 fallback
 
 import sysadmin
 from sysadmin import cli
-from sysadmin.audit import AuditLogger
 from sysadmin.cli import cmd_daemon
+from sysadmin.clients.executor import SecureExecutor
 from sysadmin.config import AppConfig
-from sysadmin.doctor import format_doctor_report, has_failures, run_doctor
-from sysadmin.executor import SecureExecutor
-from sysadmin.monitor import Metrics
 from sysadmin.plugins.disk_plugin import DiskPlugin
+from sysadmin.plugins.monitor import Metrics
 from sysadmin.plugins.systemd_plugin import SystemdPlugin
+from sysadmin.plugins.verifier import VerificationResult
 from sysadmin.plugins.wifi_plugin import WiFiPlugin
-from sysadmin.signatures import DiagnosisResult
-from sysadmin.verifier import VerificationResult
+from sysadmin.services.doctor import format_doctor_report, has_failures, run_doctor
+from sysadmin.services.signatures import DiagnosisResult
+from sysadmin.storage.audit import AuditLogger
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -67,7 +67,7 @@ def _read_audit(path) -> list[dict]:
 class TestClosedLoopAndEscalationDaemon:
     def test_disallowed_interface_exits_before_lm_config(self, tmp_path):
         args = _make_args(tmp_path, interface="eth0")
-        with patch("sysadmin.agent.configure_lm") as mock_cfg:
+        with patch("sysadmin.services.agent.configure_lm") as mock_cfg:
             with pytest.raises(SystemExit) as exc:
                 cmd_daemon(args)
             assert exc.value.code == 2
@@ -79,10 +79,10 @@ class TestClosedLoopAndEscalationDaemon:
         diag = DiagnosisResult(issue_detected=True, issue_type="wifi_rx_degraded", severity="critical")
         fake_diagnoser = MagicMock(return_value=diag)
 
-        with patch("sysadmin.agent.configure_lm"):
-            with patch("sysadmin.agent.IncidentDiagnoser", return_value=fake_diagnoser):
+        with patch("sysadmin.services.agent.configure_lm"):
+            with patch("sysadmin.services.agent.IncidentDiagnoser", return_value=fake_diagnoser):
                 with patch(
-                    "sysadmin.monitor.SimulatedNetworkMonitor._default_scenario",
+                    "sysadmin.plugins.monitor.SimulatedNetworkMonitor._default_scenario",
                     return_value=bad_samples,
                 ):
                     cmd_daemon(args)
@@ -116,14 +116,14 @@ class TestClosedLoopAndEscalationDaemon:
         fake_diagnoser = MagicMock(return_value=diag)
         failed_ver = VerificationResult(False, Metrics("wlP9s9", "up", 6.0, 258.0, -45), False)
 
-        with patch("sysadmin.agent.configure_lm"):
-            with patch("sysadmin.agent.IncidentDiagnoser", return_value=fake_diagnoser):
+        with patch("sysadmin.services.agent.configure_lm"):
+            with patch("sysadmin.services.agent.IncidentDiagnoser", return_value=fake_diagnoser):
                 with patch(
-                    "sysadmin.monitor.SimulatedNetworkMonitor._default_scenario",
+                    "sysadmin.plugins.monitor.SimulatedNetworkMonitor._default_scenario",
                     return_value=bad_samples,
                 ):
                     with patch(
-                        "sysadmin.verifier.SimulatedNetworkVerifier.verify",
+                        "sysadmin.plugins.verifier.SimulatedNetworkVerifier.verify",
                         return_value=failed_ver,
                     ):
                         cmd_daemon(args)
@@ -181,6 +181,25 @@ class TestAppConfigAndEnvFile:
             environ={"LLM_MODEL": "ollama_chat/os-model"},
         )
         assert cfg3.llm_model == "ollama_chat/os-model"
+
+    def test_parse_env_file_falls_back_to_package_root_from_other_cwd(self, tmp_path, monkeypatch):
+        from sysadmin.shared import env_io
+
+        assert env_io._PACKAGE_ROOT == REPO_ROOT
+
+        fake_root = tmp_path / "fake_repo"
+        fake_root.mkdir()
+        root_env = fake_root / ".env"
+        root_env.write_text("LLM_MODEL=ollama_chat/root-fallback-model\n", encoding="utf-8")
+
+        other_cwd = tmp_path / "other_cwd"
+        other_cwd.mkdir()
+        monkeypatch.setattr(env_io, "_PACKAGE_ROOT", fake_root)
+        monkeypatch.chdir(other_cwd)
+
+        resolved, values = env_io.parse_env_file(None)
+        assert resolved == root_env
+        assert values["LLM_MODEL"] == "ollama_chat/root-fallback-model"
 
     def test_daemon_env_file_ignores_conflicting_cwd_env(self, tmp_path, monkeypatch):
         cwd_dir = tmp_path / "unrelated_cwd"
@@ -254,8 +273,8 @@ class TestAppConfigAndEnvFile:
                 pass
 
         with (
-            patch("sysadmin.agent.configure_lm", side_effect=fake_configure_lm),
-            patch("sysadmin.orchestrator.MultiDomainOrchestrator", FakeOrch),
+            patch("sysadmin.services.agent.configure_lm", side_effect=fake_configure_lm),
+            patch("sysadmin.services.orchestrator.MultiDomainOrchestrator", FakeOrch),
             patch.object(
                 sys,
                 "argv",
@@ -336,12 +355,12 @@ class TestGracefulSignalHandling:
 import signal, subprocess, sys, threading, time
 from pathlib import Path
 from unittest.mock import patch
-from sysadmin.audit import AuditLogger
+from sysadmin.storage.audit import AuditLogger
 from sysadmin.cli import _install_signal_handlers, _restore_signal_handlers
-from sysadmin.executor import SecureExecutor
-from sysadmin.orchestrator import MultiDomainOrchestrator
+from sysadmin.clients.executor import SecureExecutor
+from sysadmin.services.orchestrator import MultiDomainOrchestrator
 from sysadmin.plugins.base import DomainPlugin, IncidentEvent, PluginVerification
-from sysadmin.signatures import ActionDecision, DiagnosisResult
+from sysadmin.services.signatures import ActionDecision, DiagnosisResult
 
 steps_file = Path({str(steps_path)!r})
 audit = AuditLogger({str(audit_path)!r})
@@ -398,7 +417,7 @@ def fake_run(cmd, **_kw):
 
 prev = _install_signal_handlers(orch.stop)
 try:
-    with patch("sysadmin.executor.subprocess.run", side_effect=fake_run):
+    with patch("sysadmin.clients.executor.subprocess.run", side_effect=fake_run):
         orch.run_loop(max_cycles=10)
 finally:
     _restore_signal_handlers(prev)
@@ -578,12 +597,116 @@ class TestDoctorPreflight:
         assert "ollama pull qwen3:1.7b" in by_name["llm_endpoint"].fix
 
         with (
-            patch("sysadmin.doctor.run_doctor", return_value=results),
+            patch("sysadmin.services.doctor.run_doctor", return_value=results),
             patch.object(sys, "argv", ["sysadmin", "doctor"]),
             pytest.raises(SystemExit) as exc,
         ):
             cli.main()
         assert exc.value.code == 0
+
+    def test_doctor_fails_with_actionable_config_fix_on_non_service_allowed_units(self):
+        cfg = AppConfig(domains=["systemd"], allowed_services=["nginx", "backup.timer"])
+        run_cmd = MagicMock(return_value=(0, "", ""))
+        results = run_doctor(
+            cfg,
+            service_user="sysadmin-agent",
+            run_cmd=run_cmd,
+            which_fn=lambda name: f"/usr/bin/{name}",
+            http_get=lambda _u, _t: (200, json.dumps({"models": [{"name": "qwen3:1.7b"}]})),
+            get_groups_fn=lambda _u: {"systemd-journal"},
+            platform_name="Linux",
+        )
+        by_name = {r.name: r for r in results}
+        assert by_name["sudoers_rules"].status == "FAIL"
+        assert "backup.timer" in by_name["sudoers_rules"].detail
+        assert ".service" in by_name["sudoers_rules"].detail
+        assert "SYSADMIN_ALLOWED_SERVICES" in by_name["sudoers_rules"].fix
+        assert "sysadmin generate-sudoers" not in by_name["sudoers_rules"].fix
+
+    def test_doctor_invalid_units_and_missing_rules_report_counts_and_skip_blanks(self):
+        invalid_cfg = AppConfig(
+            domains=["systemd"],
+            allowed_services=["nginx", "backup.timer", "nginx service", "foo;bar.service", "web*.service", "app.socket"],
+        )
+        res_invalid = run_doctor(
+            invalid_cfg,
+            service_user="sysadmin-agent",
+            run_cmd=MagicMock(return_value=(0, "", "")),
+            which_fn=lambda name: f"/usr/bin/{name}",
+            http_get=lambda _u, _t: (200, json.dumps({"models": [{"name": "qwen3:1.7b"}]})),
+            get_groups_fn=lambda _u: {"systemd-journal"},
+            platform_name="Linux",
+        )
+        sudo_invalid = {r.name: r for r in res_invalid}["sudoers_rules"]
+        assert sudo_invalid.status == "FAIL"
+        assert "backup.timer, nginx service, foo;bar.service (+2 more)" in sudo_invalid.detail
+        assert "nginx service.service" not in sudo_invalid.detail
+        assert "without spaces, wildcards, or metacharacters" in sudo_invalid.detail
+        assert "spaces, wildcards, or invalid characters" in sudo_invalid.fix
+
+        # Blank/whitespace entries are skipped identically to generate_sudoers()
+        blank_cfg = AppConfig(domains=["systemd"], allowed_services=["nginx", "", "   "])
+        res_blank = run_doctor(
+            blank_cfg,
+            service_user="sysadmin-agent",
+            run_cmd=MagicMock(return_value=(0, "/usr/bin/systemctl restart nginx.service\n", "")),
+            which_fn=lambda name: f"/usr/bin/{name}",
+            http_get=lambda _u, _t: (200, json.dumps({"models": [{"name": "qwen3:1.7b"}]})),
+            get_groups_fn=lambda _u: {"systemd-journal"},
+            platform_name="Linux",
+        )
+        sudo_blank = {r.name: r for r in res_blank}["sudoers_rules"]
+        assert sudo_blank.status == "OK"
+
+        # 5 missing sudoers rules report (+2 more)
+        missing_cfg = AppConfig(
+            domains=["systemd"],
+            allowed_services=["svc1", "svc2", "svc3", "svc4", "svc5"],
+        )
+        res_missing = run_doctor(
+            missing_cfg,
+            service_user="sysadmin-agent",
+            run_cmd=MagicMock(return_value=(0, "", "")),
+            which_fn=lambda name: f"/usr/bin/{name}",
+            http_get=lambda _u, _t: (200, json.dumps({"models": [{"name": "qwen3:1.7b"}]})),
+            get_groups_fn=lambda _u: {"systemd-journal"},
+            platform_name="Linux",
+        )
+        sudo_missing = {r.name: r for r in res_missing}["sudoers_rules"]
+        assert sudo_missing.status == "FAIL"
+        assert "Missing 5 expected NOPASSWD sudo rule(s):" in sudo_missing.detail
+        assert "(+2 more)" in sudo_missing.detail
+
+    def test_cli_generate_sudoers_respects_env_domains_and_cli_override(self, tmp_path, monkeypatch, capsys):
+        env_file = tmp_path / "sysadmin.env"
+        env_file.write_text(
+            "SYSADMIN_DOMAINS=wifi,systemd\n"
+            "SYSADMIN_WIFI_INTERFACE=wlan0\n"
+            "SYSADMIN_ALLOWED_SERVICES=nginx.service\n",
+            encoding="utf-8",
+        )
+        monkeypatch.delenv("SYSADMIN_DOMAINS", raising=False)
+        monkeypatch.delenv("SYSADMIN_WIFI_INTERFACE", raising=False)
+        monkeypatch.delenv("SYSADMIN_ALLOWED_SERVICES", raising=False)
+
+        with patch.object(sys, "argv", ["sysadmin", "generate-sudoers", "--env-file", str(env_file)]):
+            cli.main()
+        out_env = capsys.readouterr().out
+        assert "SYSADMIN_WIFI_L1" in out_env
+        assert "wlan0" in out_env
+        assert "SYSADMIN_SYSTEMD" in out_env
+        assert "SYSADMIN_DISK" not in out_env
+
+        with patch.object(
+            sys,
+            "argv",
+            ["sysadmin", "generate-sudoers", "--env-file", str(env_file), "--domains", "disk"],
+        ):
+            cli.main()
+        out_cli = capsys.readouterr().out
+        assert "SYSADMIN_DISK" in out_cli
+        assert "SYSADMIN_WIFI_L1" not in out_cli
+        assert "SYSADMIN_SYSTEMD" not in out_cli
 
 
 class TestServerFirstIdentityAndLinuxCI:
@@ -610,3 +733,23 @@ class TestServerFirstIdentityAndLinuxCI:
         assert "rockylinux:9" in content
         assert "visudo -cf -" in content
         assert "parse_df_percent" in content
+
+    def test_parse_env_file_skips_unmarked_default_root_outside_source_checkout(self, tmp_path, monkeypatch):
+        from sysadmin.shared import env_io
+
+        fake_site_packages = tmp_path / "site-packages"
+        fake_site_packages.mkdir()
+        (fake_site_packages / ".env").write_text("LLM_MODEL=wrong/unrelated\n", encoding="utf-8")
+
+        empty_cwd = tmp_path / "empty_cwd"
+        empty_cwd.mkdir()
+
+        # When both _DEFAULT_REPO_ROOT and _PACKAGE_ROOT point to a dir without pyproject.toml
+        # (e.g. site-packages), fallback must NOT load an unrelated .env there.
+        monkeypatch.setattr(env_io, "_DEFAULT_REPO_ROOT", fake_site_packages)
+        monkeypatch.setattr(env_io, "_PACKAGE_ROOT", fake_site_packages)
+        monkeypatch.chdir(empty_cwd)
+
+        resolved, values = env_io.parse_env_file(None)
+        assert resolved is None
+        assert values == {}

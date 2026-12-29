@@ -11,21 +11,22 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from sysadmin import cli
-from sysadmin import optimize as opt_mod
-from sysadmin.audit import AuditLogger
-from sysadmin.audit_dataset import (
+from sysadmin.plugins.watchdog import ping as watchdog_ping
+from sysadmin.plugins.watchdog import reset_wifi as watchdog_reset_wifi
+from sysadmin.services import optimize as opt_mod
+from sysadmin.services.audit_dataset import (
     audit_to_dspy_examples,
     export_audit_dataset,
     extract_verified_incidents,
 )
-from sysadmin.dataset import (
+from sysadmin.services.dataset import (
     build_splits,
     build_three_way_splits,
     generate_examples,
     generate_multidomain_eval_cases,
     split_multidomain_eval_cases,
 )
-from sysadmin.optimize import (
+from sysadmin.services.optimize import (
     agent_metric,
     diagnoser_metric,
     evaluate_module,
@@ -33,10 +34,9 @@ from sysadmin.optimize import (
     gepa_diagnoser_feedback_metric,
     run_optimization,
 )
-from sysadmin.signatures import ActionDecision, DiagnosisResult
-from sysadmin.teacher_export import collect_teacher_traces, export_teacher_traces
-from sysadmin.watchdog import ping as watchdog_ping
-from sysadmin.watchdog import reset_wifi as watchdog_reset_wifi
+from sysadmin.services.signatures import ActionDecision, DiagnosisResult
+from sysadmin.services.teacher_export import collect_teacher_traces, export_teacher_traces
+from sysadmin.storage.audit import AuditLogger
 
 
 class TestAuditDatasetPipeline:
@@ -136,9 +136,9 @@ class TestMetricsAndRegressionGuard:
         fake_opt = MagicMock()
         fake_opt.compile.return_value = MagicMock()
 
-        with patch("sysadmin.optimize.configure_lm"):
-            with patch("sysadmin.optimize.dspy.BootstrapFewShot", return_value=fake_opt):
-                with patch("sysadmin.optimize.evaluate_module", side_effect=[0.85, 0.70]):
+        with patch("sysadmin.services.optimize.configure_lm"):
+            with patch("sysadmin.services.optimize.dspy.BootstrapFewShot", return_value=fake_opt):
+                with patch("sysadmin.services.optimize.evaluate_module", side_effect=[0.85, 0.70]):
                     res = run_optimization(
                         model="openrouter/liquid/lfm-3-1.7b:free",
                         target="agent",
@@ -154,9 +154,9 @@ class TestMetricsAndRegressionGuard:
         fake_opt = MagicMock()
         fake_opt.compile.return_value = fake_compiled
 
-        with patch("sysadmin.optimize.configure_lm"):
-            with patch("sysadmin.optimize.dspy.BootstrapFewShot", return_value=fake_opt):
-                with patch("sysadmin.optimize.evaluate_module", side_effect=[0.85, 0.70]):
+        with patch("sysadmin.services.optimize.configure_lm"):
+            with patch("sysadmin.services.optimize.dspy.BootstrapFewShot", return_value=fake_opt):
+                with patch("sysadmin.services.optimize.evaluate_module", side_effect=[0.85, 0.70]):
                     res = run_optimization(
                         model="openrouter/liquid/lfm-3-1.7b:free",
                         target="agent",
@@ -263,9 +263,9 @@ class TestGEPAFeedbackMetrics:
         fake_gepa = MagicMock()
         fake_gepa.compile.return_value = fake_compiled
 
-        with patch("sysadmin.optimize.configure_lm", return_value=MagicMock()):
-            with patch("sysadmin.optimize.dspy.GEPA", return_value=fake_gepa) as mock_gepa_cls:
-                with patch("sysadmin.optimize.evaluate_module", side_effect=[0.80, 0.95]):
+        with patch("sysadmin.services.optimize.configure_lm", return_value=MagicMock()):
+            with patch("sysadmin.services.optimize.dspy.GEPA", return_value=fake_gepa) as mock_gepa_cls:
+                with patch("sysadmin.services.optimize.evaluate_module", side_effect=[0.80, 0.95]):
                     res = run_optimization(
                         model="gemini/gemini-3.5-flash-lite",
                         target="agent",
@@ -280,8 +280,8 @@ class TestGEPAFeedbackMetrics:
         assert "valset" in fake_gepa.compile.call_args.kwargs
 
     def test_gepa_missing_package_raises_actionable_error(self):
-        with patch("sysadmin.optimize.configure_lm", return_value=MagicMock()):
-            with patch("sysadmin.optimize.dspy.GEPA", side_effect=ImportError("no gepa")):
+        with patch("sysadmin.services.optimize.configure_lm", return_value=MagicMock()):
+            with patch("sysadmin.services.optimize.dspy.GEPA", side_effect=ImportError("no gepa")):
                 with pytest.raises(ImportError, match="pip install gepa"):
                     run_optimization(
                         model="gemini/gemini-3.5-flash-lite",
@@ -367,9 +367,9 @@ class TestTeacherTracesExport:
             )
         )
 
-        with patch("sysadmin.teacher_export.configure_lm"):
-            with patch("sysadmin.teacher_export.build_splits", return_value=([ex_healthy], [])):
-                with patch("sysadmin.teacher_export.SysAdminAgent", return_value=fake_agent):
+        with patch("sysadmin.services.teacher_export.configure_lm"):
+            with patch("sysadmin.services.teacher_export.build_splits", return_value=([ex_healthy], [])):
+                with patch("sysadmin.services.teacher_export.SysAdminAgent", return_value=fake_agent):
                     res = export_teacher_traces(
                         model="gemini/gemma-4-31b-it",
                         output_path=str(out_path),
@@ -414,9 +414,9 @@ class TestEvalHygieneAndWatchdog:
             return 0.9
 
         with (
-            patch("sysadmin.optimize.configure_lm", return_value=MagicMock()),
-            patch("sysadmin.optimize.dspy.GEPA", return_value=fake_gepa),
-            patch("sysadmin.optimize.evaluate_module", side_effect=spy_eval),
+            patch("sysadmin.services.optimize.configure_lm", return_value=MagicMock()),
+            patch("sysadmin.services.optimize.dspy.GEPA", return_value=fake_gepa),
+            patch("sysadmin.services.optimize.evaluate_module", side_effect=spy_eval),
         ):
             res = opt_mod.run_optimization(
                 model="gemini/gemini-2.5-flash",
@@ -436,13 +436,13 @@ class TestEvalHygieneAndWatchdog:
 
     def test_watchdog_enforces_subprocess_timeouts_and_stale_units_removed(self):
         with patch(
-            "sysadmin.watchdog.subprocess.run",
+            "sysadmin.shared.net.subprocess.run",
             side_effect=subprocess.TimeoutExpired(cmd=["ping"], timeout=5),
         ):
             assert watchdog_ping("192.168.8.1", iface="wlP9s9", timeout=2) is False
 
         with patch(
-            "sysadmin.watchdog.subprocess.run",
+            "sysadmin.plugins.watchdog.subprocess.run",
             side_effect=subprocess.TimeoutExpired(cmd=["sudo"], timeout=15),
         ):
             assert watchdog_reset_wifi("wlP9s9") is False
@@ -477,9 +477,9 @@ class TestOptimizationMarkdownReport:
         fake_opt.compile.return_value = optimized_mod
 
         with (
-            patch("sysadmin.optimize.configure_lm", return_value=SimpleNamespace(model="ollama_chat/qwen3:1.7b")),
-            patch("sysadmin.optimize.IncidentDiagnoser", return_value=baseline_mod),
-            patch("sysadmin.optimize.dspy.BootstrapFewShot", return_value=fake_opt),
+            patch("sysadmin.services.optimize.configure_lm", return_value=SimpleNamespace(model="ollama_chat/qwen3:1.7b")),
+            patch("sysadmin.services.optimize.IncidentDiagnoser", return_value=baseline_mod),
+            patch("sysadmin.services.optimize.dspy.BootstrapFewShot", return_value=fake_opt),
         ):
             res = run_optimization(
                 model="ollama_chat/qwen3:1.7b",
@@ -516,10 +516,10 @@ class TestOptimizationMarkdownReport:
         fake_gepa.compile.return_value = MagicMock()
 
         with (
-            patch("sysadmin.optimize.configure_lm", return_value=MagicMock()),
-            patch("sysadmin.optimize.build_lm", return_value=(MagicMock(), "gemini/gemini-2.5-pro")),
-            patch("sysadmin.optimize.dspy.GEPA", return_value=fake_gepa),
-            patch("sysadmin.optimize.evaluate_module", side_effect=[0.90, 0.75]),
+            patch("sysadmin.services.optimize.configure_lm", return_value=MagicMock()),
+            patch("sysadmin.services.optimize.build_lm", return_value=(MagicMock(), "gemini/gemini-2.5-pro")),
+            patch("sysadmin.services.optimize.dspy.GEPA", return_value=fake_gepa),
+            patch("sysadmin.services.optimize.evaluate_module", side_effect=[0.90, 0.75]),
         ):
             res = run_optimization(
                 model="gemini/gemini-2.5-flash",
@@ -550,9 +550,9 @@ class TestOptimizationMarkdownReport:
 
         # 1. Without --report-md: default stdout has no Markdown report line
         with (
-            patch("sysadmin.optimize.configure_lm", return_value=MagicMock()),
-            patch("sysadmin.optimize.dspy.BootstrapFewShot", return_value=fake_opt),
-            patch("sysadmin.optimize.evaluate_module", side_effect=[0.80, 0.90]),
+            patch("sysadmin.services.optimize.configure_lm", return_value=MagicMock()),
+            patch("sysadmin.services.optimize.dspy.BootstrapFewShot", return_value=fake_opt),
+            patch("sysadmin.services.optimize.evaluate_module", side_effect=[0.80, 0.90]),
             patch.object(
                 sys,
                 "argv",
@@ -575,9 +575,9 @@ class TestOptimizationMarkdownReport:
 
         # 2. With --report-md: writes Markdown file and reports path
         with (
-            patch("sysadmin.optimize.configure_lm", return_value=MagicMock()),
-            patch("sysadmin.optimize.dspy.BootstrapFewShot", return_value=fake_opt),
-            patch("sysadmin.optimize.evaluate_module", side_effect=[0.80, 0.90]),
+            patch("sysadmin.services.optimize.configure_lm", return_value=MagicMock()),
+            patch("sysadmin.services.optimize.dspy.BootstrapFewShot", return_value=fake_opt),
+            patch("sysadmin.services.optimize.evaluate_module", side_effect=[0.80, 0.90]),
             patch.object(
                 sys,
                 "argv",
@@ -600,3 +600,96 @@ class TestOptimizationMarkdownReport:
         assert f"Markdown report:     {report_file}" in with_md_out
         assert report_file.is_file()
         assert "# DSPy Optimization Evaluation Report" in report_file.read_text(encoding="utf-8")
+
+
+class TestPhase2DatasetAndOptimizeValidation:
+    def test_build_splits_rejects_unknown_target_and_optimize_fails_fast_before_lm(self):
+        with pytest.raises(ValueError, match="Unsupported target"):
+            build_splits(target="agnet")
+        with pytest.raises(ValueError, match="Unsupported target"):
+            build_three_way_splits(target="agnet")
+
+        with (
+            patch("sysadmin.services.optimize.configure_lm") as mock_lm,
+            pytest.raises(ValueError, match="Unsupported target"),
+        ):
+            run_optimization(target="agnet", skip_eval=True)
+        mock_lm.assert_not_called()
+
+    def test_run_optimization_treats_naive_now_as_utc(self, tmp_path):
+        out_file = tmp_path / "compiled.json"
+        fake_opt = MagicMock()
+        fake_opt.compile.return_value = MagicMock()
+
+        with (
+            patch("sysadmin.services.optimize.configure_lm", return_value=SimpleNamespace(model="ollama_chat/qwen3:1.7b")),
+            patch("sysadmin.services.optimize.dspy.BootstrapFewShot", return_value=fake_opt),
+        ):
+            res = run_optimization(
+                model="ollama_chat/qwen3:1.7b",
+                target="incident",
+                optimizer_name="bootstrap",
+                output_path=str(out_file),
+                skip_eval=True,
+                now=datetime(2026, 6, 1, 10, 0, 0),
+            )
+        assert res["evaluated_at"] == "2026-06-01T10:00:00+00:00"
+
+    def test_split_multidomain_eval_cases_scales_proportionally_for_new_domains(self):
+        from sysadmin.services.dataset import split_multidomain_eval_cases
+
+        fake_cases = [{"case_id": f"net-{i}", "domain": "network"} for i in range(8)]
+        with patch("sysadmin.services.dataset.generate_multidomain_eval_cases", return_value=fake_cases):
+            train, val, test = split_multidomain_eval_cases(seed=42)
+        assert len(train) == 4 and len(val) == 2 and len(test) == 2
+        assert len({c["case_id"] for c in train + val + test}) == 8
+
+    def test_three_way_splits_vary_wifi_log_templates_and_warn_on_ignored_incident_sizes(self, caplog):
+        import logging
+
+        train, val, test = build_three_way_splits(target="agent", train_n=1, val_n=1, test_n=1)
+        # All 6 scenarios use distinct per-split log phrasing families across train / val / test
+        for idx in range(6):
+            logs = {train[idx].recent_logs, val[idx].recent_logs, test[idx].recent_logs}
+            assert len(logs) == 3
+
+        # Scenario 4 (interface_down, idx=3) must never reuse healthy connectivity/lease phrasing
+        for split_ex in (train[3], val[3], test[3]):
+            assert "connectivity state is FULL" not in split_ex.recent_logs
+            assert "lease valid" not in split_ex.recent_logs
+
+        for bad_variant in (3, -1, True):
+            with pytest.raises(ValueError, match="variant must be an integer"):
+                generate_examples(n=1, seed=42, variant=bad_variant)
+
+        with caplog.at_level(logging.WARNING, logger="sysadmin.services.dataset"):
+            t_inc, v_inc, te_inc = build_three_way_splits(target="incident", train_n=5, val_n=2, test_n=2)
+        assert (len(t_inc), len(v_inc), len(te_inc)) == (18, 9, 9)
+        assert any("ignoring train_n=5" in m for m in caplog.messages)
+
+    def test_wifi_log_family_length_validation_and_generalized_variant_error(self, monkeypatch):
+        from sysadmin.services import dataset as dataset_mod
+
+        assert dataset_mod._validate_wifi_log_families(dataset_mod._WIFI_LOG_FAMILIES) == 3
+
+        with pytest.raises(ValueError, match="non-empty and equal-length"):
+            dataset_mod._validate_wifi_log_families(
+                {"a": ("x", "y"), "b": ("x",)},
+            )
+
+        with pytest.raises(ValueError, match="non-empty and equal-length"):
+            dataset_mod._validate_wifi_log_families(
+                {"a": (), "b": ()},
+            )
+
+        for bad_families in (
+            {"a": ("",), "b": ("ok",)},
+            {"a": ("   ",), "b": ("ok",)},
+            {"a": (123,), "b": ("ok",)},  # type: ignore[dict-item]
+        ):
+            with pytest.raises(ValueError, match="empty or non-string template"):
+                dataset_mod._validate_wifi_log_families(bad_families)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(dataset_mod, "_NUM_WIFI_LOG_VARIANTS", 4)
+        with pytest.raises(ValueError, match=r"^variant must be an integer in 0\.\.3; got 4$"):
+            generate_examples(n=1, seed=42, variant=4)

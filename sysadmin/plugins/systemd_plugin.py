@@ -6,7 +6,7 @@ import subprocess
 from collections.abc import Iterable
 from typing import ClassVar
 
-from ..constants import (
+from ..config.constants import (
     DEFAULT_ALLOWED_SERVICES,
     DEFAULT_IGNORED_SERVICES,
     DEFAULT_LOG_LINES,
@@ -15,32 +15,12 @@ from ..constants import (
     KNOWN_SYSTEMD_ISSUES,
     REMEDIATION_TIERS_BY_DOMAIN,
 )
-from ..log_collector import sanitize_untrusted_logs
+from ..shared.log_collector import sanitize_untrusted_logs
+from ..shared.units import KNOWN_UNIT_SUFFIXES as KNOWN_UNIT_SUFFIXES
+from ..shared.units import normalize_unit_name as normalize_unit_name
 from .base import DomainPlugin, HealthCandidate, IncidentEvent, PluginVerification
 
 log = logging.getLogger(__name__)
-
-KNOWN_UNIT_SUFFIXES: tuple[str, ...] = (
-    ".service",
-    ".socket",
-    ".timer",
-    ".target",
-    ".mount",
-    ".automount",
-    ".swap",
-    ".path",
-    ".slice",
-    ".scope",
-    ".device",
-)
-
-
-def normalize_unit_name(name: str) -> str:
-    """Normalize a systemd unit name to include `.service` unless it already has a known unit suffix."""
-    clean = name.strip()
-    if clean and not clean.endswith(KNOWN_UNIT_SUFFIXES):
-        return f"{clean}.service"
-    return clean
 
 
 class SystemdPlugin(DomainPlugin):

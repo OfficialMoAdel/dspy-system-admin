@@ -9,21 +9,21 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from sysadmin import cli
-from sysadmin.audit import AuditLogger
+from sysadmin.clients.executor import SecureExecutor
 from sysadmin.config import AppConfig
-from sysadmin.config_drift import (
+from sysadmin.plugins.base import DomainPlugin, IncidentEvent, PluginVerification
+from sysadmin.services.config_drift import (
     ChangedConfigFile,
     ConfigDriftGate,
     ConfigDriftResult,
     parse_config_drift_paths,
 )
-from sysadmin.executor import SecureExecutor
-from sysadmin.incidents import query_incidents
-from sysadmin.orchestrator import MultiDomainOrchestrator
-from sysadmin.plugins.base import DomainPlugin, IncidentEvent, PluginVerification
-from sysadmin.policy import PolicyEngine
-from sysadmin.report import format_report, generate_report
-from sysadmin.signatures import ActionDecision, DiagnosisResult
+from sysadmin.services.incidents import query_incidents
+from sysadmin.services.orchestrator import MultiDomainOrchestrator
+from sysadmin.services.policy import PolicyEngine
+from sysadmin.services.report import format_report, generate_report
+from sysadmin.services.signatures import ActionDecision, DiagnosisResult
+from sysadmin.storage.audit import AuditLogger
 
 
 def _set_mtime(path: Path, epoch_sec: float) -> None:
@@ -316,8 +316,8 @@ class TestPolicyAndOrchestratorConfigDriftGate:
         )
 
         with (
-            patch.object(exe, "execute_for_target") as mock_exec,
-            patch("sysadmin.orchestrator.send_escalation_alert_detailed") as mock_alert,
+            patch.object(exe, "execute_detailed") as mock_exec,
+            patch("sysadmin.clients.notifier.EscalationNotifier.send_detailed") as mock_alert,
         ):
             mock_alert.return_value = SimpleNamespace(notified=True, webhook_notified=True, desktop_notified=False)
             orch.run_once()
@@ -372,7 +372,7 @@ class TestPolicyAndOrchestratorConfigDriftGate:
             config_drift_gate=gate_s,
             clock=lambda: clock[0],
         )
-        with patch.object(exe_s, "execute_for_target") as mock_exec_s:
+        with patch.object(exe_s, "execute_detailed") as mock_exec_s:
             orch_s.run_once()
         mock_exec_s.assert_not_called()
         s_recs = [json.loads(line) for line in shadow_audit.read_text(encoding="utf-8").splitlines() if line.strip()]
@@ -403,8 +403,8 @@ class TestPolicyAndOrchestratorConfigDriftGate:
             clock=lambda: clock[0],
         )
         with (
-            patch.object(exe_fb, "execute_for_target") as mock_exec_fb,
-            patch("sysadmin.orchestrator.send_escalation_alert_detailed") as mock_alert_fb,
+            patch.object(exe_fb, "execute_detailed") as mock_exec_fb,
+            patch("sysadmin.clients.notifier.EscalationNotifier.send_detailed") as mock_alert_fb,
         ):
             mock_alert_fb.return_value = SimpleNamespace(notified=True, webhook_notified=True, desktop_notified=False)
             orch_fb.run_once()
@@ -449,8 +449,8 @@ class TestPolicyAndOrchestratorConfigDriftGate:
             clock=lambda: clock[0],
         )
         with (
-            patch.object(exe, "execute_for_target") as mock_exec,
-            patch("sysadmin.orchestrator.send_escalation_alert_detailed") as mock_alert,
+            patch.object(exe, "execute_detailed") as mock_exec,
+            patch("sysadmin.clients.notifier.EscalationNotifier.send_detailed") as mock_alert,
         ):
             mock_alert.return_value = SimpleNamespace(notified=True, webhook_notified=True, desktop_notified=False)
             orch.run_once()
@@ -497,9 +497,9 @@ class TestAppConfigAndCliConfigDrift:
         diag = DiagnosisResult(issue_detected=True, issue_type="service_crash", severity="critical")
 
         with (
-            patch("sysadmin.agent.configure_lm"),
-            patch("sysadmin.agent.IncidentDiagnoser", return_value=MagicMock(return_value=diag)),
-            patch("sysadmin.orchestrator.send_escalation_alert_detailed") as mock_alert,
+            patch("sysadmin.services.agent.configure_lm"),
+            patch("sysadmin.services.agent.IncidentDiagnoser", return_value=MagicMock(return_value=diag)),
+            patch("sysadmin.clients.notifier.EscalationNotifier.send_detailed") as mock_alert,
             patch.object(
                 sys,
                 "argv",

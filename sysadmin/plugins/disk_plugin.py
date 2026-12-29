@@ -6,7 +6,7 @@ import subprocess
 from collections.abc import Iterable
 from typing import ClassVar
 
-from ..constants import (
+from ..config.constants import (
     DEFAULT_DISK_INODE_THRESHOLD,
     DEFAULT_DISK_MOUNTS,
     DEFAULT_DISK_SPACE_THRESHOLD,
@@ -15,8 +15,8 @@ from ..constants import (
     KNOWN_DISK_ISSUES,
     REMEDIATION_TIERS_BY_DOMAIN,
 )
-from ..distro import detect_package_manager
-from ..log_collector import sanitize_untrusted_logs
+from ..shared.distro import detect_package_manager
+from ..shared.log_collector import sanitize_untrusted_logs
 from .base import DomainPlugin, HealthCandidate, IncidentEvent, PluginVerification
 
 log = logging.getLogger(__name__)

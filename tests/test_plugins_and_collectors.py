@@ -6,21 +6,21 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from sysadmin.audit import AuditLogger
-from sysadmin.executor import SecureExecutor
-from sysadmin.log_collector import LogCollector, SimulatedLogCollector
-from sysadmin.monitor import Metrics, NetworkMonitor, SimulatedNetworkMonitor
-from sysadmin.orchestrator import MultiDomainOrchestrator
+from sysadmin.clients.executor import SecureExecutor
 from sysadmin.plugins import DiskPlugin, SystemdPlugin, normalize_unit_name
 from sysadmin.plugins.disk_plugin import parse_df_percent
-from sysadmin.policy import PolicyEngine
-from sysadmin.signatures import DiagnosisResult
-from sysadmin.verifier import (
+from sysadmin.plugins.monitor import Metrics, NetworkMonitor, SimulatedNetworkMonitor
+from sysadmin.plugins.verifier import (
     NetworkVerifier,
     SimulatedNetworkVerifier,
     VerificationResult,
     detect_default_gateway,
 )
+from sysadmin.services.orchestrator import MultiDomainOrchestrator
+from sysadmin.services.policy import PolicyEngine
+from sysadmin.services.signatures import DiagnosisResult
+from sysadmin.shared.log_collector import LogCollector, SimulatedLogCollector
+from sysadmin.storage.audit import AuditLogger
 
 
 @pytest.fixture
@@ -121,7 +121,7 @@ class TestNetworkVerifier:
     def test_verify_fails_when_metrics_ok_but_ping_fails(self, mock_run):
         mon = NetworkMonitor("wlP9s9")
         mon.collect = MagicMock(return_value=Metrics("wlP9s9", "up", 550.0, 576.0, -45))
-        mock_run.side_effect = RuntimeError("ping failed")
+        mock_run.side_effect = subprocess.CalledProcessError(1, ["ping"])
 
         ver = NetworkVerifier(mon, gateway="192.168.8.1").verify()
         assert ver.recovered is False
@@ -342,7 +342,7 @@ class TestCollectorsMonitorVerifier:
             captured.append(list(cmd))
             return subprocess.CompletedProcess(cmd, 0, stdout="mt7925e firmware crash\n", stderr="")
 
-        with patch("sysadmin.log_collector.subprocess.run", side_effect=fake_run):
+        with patch("sysadmin.shared.log_collector.subprocess.run", side_effect=fake_run):
             out = LogCollector("wlP9s9", since="5 min ago").collect()
 
         assert len(captured) == 2
@@ -365,8 +365,8 @@ class TestCollectorsMonitorVerifier:
         # kBit/s and GBit/s parsing + resolved iw binary
         iw_kbit = "signal: -52 dBm\nrx bitrate: 500 kBit/s\ntx bitrate: 1.2 GBit/s\n"
         with (
-            patch("sysadmin.monitor.resolve_binary", return_value="/usr/sbin/iw") as mock_res,
-            patch("sysadmin.monitor.subprocess.run", return_value=MagicMock(stdout=iw_kbit, returncode=0)) as mock_run,
+            patch("sysadmin.plugins.monitor.resolve_binary", return_value="/usr/sbin/iw") as mock_res,
+            patch("sysadmin.plugins.monitor.subprocess.run", return_value=MagicMock(stdout=iw_kbit, returncode=0)) as mock_run,
         ):
             rx, tx, sig = mon._get_link_info()
         mock_res.assert_called_once_with("iw", "/usr/sbin/iw")
@@ -378,8 +378,8 @@ class TestCollectorsMonitorVerifier:
     def test_verifier_passes_interface_pin_on_linux_and_autodetects_gateway(self):
         mon = NetworkMonitor("wlP9s9")
         with (
-            patch("sysadmin.verifier.platform.system", return_value="Linux"),
-            patch("sysadmin.verifier.subprocess.run") as mock_run,
+            patch("sysadmin.shared.net.platform.system", return_value="Linux"),
+            patch("subprocess.run") as mock_run,
         ):
             mock_run.side_effect = [
                 subprocess.CompletedProcess(["ip"], 0, stdout="default via 10.0.0.1 dev wlP9s9 proto dhcp\n", stderr=""),
@@ -391,7 +391,7 @@ class TestCollectorsMonitorVerifier:
             assert ping_cmd[-1] == "10.0.0.1"
 
         with patch(
-            "sysadmin.verifier.subprocess.run",
+            "sysadmin.plugins.verifier.subprocess.run",
             return_value=subprocess.CompletedProcess(["ip"], 0, stdout="default via 192.168.50.1 dev wlan0\n", stderr=""),
         ):
             assert detect_default_gateway("wlan0") == "192.168.50.1"
@@ -399,7 +399,7 @@ class TestCollectorsMonitorVerifier:
     def test_executor_resolves_sudo_binary(self, tmp_path):
         audit = AuditLogger(str(tmp_path / "audit.jsonl"))
         exe = SecureExecutor(audit, dry_run=True)
-        with patch("sysadmin.executor.resolve_binary", return_value="/sbin/sudo"):
+        with patch("sysadmin.clients.executor.resolve_binary", return_value="/sbin/sudo"):
             built = exe._build_cmds_for_target("journal_vacuum", "/")
         assert built is not None
         assert built[1][0][0] == "/sbin/sudo"
