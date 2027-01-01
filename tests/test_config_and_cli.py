@@ -297,7 +297,7 @@ class TestAppConfigAndEnvFile:
             cli.main()
 
         assert captured["model"] == "ollama_chat/custom-prod-model"
-        assert captured["orch_kwargs"]["webhook_url"] == "https://prod.example.test/alert"
+        assert captured["orch_kwargs"]["runtime_config"].webhook_url == "https://prod.example.test/alert"
         executor: SecureExecutor = captured["executor"]
         assert executor.allowed_services == {"caddy.service", "postgres.service"}
         assert executor.allowed_interfaces == {"wlan0"}
@@ -517,12 +517,14 @@ class TestDoctorPreflight:
         results = run_doctor(
             cfg,
             service_user="sysadmin-agent",
+            current_user="sysadmin-agent",
             run_cmd=fake_run,
             which_fn=fake_which,
             http_get=fake_http,
             stat_fn=lambda _p: SimpleNamespace(st_mode=stat.S_IFREG | 0o600),
             get_groups_fn=lambda _u: {"sysadmin-agent", "systemd-journal"},
             platform_name="Linux",
+            config_drift_probe=lambda _c: [],
         )
         assert not has_failures(results)
         assert all(r.status == "OK" for r in results)
@@ -559,6 +561,7 @@ class TestDoctorPreflight:
         results = run_doctor(
             cfg,
             service_user="sysadmin-agent",
+            current_user="sysadmin-agent",
             run_cmd=fake_run,
             which_fn=fake_which,
             http_get=lambda _u, _t: (0, "Connection refused"),
@@ -649,7 +652,8 @@ class TestDoctorPreflight:
         res_blank = run_doctor(
             blank_cfg,
             service_user="sysadmin-agent",
-            run_cmd=MagicMock(return_value=(0, "/usr/bin/systemctl restart nginx.service\n", "")),
+            current_user="sysadmin-agent",
+            run_cmd=MagicMock(return_value=(0, "(root) NOPASSWD: /usr/bin/systemctl restart nginx.service\n", "")),
             which_fn=lambda name: f"/usr/bin/{name}",
             http_get=lambda _u, _t: (200, json.dumps({"models": [{"name": "qwen3:1.7b"}]})),
             get_groups_fn=lambda _u: {"systemd-journal"},
@@ -666,6 +670,7 @@ class TestDoctorPreflight:
         res_missing = run_doctor(
             missing_cfg,
             service_user="sysadmin-agent",
+            current_user="sysadmin-agent",
             run_cmd=MagicMock(return_value=(0, "", "")),
             which_fn=lambda name: f"/usr/bin/{name}",
             http_get=lambda _u, _t: (200, json.dumps({"models": [{"name": "qwen3:1.7b"}]})),
@@ -676,6 +681,152 @@ class TestDoctorPreflight:
         assert sudo_missing.status == "FAIL"
         assert "Missing 5 expected NOPASSWD sudo rule(s):" in sudo_missing.detail
         assert "(+2 more)" in sudo_missing.detail
+
+    def test_p18_doctor_empty_ollama_nopasswd_scoping_user_mismatch_root_and_wifi_flags(self, capsys):
+        # 1. Fresh Ollama returning {"models": []} -> [WARN], NOT [OK]
+        cfg_ollama = AppConfig(llm_model="ollama_chat/qwen3:1.7b", domains=["disk"])
+        res_empty = {
+            r.name: r
+            for r in run_doctor(
+                cfg_ollama,
+                http_get=lambda _u, _t: (200, json.dumps({"models": []})),
+                platform_name="Windows",
+            )
+        }
+        assert res_empty["llm_endpoint"].status == "WARN"
+        assert "ollama pull qwen3:1.7b" in res_empty["llm_endpoint"].fix
+
+        # 2. Password-prompting sudoers lines (no NOPASSWD: or PASSWD: override) -> [FAIL]
+        cfg_svc = AppConfig(domains=["systemd"], allowed_services=["nginx.service"])
+        for bad_sudo in (
+            "(root) /usr/bin/systemctl restart nginx.service\n",
+            "(root) NOPASSWD: /usr/bin/apt-get clean, PASSWD: /usr/bin/systemctl restart nginx.service\n",
+        ):
+            res_pw = {
+                r.name: r
+                for r in run_doctor(
+                    cfg_svc,
+                    service_user="sysadmin-agent",
+                    current_user="sysadmin-agent",
+                    run_cmd=lambda _c, _t, out=bad_sudo: (0, out, ""),
+                    which_fn=lambda name: f"/usr/bin/{name}",
+                    http_get=lambda _u, _t: (200, json.dumps({"models": [{"name": "qwen3:1.7b"}]})),
+                    get_groups_fn=lambda _u: {"systemd-journal"},
+                    platform_name="Linux",
+                    config_drift_probe=lambda _c: [],
+                )
+            }
+            assert res_pw["sudoers_rules"].status == "FAIL"
+
+        # 3. Non-root invoking user mismatch -> [WARN] advising sudo -u <service_user>
+        res_mismatch = {
+            r.name: r
+            for r in run_doctor(
+                cfg_svc,
+                service_user="sysadmin-agent",
+                current_user="alice",
+                run_cmd=lambda _c, _t: (0, "", ""),
+                which_fn=lambda name: f"/usr/bin/{name}",
+                http_get=lambda _u, _t: (200, json.dumps({"models": [{"name": "qwen3:1.7b"}]})),
+                get_groups_fn=lambda _u: {"systemd-journal"},
+                platform_name="Linux",
+                config_drift_probe=lambda _c: [],
+            )
+        }
+        assert res_mismatch["sudoers_rules"].status == "WARN"
+        assert "sudo -u sysadmin-agent" in res_mismatch["sudoers_rules"].fix
+        assert res_mismatch["journalctl_kernel_access"].status == "WARN"
+
+        # 4. Root invocation inspects `sudo -n -l -U <service_user>`
+        seen_cmds: list[list[str]] = []
+
+        def fake_root_run(cmd, _timeout):
+            seen_cmds.append(list(cmd))
+            if cmd == ["sudo", "-n", "-l", "-U", "sysadmin-agent"]:
+                return 0, "(root) NOPASSWD: /usr/bin/systemctl restart nginx.service\n", ""
+            return 0, "", ""
+
+        res_root = {
+            r.name: r
+            for r in run_doctor(
+                cfg_svc,
+                service_user="sysadmin-agent",
+                current_user="root",
+                run_cmd=fake_root_run,
+                which_fn=lambda name: f"/usr/bin/{name}",
+                http_get=lambda _u, _t: (200, json.dumps({"models": [{"name": "qwen3:1.7b"}]})),
+                get_groups_fn=lambda _u: {"systemd-journal"},
+                platform_name="Linux",
+                config_drift_probe=lambda _c: [],
+            )
+        }
+        assert ["sudo", "-n", "-l", "-U", "sysadmin-agent"] in seen_cmds
+        assert res_root["sudoers_rules"].status == "OK"
+        assert res_root["journalctl_kernel_access"].status == "WARN"
+
+        # 5. WiFi Tier 2 (nmcli), Tier 3 (modprobe), iw binary check + CLI --interface / --wifi-driver flags
+        cfg_wifi = AppConfig(domains=["wifi"], wifi_interface="wlan0", wifi_driver="iwlwifi")
+        wifi_sudo_missing_t23 = "(root) NOPASSWD: /usr/sbin/ip link set wlan0 down, /usr/sbin/ip link set wlan0 up\n"
+        res_wifi_fail = {
+            r.name: r
+            for r in run_doctor(
+                cfg_wifi,
+                service_user="sysadmin-agent",
+                current_user="sysadmin-agent",
+                run_cmd=lambda _c, _t: (0, wifi_sudo_missing_t23, ""),
+                which_fn=lambda name: None if name == "iw" else f"/usr/sbin/{name}",
+                http_get=lambda _u, _t: (200, json.dumps({"models": [{"name": "qwen3:1.7b"}]})),
+                get_groups_fn=lambda _u: {"systemd-journal"},
+                platform_name="Linux",
+            )
+        }
+        assert res_wifi_fail["sudoers_rules"].status == "FAIL"
+        assert "nmcli" in res_wifi_fail["sudoers_rules"].detail
+        assert res_wifi_fail["wifi_tools"].status == "WARN"
+        assert "iw" in res_wifi_fail["wifi_tools"].detail
+
+        wifi_sudo_full = (
+            "(root) NOPASSWD: /usr/sbin/ip link set wlan0 down, /usr/sbin/ip link set wlan0 up, "
+            "/usr/bin/nmcli device disconnect wlan0, /usr/bin/nmcli device connect wlan0, "
+            "/usr/sbin/modprobe -r iwlwifi, /usr/sbin/modprobe iwlwifi\n"
+        )
+        res_wifi_ok = {
+            r.name: r
+            for r in run_doctor(
+                cfg_wifi,
+                service_user="sysadmin-agent",
+                current_user="sysadmin-agent",
+                run_cmd=lambda _c, _t: (0, wifi_sudo_full, ""),
+                which_fn=lambda name: "/usr/bin/nmcli" if name == "nmcli" else f"/usr/sbin/{name}",
+                http_get=lambda _u, _t: (200, json.dumps({"models": [{"name": "qwen3:1.7b"}]})),
+                get_groups_fn=lambda _u: {"systemd-journal"},
+                platform_name="Linux",
+            )
+        }
+        assert res_wifi_ok["sudoers_rules"].status == "OK"
+        assert res_wifi_ok["wifi_tools"].status == "OK"
+
+        # CLI accepts --interface and --wifi-driver on `sysadmin doctor`
+        captured_cfg: list[AppConfig] = []
+
+        def fake_run_doctor(cfg_arg, **_kw):
+            captured_cfg.append(cfg_arg)
+            return []
+
+        with (
+            patch("sysadmin.services.doctor.run_doctor", side_effect=fake_run_doctor),
+            patch.object(
+                sys,
+                "argv",
+                ["sysadmin", "doctor", "--domains", "wifi", "--interface", "wlan1", "--wifi-driver", "ath11k"],
+            ),
+            pytest.raises(SystemExit) as exc,
+        ):
+            cli.main()
+        assert exc.value.code == 0
+        capsys.readouterr()
+        assert captured_cfg[0].wifi_interface == "wlan1"
+        assert captured_cfg[0].wifi_driver == "ath11k"
 
     def test_cli_generate_sudoers_respects_env_domains_and_cli_override(self, tmp_path, monkeypatch, capsys):
         env_file = tmp_path / "sysadmin.env"
@@ -753,3 +904,142 @@ class TestServerFirstIdentityAndLinuxCI:
         resolved, values = env_io.parse_env_file(None)
         assert resolved is None
         assert values == {}
+
+
+class TestP21P22P24CleanupEdgeCasesAndDocs:
+    def test_p21_no_duplicate_safe_non_negative_int_helpers(self):
+        from sysadmin.services import escalation, status_service
+
+        assert not hasattr(escalation, "_safe_non_negative_int")
+        assert not hasattr(status_service, "_safe_non_negative_int")
+
+    def test_p22_generate_sudoers_include_reload_opt_in(self, capsys):
+        from sysadmin.shared.distro import generate_sudoers
+
+        default_out = generate_sudoers(
+            user="sysadmin-agent",
+            domains=["systemd"],
+            allowed_services=["nginx.service"],
+            which_fn=lambda name: f"/usr/bin/{name}",
+        )
+        assert "/usr/bin/systemctl restart nginx.service" in default_out
+        assert "systemctl reload nginx.service" not in default_out
+
+        reload_out = generate_sudoers(
+            user="sysadmin-agent",
+            domains=["systemd"],
+            allowed_services=["nginx.service"],
+            which_fn=lambda name: f"/usr/bin/{name}",
+            include_reload=True,
+        )
+        assert "/usr/bin/systemctl restart nginx.service" in reload_out
+        assert "/usr/bin/systemctl reload nginx.service" in reload_out
+
+        with patch.object(
+            sys,
+            "argv",
+            [
+                "sysadmin",
+                "generate-sudoers",
+                "--domains",
+                "systemd",
+                "--allowed-services",
+                "nginx.service",
+                "--include-reload",
+            ],
+        ):
+            cli.main()
+        cli_out = capsys.readouterr().out
+        assert "reload nginx.service" in cli_out
+
+    def test_p22_watchdog_validates_iface_retries_up_audits_and_loads_dotenv(self, tmp_path):
+        import threading
+
+        from sysadmin.plugins import watchdog
+        from sysadmin.storage.audit import AuditLogger
+
+        # 1. Invalid iface rejected
+        for bad_iface in ("-foo", "../etc", "eth0;rm"):
+            with pytest.raises(ValueError, match="Invalid WiFi interface"):
+                watchdog.reset_wifi(bad_iface)
+            with pytest.raises(ValueError, match="Invalid WiFi interface"):
+                watchdog.run(iface=bad_iface, max_cycles=1)
+
+        # 2. Paired `ip link set <iface> up` retries after failure and logs audit
+        audit_path = tmp_path / "watchdog_audit.jsonl"
+        audit = AuditLogger(str(audit_path), mode="enforce")
+        call_seq: list[list[str]] = []
+        up_attempts = {"n": 0}
+
+        def fake_wd_run(cmd, **_kw):
+            call_seq.append(list(cmd))
+            if cmd[-1] == "up":
+                up_attempts["n"] += 1
+                if up_attempts["n"] == 1:
+                    raise subprocess.CalledProcessError(1, cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with (
+            patch("sysadmin.plugins.watchdog.subprocess.run", side_effect=fake_wd_run),
+            patch("sysadmin.plugins.watchdog.time.sleep"),
+        ):
+            assert watchdog.reset_wifi("wlP9s9", up_retries=2, retry_delay=0.0, audit=audit) is True
+
+        assert up_attempts["n"] == 2
+        assert call_seq[0][-1] == "down"
+        assert call_seq[1][-1] == "up"
+        assert call_seq[2][-1] == "up"
+        recs = [json.loads(ln) for ln in audit_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        assert any(r["event"] == "intent" and r["action"] == "wifi_reset" and r["domain"] == "wifi" for r in recs)
+        assert any(r["event"] == "action" and r["action"] == "wifi_reset" and r["success"] is True for r in recs)
+
+        # 3. CLI `sysadmin watchdog` loads .env defaults and installs signal handlers via stop_event
+        env_file = tmp_path / "wd.env"
+        env_file.write_text(
+            "SYSADMIN_WIFI_INTERFACE=wlan0\nDEFAULT_GATEWAY=10.10.0.1\nSYSADMIN_POLL_INTERVAL=2\n",
+            encoding="utf-8",
+        )
+        captured: dict = {}
+
+        def fake_run(**kwargs):
+            captured.update(kwargs)
+            assert isinstance(kwargs["stop_event"], threading.Event)
+
+        with (
+            patch("sysadmin.plugins.watchdog.run", side_effect=fake_run),
+            patch.object(
+                sys,
+                "argv",
+                ["sysadmin", "watchdog", "--env-file", str(env_file), "--max-cycles", "1"],
+            ),
+        ):
+            cli.main()
+
+        assert captured["iface"] == "wlan0"
+        assert captured["gateway"] == "10.10.0.1"
+        assert captured["interval"] == 2
+
+    def test_p24_readme_paths_exist_and_static_sudoers_is_comment_only_pointer(self):
+        readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        assert "sysadmin/policy.py" not in readme
+        assert "sysadmin/services/policy.py" in readme
+        assert "sysadmin/services/audit_dataset.py" in readme
+
+        for rel in (
+            "sysadmin/services/policy.py",
+            "sysadmin/services/audit_dataset.py",
+            "deploy/ansible",
+            "deploy/packaging",
+            "deploy/sysadmin.service",
+            "deploy/sysadmin.sudoers",
+            ".github/workflows/ci.yml",
+            "pyproject.toml",
+        ):
+            assert (REPO_ROOT / rel).exists(), f"Missing path referenced in README.md: {rel}"
+
+        sudoers = (REPO_ROOT / "deploy" / "sysadmin.sudoers").read_text(encoding="utf-8")
+        non_comment = [
+            ln.strip() for ln in sudoers.splitlines() if ln.strip() and not ln.strip().startswith("#")
+        ]
+        assert non_comment == [], f"Stale active sudoers rules remain: {non_comment}"
+        assert "sysadmin generate-sudoers" in sudoers

@@ -113,41 +113,13 @@ def build_slack_alert_payload(
     *,
     channel: str | None = None,
     host: str | None = None,
+    include_actions: bool = False,
 ) -> dict[str, Any]:
-    """Build Slack Block Kit interactive escalation message with diagnosis, forensic excerpt, and buttons."""
+    """Build Slack Block Kit escalation message (one-way by default; opt-in ``include_actions=True`` adds buttons)."""
     hostname = host or socket.gethostname()
     diag = ticket.diagnosis or {}
     itype = diag.get("issue_type", "unknown")
     sev = diag.get("severity", "unknown")
-
-    buttons: list[dict[str, Any]] = []
-    if is_approvable_action(ticket.domain, ticket.proposed_action):
-        buttons.append(
-            {
-                "type": "button",
-                "text": {"type": "plain_text", "text": f"Approve & Execute ({ticket.proposed_action})"},
-                "style": "primary",
-                "action_id": "sysadmin_approve",
-                "value": ticket.token,
-            }
-        )
-    buttons.append(
-        {
-            "type": "button",
-            "text": {"type": "plain_text", "text": "Snooze 1h"},
-            "action_id": "sysadmin_snooze",
-            "value": ticket.token,
-        }
-    )
-    buttons.append(
-        {
-            "type": "button",
-            "text": {"type": "plain_text", "text": "Resolved Manually"},
-            "style": "danger",
-            "action_id": "sysadmin_resolve",
-            "value": ticket.token,
-        }
-    )
 
     blocks: list[dict[str, Any]] = [
         {
@@ -181,7 +153,50 @@ def build_slack_alert_payload(
                 },
             }
         )
-    blocks.append({"type": "actions", "elements": buttons})
+
+    if include_actions:
+        buttons: list[dict[str, Any]] = []
+        if is_approvable_action(ticket.domain, ticket.proposed_action):
+            buttons.append(
+                {
+                    "type": "button",
+                    "text": {"type": "plain_text", "text": f"Approve & Execute ({ticket.proposed_action})"},
+                    "style": "primary",
+                    "action_id": "sysadmin_approve",
+                    "value": ticket.token,
+                }
+            )
+        buttons.append(
+            {
+                "type": "button",
+                "text": {"type": "plain_text", "text": "Snooze 1h"},
+                "action_id": "sysadmin_snooze",
+                "value": ticket.token,
+            }
+        )
+        buttons.append(
+            {
+                "type": "button",
+                "text": {"type": "plain_text", "text": "Resolved Manually"},
+                "style": "danger",
+                "action_id": "sysadmin_resolve",
+                "value": ticket.token,
+            }
+        )
+        blocks.append({"type": "actions", "elements": buttons})
+    else:
+        blocks.append(
+            {
+                "type": "section",
+                "text": {
+                    "type": "mrkdwn",
+                    "text": (
+                        "*Resolve Manually (CLI):*\n"
+                        f'`sysadmin resolve {ticket.token} --reason "<root cause>"`'
+                    ),
+                },
+            }
+        )
 
     payload: dict[str, Any] = {
         "text": f"SysAdmin Escalation ({ticket.domain}:{ticket.target}): {itype}/{sev} — {ticket.reason[:200]}",
@@ -202,12 +217,14 @@ class SlackClient:
         bot_token: str = "",
         channel: str = "",
         signing_secret: str = "",
+        include_actions: bool = False,
         http_post: Callable[..., tuple[int, dict[str, Any]]] | None = None,
     ) -> None:
         self.webhook_url = (webhook_url or "").strip()
         self.bot_token = (bot_token or "").strip()
         self.channel = (channel or "").strip()
         self.signing_secret = (signing_secret or "").strip()
+        self.include_actions = bool(include_actions)
         self._http_post = http_post or http_json_post
 
     @property
@@ -215,14 +232,18 @@ class SlackClient:
         return bool(validate_http_url(self.webhook_url) or (self.bot_token and self.channel))
 
     def send_alert(self, ticket: ChatOpsTicket) -> bool:
-        """Send an interactive Block Kit alert for ``ticket`` and record its Slack ``ts`` when using Web API."""
+        """Send a Block Kit alert for ``ticket`` (one-way by default) and record its Slack ``ts`` on Web API."""
         if not self.enabled:
             return False
         target_url = ""
         try:
             if self.bot_token and self.channel:
                 target_url = "https://slack.com/api/chat.postMessage"
-                slack_payload = build_slack_alert_payload(ticket, channel=self.channel)
+                slack_payload = build_slack_alert_payload(
+                    ticket,
+                    channel=self.channel,
+                    include_actions=self.include_actions,
+                )
                 status, body = self._http_post(
                     target_url,
                     slack_payload,
@@ -235,7 +256,10 @@ class SlackClient:
                 return slack_ok
             if validate_http_url(self.webhook_url):
                 target_url = self.webhook_url
-                slack_payload = build_slack_alert_payload(ticket)
+                slack_payload = build_slack_alert_payload(
+                    ticket,
+                    include_actions=self.include_actions,
+                )
                 status, _body = self._http_post(target_url, slack_payload, None, 5.0)
                 return 200 <= status < 300
         except Exception as e:
@@ -244,6 +268,33 @@ class SlackClient:
                 "Slack ChatOps alert failed for %s:%s: %s",
                 ticket.domain,
                 ticket.target,
+                redact_exception(e, target_url, secrets=secrets),
+            )
+        return False
+
+    def send_text(self, text: str) -> bool:
+        """Send a plain one-way notification/reminder message to Slack."""
+        if not self.enabled:
+            return False
+        target_url = ""
+        try:
+            if self.bot_token and self.channel:
+                target_url = "https://slack.com/api/chat.postMessage"
+                status, body = self._http_post(
+                    target_url,
+                    {"channel": self.channel, "text": text[:3900]},
+                    {"Authorization": f"Bearer {self.bot_token}"},
+                    5.0,
+                )
+                return 200 <= status < 300 and bool(body.get("ok", False))
+            if validate_http_url(self.webhook_url):
+                target_url = self.webhook_url
+                status, _body = self._http_post(target_url, {"text": text[:3900]}, None, 5.0)
+                return 200 <= status < 300
+        except Exception as e:
+            secrets = (self.bot_token,) if self.bot_token else ()
+            log.warning(
+                "Slack ChatOps message failed: %s",
                 redact_exception(e, target_url, secrets=secrets),
             )
         return False

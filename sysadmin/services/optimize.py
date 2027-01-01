@@ -5,13 +5,17 @@ import logging
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import dspy
 
+from ..config.constants import DEFAULT_LLM_TIMEOUT, GEPA_MIN_LLM_TIMEOUT
 from .agent import IncidentDiagnoser, NetworkDiagnoser, SysAdminAgent, build_lm, configure_lm
 from .audit_dataset import audit_to_dspy_examples
-from .dataset import build_three_way_splits
+from .dataset import build_three_way_splits, stratify_three_way_examples
+
+if TYPE_CHECKING:
+    from ..config import AppConfig
 
 log = logging.getLogger(__name__)
 
@@ -181,12 +185,6 @@ def gepa_agent_feedback_metric(
             "Diagnoser output matched expected diagnosis."
             if not diag_errors
             else "Diagnoser mismatch: " + " ".join(diag_errors)
-        )
-    elif pred_name and "decider" in pred_name:
-        fb = (
-            "Policy/Decider chose the right tiered remediation action."
-            if not action_errors
-            else "Policy/Decider mismatch: " + " ".join(action_errors)
         )
     else:
         all_errors = diag_errors + action_errors
@@ -392,6 +390,9 @@ def _compile_with_optimizer(
     resolved_model: str,
     reflection_model: str | None,
     env_path: str | None,
+    config: AppConfig | None = None,
+    use_cache: bool = True,
+    gepa_timeout: float | None = None,
     gepa_budget: str,
     gepa_max_metric_calls: int | None,
     num_threads: int,
@@ -418,7 +419,14 @@ def _compile_with_optimizer(
 
     if optimizer_name == "gepa":
         if reflection_model:
-            refl_lm, refl_name = build_lm(model=reflection_model, temp=1.0, env_path=env_path)
+            refl_lm, refl_name = build_lm(
+                model=reflection_model,
+                temp=1.0,
+                env_path=env_path,
+                config=config,
+                cache=use_cache,
+                timeout=gepa_timeout,
+            )
             resolved_reflection_model: str | None = refl_name
             log.info("Using dedicated GEPA reflection LM: %s", refl_name)
         else:
@@ -516,7 +524,7 @@ def _compute_per_domain_breakdown(
 
 def run_optimization(
     model: str | None = None,
-    target: str = "agent",
+    target: str = "incident",
     optimizer_name: str = "bootstrap",
     train_n: int = 1,
     val_n: int = 1,
@@ -525,6 +533,8 @@ def run_optimization(
     max_rounds: int = 1,
     output_path: str | None = None,
     env_path: str | None = None,
+    config: AppConfig | None = None,
+    use_cache: bool = True,
     audit_path: str | None = None,
     skip_eval: bool = False,
     force_save: bool = False,
@@ -539,7 +549,17 @@ def run_optimization(
 ) -> dict:
     """Configure LM, optimize on train/val, and evaluate regression guard on strictly disjoint testset."""
     module, metric_fn, gepa_metric_fn, default_out = _resolve_target_spec(target)
-    base_lm = configure_lm(model=model, env_path=env_path)
+    gepa_timeout: float | None = None
+    if optimizer_name == "gepa":
+        base_timeout = config.llm_timeout if config is not None else DEFAULT_LLM_TIMEOUT
+        gepa_timeout = max(base_timeout, GEPA_MIN_LLM_TIMEOUT)
+    base_lm = configure_lm(
+        model=model,
+        env_path=env_path,
+        config=config,
+        cache=use_cache,
+        timeout=gepa_timeout,
+    )
     resolved_model = str(model or getattr(base_lm, "model", None) or "configured-default")
     trainset, valset, testset = build_three_way_splits(target=target, train_n=train_n, val_n=val_n, test_n=test_n)
 
@@ -548,8 +568,17 @@ def run_optimization(
         real_examples = audit_to_dspy_examples(audit_path, target=target, only_recovered=True)
         audit_added = len(real_examples)
         if real_examples:
-            trainset = real_examples + trainset
-            log.info("Prepended %d real verified audit examples to trainset", audit_added)
+            real_train, real_val, real_test = stratify_three_way_examples(real_examples, seed=42)
+            trainset = real_train + trainset
+            valset = real_val + valset
+            testset = real_test + testset
+            log.info(
+                "Stratified %d real verified audit examples across train=%d / val=%d / test=%d",
+                audit_added,
+                len(real_train),
+                len(real_val),
+                len(real_test),
+            )
         else:
             log.warning("No verified incidents found in %s; using synthetic split only", audit_path)
 
@@ -565,7 +594,8 @@ def run_optimization(
         optimizer_name=optimizer_name, target=target, module=module, trainset=trainset, valset=valset,
         testset=testset, metric_fn=metric_fn, gepa_metric_fn=gepa_metric_fn, max_demos=max_demos,
         max_rounds=max_rounds, base_lm=base_lm, resolved_model=resolved_model, reflection_model=reflection_model,
-        env_path=env_path, gepa_budget=gepa_budget, gepa_max_metric_calls=gepa_max_metric_calls, num_threads=num_threads,
+        env_path=env_path, config=config, use_cache=use_cache, gepa_timeout=gepa_timeout,
+        gepa_budget=gepa_budget, gepa_max_metric_calls=gepa_max_metric_calls, num_threads=num_threads,
     )
     optimized_score, optimized_details = None, {}
     if not skip_eval:

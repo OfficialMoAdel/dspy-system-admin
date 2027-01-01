@@ -1,8 +1,9 @@
 """Tests for Pydantic/DSPy schemas, IncidentDiagnoser, PolicyEngine, and prompt-injection hardening."""
 from __future__ import annotations
 
+import sys
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 from pydantic import ValidationError
@@ -335,3 +336,185 @@ class TestPromptInjectionHardening:
         exe = SecureExecutor(audit, dry_run=True, allowed_services=["nginx.service"], automated=True)
         assert exe.execute_for_target("service_restart", "nginx.service; rm -rf /", "injected") is False
         assert exe.execute_for_target("wifi_down", "wlP9s9", "injected") is False
+
+
+class TestP01BuildLMHardeningAndConfigForwarding:
+    def test_daemon_build_lm_defaults_disable_cache_and_bound_timeout_retries(self):
+        from sysadmin.config.settings import AppConfig
+        from sysadmin.services.agent import build_lm
+
+        cfg = AppConfig()
+        lm, model_name = build_lm(config=cfg)
+        assert model_name == "ollama_chat/qwen3:1.7b"
+        assert lm.cache is False
+        assert lm.kwargs["timeout"] == 30.0
+        assert lm.num_retries == 1
+
+    @pytest.mark.parametrize("bad_timeout", [0, -5, float("nan"), float("inf"), float("-inf"), "abc", True])
+    def test_app_config_and_build_lm_reject_invalid_timeout(self, bad_timeout):
+        from sysadmin.config.settings import AppConfig
+        from sysadmin.services.agent import build_lm
+
+        with pytest.raises((ValueError, TypeError)):
+            AppConfig(llm_timeout=bad_timeout)  # type: ignore[arg-type]
+        with pytest.raises((ValueError, TypeError)):
+            AppConfig.load(environ={"SYSADMIN_LLM_TIMEOUT": str(bad_timeout)})
+        with pytest.raises((ValueError, TypeError)):
+            build_lm(model="ollama_chat/qwen3:1.7b", timeout=bad_timeout)  # type: ignore[arg-type]
+
+    @pytest.mark.parametrize("bad_retries", [-1, -10, "abc", 1.5, True])
+    def test_app_config_and_build_lm_reject_invalid_max_retries(self, bad_retries):
+        from sysadmin.config.settings import AppConfig
+        from sysadmin.services.agent import build_lm
+
+        with pytest.raises((ValueError, TypeError)):
+            AppConfig(llm_max_retries=bad_retries)  # type: ignore[arg-type]
+        with pytest.raises((ValueError, TypeError)):
+            build_lm(model="ollama_chat/qwen3:1.7b", num_retries=bad_retries)  # type: ignore[arg-type]
+
+    def test_cli_optimize_and_export_traces_forward_cwd_dotenv_config_without_env_file(self, tmp_path, monkeypatch):
+        from sysadmin import cli
+
+        (tmp_path / ".env").write_text(
+            "LLM_MODEL=ollama_chat/qwen3:1.7b\n"
+            "OLLAMA_HOST=http://10.20.30.40:11434\n"
+            "LLM_TEMPERATURE=0.25\n"
+            "LLM_MAX_TOKENS=2048\n"
+            "SYSADMIN_LLM_TIMEOUT=45\n"
+            "SYSADMIN_LLM_MAX_RETRIES=2\n",
+            encoding="utf-8",
+        )
+        monkeypatch.chdir(tmp_path)
+        for key in (
+            "LLM_MODEL",
+            "OLLAMA_HOST",
+            "LLM_TEMPERATURE",
+            "LLM_MAX_TOKENS",
+            "SYSADMIN_LLM_TIMEOUT",
+            "SYSADMIN_LLM_MAX_RETRIES",
+        ):
+            monkeypatch.delenv(key, raising=False)
+
+        captured_lms: list = []
+
+        def fake_configure(lm):
+            captured_lms.append(lm)
+
+        fake_opt = MagicMock()
+        fake_opt.compile.return_value = MagicMock()
+
+        with (
+            patch("sysadmin.services.agent.dspy.configure", side_effect=fake_configure),
+            patch("sysadmin.services.optimize.dspy.GEPA", return_value=fake_opt) as mock_gepa,
+            patch.object(
+                sys,
+                "argv",
+                [
+                    "sysadmin",
+                    "optimize",
+                    "--target",
+                    "incident",
+                    "--optimizer",
+                    "gepa",
+                    "--skip-eval",
+                    "--output",
+                    str(tmp_path / "out.json"),
+                ],
+            ),
+        ):
+            cli.main()
+
+        assert len(captured_lms) == 1
+        gepa_base_lm = captured_lms[0]
+        assert gepa_base_lm.cache is True
+        assert gepa_base_lm.kwargs["api_base"] == "http://10.20.30.40:11434"
+        assert gepa_base_lm.kwargs["temperature"] == 0.25
+        assert gepa_base_lm.kwargs["max_tokens"] == 2048
+        assert gepa_base_lm.kwargs["timeout"] == 120.0
+        assert gepa_base_lm.num_retries == 2
+        assert mock_gepa.call_args.kwargs["reflection_lm"] is gepa_base_lm
+
+        captured_lms.clear()
+        with (
+            patch("sysadmin.services.agent.dspy.configure", side_effect=fake_configure),
+            patch("sysadmin.services.teacher_export.collect_teacher_traces", return_value=([], {
+                "total_examples": 0,
+                "passed_examples": 0,
+                "rejected_examples": 0,
+                "failed_calls": 0,
+                "exported_records": 0,
+            })),
+            patch.object(
+                sys,
+                "argv",
+                [
+                    "sysadmin",
+                    "export-traces",
+                    "--output",
+                    str(tmp_path / "traces.jsonl"),
+                ],
+            ),
+        ):
+            cli.main()
+
+        assert len(captured_lms) == 1
+        trace_lm = captured_lms[0]
+        assert trace_lm.cache is False
+        assert trace_lm.kwargs["api_base"] == "http://10.20.30.40:11434"
+        assert trace_lm.kwargs["temperature"] == 0.25
+        assert trace_lm.kwargs["max_tokens"] == 2048
+        assert trace_lm.kwargs["timeout"] == 120.0
+        assert trace_lm.num_retries == 2
+
+    def test_simulated_llm_timeout_triggers_llm_health_guard_without_cache(self, tmp_path):
+        from sysadmin.config.settings import AppConfig
+        from sysadmin.plugins.base import DomainPlugin, IncidentEvent, PluginVerification
+        from sysadmin.services.agent import build_lm
+        from sysadmin.services.orchestrator import MultiDomainOrchestrator
+        from sysadmin.storage.audit import AuditLogger
+
+        lm, _ = build_lm(config=AppConfig(llm_timeout=1.5, llm_max_retries=0))
+        assert lm.cache is False
+        assert lm.kwargs["timeout"] == 1.5
+        assert lm.num_retries == 0
+
+        class _FailingPlugin(DomainPlugin):
+            name = "systemd"
+            remediation_tiers = ("service_restart",)
+
+            def poll(self):
+                return [
+                    IncidentEvent(
+                        domain="systemd",
+                        target="nginx.service",
+                        metrics={"unit": "nginx.service"},
+                        recent_logs="segfault",
+                    )
+                ]
+
+            def verify(self, target: str) -> PluginVerification:
+                return PluginVerification(recovered=False)
+
+            def reset_target(self, target: str) -> None:
+                pass
+
+        audit_path = tmp_path / "audit.jsonl"
+        audit = AuditLogger(str(audit_path))
+        exe = SecureExecutor(audit, dry_run=True, allowed_services=["nginx.service"], automated=True)
+        clock = [1000.0]
+        orch = MultiDomainOrchestrator(
+            plugins=[_FailingPlugin()],
+            executor=exe,
+            audit=audit,
+            diagnoser=MagicMock(side_effect=TimeoutError("simulated LLM read timeout")),
+            cooldown=0.0,
+            post_reset_sleep=0.0,
+            llm_failure_threshold=1,
+            dry_run=True,
+            clock=lambda: clock[0],
+        )
+        assert orch.run_once() == 1
+        assert orch._llm_health_guard.consecutive_failures == 1
+        clock[0] += 35.0
+        assert orch.run_once() == 1
+        assert orch._llm_health_guard.consecutive_failures == 2

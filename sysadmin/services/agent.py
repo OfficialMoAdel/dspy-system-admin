@@ -5,11 +5,13 @@ import json
 import logging
 import os
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import dspy
 
 from ..config.constants import (
+    DEFAULT_LLM_MAX_RETRIES,
+    DEFAULT_LLM_TIMEOUT,
     DEFAULT_MAX_TOKENS,
     DEFAULT_MODEL,
     DEFAULT_OLLAMA_HOST,
@@ -17,6 +19,7 @@ from ..config.constants import (
     DEFAULT_TEMPERATURE,
     KNOWN_WIFI_ISSUES,
 )
+from ..config.settings import parse_strict_non_negative_int, parse_strict_positive_float
 from ..shared.env_io import parse_env_file
 from ..shared.log_collector import wrap_untrusted_logs
 from .policy import PolicyEngine
@@ -68,7 +71,7 @@ class IncidentDiagnoser(dspy.Module):
             keys = sorted(raw.keys())
             log.warning(
                 "Compiled artifact %s is incompatible with IncidentDiagnoser (expected 'predict' key, found %s). "
-                "Re-compile with `sysadmin optimize --target diagnoser`; using uncompiled module.",
+                "Re-compile with `sysadmin optimize --target incident`; using uncompiled module.",
                 path,
                 keys,
             )
@@ -186,6 +189,10 @@ def build_lm(
     api_key: str | None = None,
     env_path: str | Path | None = None,
     config: AppConfig | None = None,
+    *,
+    cache: bool = False,
+    timeout: float | None = None,
+    num_retries: int | None = None,
 ):
     """Build a dspy.LM instance without mutating global dspy.settings or os.environ.
 
@@ -208,6 +215,16 @@ def build_lm(
         resolved_model = (model or config.llm_model or DEFAULT_MODEL).strip()
         resolved_temp = config.llm_temperature if temp is None else temp
         resolved_max_tokens = config.llm_max_tokens if max_tokens is None else max_tokens
+        resolved_timeout = parse_strict_positive_float(
+            config.llm_timeout if timeout is None else timeout,
+            DEFAULT_LLM_TIMEOUT,
+            field_name="llm_timeout",
+        )
+        resolved_retries = parse_strict_non_negative_int(
+            config.llm_max_retries if num_retries is None else num_retries,
+            DEFAULT_LLM_MAX_RETRIES,
+            field_name="llm_max_retries",
+        )
     else:
         resolved_model = (model or _env_get("LLM_MODEL") or DEFAULT_MODEL).strip()
         if temp is not None:
@@ -228,12 +245,24 @@ def build_lm(
             except ValueError:
                 resolved_max_tokens = DEFAULT_MAX_TOKENS
 
+        resolved_timeout = parse_strict_positive_float(
+            timeout if timeout is not None else _env_get("SYSADMIN_LLM_TIMEOUT"),
+            DEFAULT_LLM_TIMEOUT,
+            field_name="llm_timeout",
+        )
+        resolved_retries = parse_strict_non_negative_int(
+            num_retries if num_retries is not None else _env_get("SYSADMIN_LLM_MAX_RETRIES"),
+            DEFAULT_LLM_MAX_RETRIES,
+            field_name="llm_max_retries",
+        )
+
     if "/" not in resolved_model:
         resolved_model = f"ollama_chat/{resolved_model}"
 
-    kwargs: dict = {
+    kwargs: dict[str, Any] = {
         "temperature": resolved_temp,
         "max_tokens": resolved_max_tokens,
+        "timeout": resolved_timeout,
     }
 
     if resolved_model.startswith("openrouter/"):
@@ -282,7 +311,7 @@ def build_lm(
         if token:
             kwargs["api_key"] = token
 
-    return dspy.LM(resolved_model, **kwargs), resolved_model
+    return dspy.LM(resolved_model, cache=bool(cache), num_retries=resolved_retries, **kwargs), resolved_model
 
 
 def configure_lm(
@@ -292,6 +321,10 @@ def configure_lm(
     api_key: str | None = None,
     env_path: str | Path | None = None,
     config: AppConfig | None = None,
+    *,
+    cache: bool = False,
+    timeout: float | None = None,
+    num_retries: int | None = None,
 ):
     """Configure DSPy globally with OpenRouter, Gemini, Ollama, or any compatible provider."""
     lm, resolved_model = build_lm(
@@ -301,6 +334,9 @@ def configure_lm(
         api_key=api_key,
         env_path=env_path,
         config=config,
+        cache=cache,
+        timeout=timeout,
+        num_retries=num_retries,
     )
     dspy.configure(lm=lm)
     log.info("Configured DSPy LM: %s", resolved_model)

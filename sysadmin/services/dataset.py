@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import random
+from collections.abc import Sequence
 from typing import Any
 
 from ..config.constants import DEFAULT_INTERFACE, KNOWN_WIFI_ISSUES
@@ -141,12 +142,56 @@ def split_multidomain_eval_cases(
     for _domain, items in by_domain.items():
         shuffled = list(items)
         rng.shuffle(shuffled)
-        # 12 cases per domain -> 6 train / 3 val / 3 test (total 18 / 9 / 9 = 36 strictly disjoint)
+        # 20 cases per domain -> 10 train / 5 val / 5 test (total 30 / 15 / 15 = 60 strictly disjoint)
         n_train = len(shuffled) // 2
         n_val = (len(shuffled) - n_train) // 2
         train.extend(shuffled[:n_train])
         val.extend(shuffled[n_train : n_train + n_val])
         test.extend(shuffled[n_train + n_val :])
+    return train, val, test
+
+
+def stratify_three_way_examples(
+    examples: Sequence[Any],
+    *,
+    seed: int = 42,
+) -> tuple[list[Any], list[Any], list[Any]]:
+    """Stratify real-world DSPy Examples across ``(train, val, test)`` by domain without leakage.
+
+    For small per-domain buckets:
+      - ``1`` example -> ``train``
+      - ``2`` examples -> ``1 train / 1 test``
+      - ``3`` examples -> ``1 train / 1 val / 1 test``
+      - ``>= 4`` examples -> ``~50% train / 25% val / 25% test``
+    """
+    by_domain: dict[str, list[Any]] = {}
+    for ex in examples:
+        dom = str(getattr(ex, "domain", None) or "wifi")
+        by_domain.setdefault(dom, []).append(ex)
+
+    rng = random.Random(seed)
+    train: list[Any] = []
+    val: list[Any] = []
+    test: list[Any] = []
+    for dom in sorted(by_domain):
+        bucket = list(by_domain[dom])
+        rng.shuffle(bucket)
+        n = len(bucket)
+        if n == 1:
+            train.extend(bucket)
+        elif n == 2:
+            train.append(bucket[0])
+            test.append(bucket[1])
+        elif n == 3:
+            train.append(bucket[0])
+            val.append(bucket[1])
+            test.append(bucket[2])
+        else:
+            n_train = n // 2
+            n_val = (n - n_train) // 2
+            train.extend(bucket[:n_train])
+            val.extend(bucket[n_train : n_train + n_val])
+            test.extend(bucket[n_train + n_val :])
     return train, val, test
 
 
@@ -346,7 +391,7 @@ def to_dspy_examples(n: int = 2, seed: int = 42, iface: str = DEFAULT_INTERFACE)
 
 
 def build_splits(
-    target: str = "agent",
+    target: str = "incident",
     train_n: int = 1,
     val_n: int = 1,
     train_seed: int = 42,
@@ -356,7 +401,7 @@ def build_splits(
     """Build reproducible (trainset, valset) splits with disjoint seeds and log variants.
 
     For ``target="incident"``, uses the fixed stratified multi-domain fixture bank
-    (18 train / 9 val from ``split_multidomain_eval_cases``); ``train_n``, ``val_n``,
+    (30 train / 15 val from ``split_multidomain_eval_cases``); ``train_n``, ``val_n``,
     ``val_seed``, and ``iface`` do not resize the fixture set.
     """
     if target == "incident":
@@ -380,7 +425,7 @@ def build_splits(
 
 
 def build_three_way_splits(
-    target: str = "agent",
+    target: str = "incident",
     train_n: int = 1,
     val_n: int = 1,
     test_n: int = 1,
@@ -391,7 +436,7 @@ def build_three_way_splits(
 ) -> tuple[list[Any], list[Any], list[Any]]:
     """Build disjoint (trainset, valset, testset) so GEPA valset never leaks into Regression Guard.
 
-    For ``target="incident"``, draws strictly disjoint multi-domain scenarios (18/9/9)
+    For ``target="incident"``, draws strictly disjoint multi-domain scenarios (30/15/15)
     from ``eval_fixtures.py``; ``train_n``, ``val_n``, ``test_n``, ``val_seed``,
     ``test_seed``, and ``iface`` are ignored for the fixed fixture bank. For
     ``target="agent"`` / ``"diagnoser"``, assigns distinct RNG seeds and distinct log

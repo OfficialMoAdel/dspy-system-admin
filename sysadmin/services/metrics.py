@@ -6,17 +6,22 @@ import socket
 import time
 from collections import Counter
 from collections.abc import Callable
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from .. import __version__
+from ..config.constants import DEFAULT_COOLDOWN
 from ..shared.atomic_io import write_text_atomic
+from ..shared.audit_io import list_audit_files, parse_non_negative_float
 from ..storage.state import StateStore
 from .report import generate_report
 
 log = logging.getLogger(__name__)
 
 DEFAULT_METRICS_PATH = "/var/lib/node_exporter/textfile_collector/sysadmin.prom"
+DEFAULT_IDLE_REWRITE_INTERVAL = 60.0
+DEFAULT_WINDOW_CACHE_TTL = 60.0
 
 
 def _escape_label(value: Any) -> str:
@@ -46,12 +51,16 @@ def render_prometheus_metrics(
     *,
     now: float | None = None,
     host: str | None = None,
+    cooldown: float = DEFAULT_COOLDOWN,
 ) -> str:
     """Render audit summary and live state.json into Prometheus textfile exposition format."""
     now_ts = time.time() if now is None else float(now)
     hostname = host or socket.gethostname()
     state = state_data if isinstance(state_data, dict) else {}
     mode = str(state.get("mode") or report_summary.get("mode_filter") or "enforce")
+    window_days = parse_non_negative_float(report_summary.get("window_days")) or 0.0
+    count_metric_type = "gauge" if window_days > 0.0 else "counter"
+    eff_cooldown = max(0.0, float(cooldown))
 
     lines: list[str] = []
 
@@ -85,7 +94,7 @@ def render_prometheus_metrics(
     add_family(
         "sysadmin_decisions_total",
         "Total IncidentDiagnoser decisions recorded in audit.jsonl by outcome.",
-        "counter",
+        count_metric_type,
         [
             ({"outcome": "issue_detected"}, int(decisions.get("issues_detected", 0))),
             ({"outcome": "healthy"}, int(decisions.get("healthy", 0))),
@@ -97,7 +106,7 @@ def render_prometheus_metrics(
         add_family(
             "sysadmin_issues_by_type_total",
             "Total detected incidents grouped by diagnosed issue_type.",
-            "counter",
+            count_metric_type,
             [({"issue_type": k}, int(v)) for k, v in sorted(by_issue.items())],
         )
 
@@ -107,13 +116,13 @@ def render_prometheus_metrics(
         add_family(
             "sysadmin_actions_executed_total",
             "Total executed whitelisted remediation actions by action name.",
-            "counter",
+            count_metric_type,
             [({"action": k}, int(v)) for k, v in sorted(exe_counts.items())],
         )
     add_family(
         "sysadmin_actions_outcome_total",
         "Total executed remediation actions by execution outcome.",
-        "counter",
+        count_metric_type,
         [
             ({"outcome": "succeeded"}, int(exe.get("succeeded", 0))),
             ({"outcome": "failed"}, int(exe.get("failed", 0))),
@@ -125,7 +134,7 @@ def render_prometheus_metrics(
         add_family(
             "sysadmin_shadow_actions_total",
             "Total actions that would have been executed in --shadow mode.",
-            "counter",
+            count_metric_type,
             [({"action": k}, int(v)) for k, v in sorted(shadow_counts.items())],
         )
 
@@ -133,7 +142,7 @@ def render_prometheus_metrics(
     add_family(
         "sysadmin_verifications_total",
         "Total closed-loop post-remediation verifications by recovery outcome.",
-        "counter",
+        count_metric_type,
         [
             ({"outcome": "recovered"}, int(ver.get("recovered", 0))),
             ({"outcome": "unrecovered"}, int(ver.get("unrecovered", 0))),
@@ -143,43 +152,43 @@ def render_prometheus_metrics(
     add_family(
         "sysadmin_escalations_total",
         "Total escalation alerts emitted by the agent.",
-        "counter",
+        count_metric_type,
         [(None, int(report_summary.get("escalations", 0)))],
     )
     add_family(
         "sysadmin_llm_unavailable_total",
         "Total rate-limited LLM unavailability alerts recorded.",
-        "counter",
+        count_metric_type,
         [(None, int(report_summary.get("llm_unavailable", 0)))],
     )
     add_family(
         "sysadmin_forensic_snapshots_total",
         "Total pre-action forensic snapshots captured.",
-        "counter",
+        count_metric_type,
         [(None, int(report_summary.get("forensic_snapshots", 0)))],
     )
     add_family(
         "sysadmin_config_drifts_total",
         "Total Config-Drift Gate triggers blocking auto-restart after recent config changes.",
-        "counter",
+        count_metric_type,
         [(None, int(report_summary.get("config_drifts", 0)))],
     )
     add_family(
         "sysadmin_correlated_holds_total",
         "Total cross-domain correlation holds deferring downstream restarts.",
-        "counter",
+        count_metric_type,
         [(None, int(report_summary.get("correlated_holds", 0)))],
     )
     add_family(
         "sysadmin_human_resolutions_total",
         "Total verified human-in-the-loop resolutions recorded via ChatOps or CLI.",
-        "counter",
+        count_metric_type,
         [(None, int(report_summary.get("human_resolutions", 0)))],
     )
     add_family(
         "sysadmin_errors_total",
         "Total runtime errors logged to audit.jsonl.",
-        "counter",
+        count_metric_type,
         [(None, int(report_summary.get("errors", 0)))],
     )
 
@@ -240,8 +249,13 @@ def render_prometheus_metrics(
         halted = bool(entry.get("halted", False))
         if halted:
             active_halts += 1
-        esc_until = float(entry.get("escalated_until", 0.0) or 0.0)
-        if not halted and esc_until > now_ts:
+        esc_until = parse_non_negative_float(entry.get("escalated_until")) or 0.0
+        last_action_ts = parse_non_negative_float(entry.get("last_action_ts")) or 0.0
+        in_esc_cooldown = esc_until > now_ts
+        in_action_cooldown = (
+            eff_cooldown > 0.0 and last_action_ts > 0.0 and (now_ts - last_action_ts) < eff_cooldown
+        )
+        if not halted and (in_esc_cooldown or in_action_cooldown):
             active_cooldowns += 1
         target_halted_samples.append(({"domain": dom, "target": tgt}, 1 if halted else 0))
 
@@ -313,6 +327,8 @@ class PrometheusTextfileExporter:
         include_simulated: bool = False,
         host: str | None = None,
         clock: Callable[[], float] | None = None,
+        cooldown: float = DEFAULT_COOLDOWN,
+        min_rewrite_interval: float = DEFAULT_IDLE_REWRITE_INTERVAL,
     ):
         self.output_path = Path(output_path).expanduser()
         self.audit_path = Path(audit_path).expanduser() if audit_path is not None else None
@@ -321,30 +337,134 @@ class PrometheusTextfileExporter:
         self.include_simulated = bool(include_simulated)
         self.host = host
         self._clock = clock or time.time
+        self.cooldown = max(0.0, float(cooldown))
+        self.min_rewrite_interval = max(0.0, float(min_rewrite_interval))
+
+        self._cached_audit_sig: tuple[tuple[str, int, int, int], ...] | None = None
+        self._cached_summary: dict[str, Any] = {}
+        self._cached_summary_ts: float = 0.0
+        self._last_written_audit_sig: tuple[tuple[str, int, int, int], ...] | None = None
+        self._last_written_state_sig: tuple[int, int, int] | None = None
+        self._last_write_ts: float = 0.0
+        self._next_cooldown_expiry: float | None = None
+
+    def _audit_files_signature(self) -> tuple[tuple[str, int, int, int], ...]:
+        if self.audit_path is None:
+            return ()
+        sig: list[tuple[str, int, int, int]] = []
+        for fpath in list_audit_files(self.audit_path, include_rotated=True):
+            try:
+                st = fpath.stat()
+            except OSError:
+                continue
+            sig.append((str(fpath), st.st_ino, st.st_size, st.st_mtime_ns))
+        return tuple(sig)
+
+    def _state_file_signature(self) -> tuple[int, int, int] | None:
+        if self.state_store is None:
+            return None
+        try:
+            st = self.state_store.path.stat()
+        except OSError:
+            return None
+        return (st.st_ino, st.st_size, st.st_mtime_ns)
+
+    def _compute_next_cooldown_expiry(
+        self,
+        state_data: dict[str, Any] | None,
+        now_ts: float,
+    ) -> float | None:
+        if not isinstance(state_data, dict):
+            return None
+        targets_map = state_data.get("targets")
+        if not isinstance(targets_map, dict):
+            return None
+        expiries: list[float] = []
+        for entry in targets_map.values():
+            if not isinstance(entry, dict) or entry.get("halted"):
+                continue
+            esc_until = parse_non_negative_float(entry.get("escalated_until")) or 0.0
+            if esc_until > now_ts:
+                expiries.append(esc_until)
+            last_ts = parse_non_negative_float(entry.get("last_action_ts")) or 0.0
+            if self.cooldown > 0.0 and last_ts > 0.0:
+                act_expiry = last_ts + self.cooldown
+                if act_expiry > now_ts:
+                    expiries.append(act_expiry)
+        return min(expiries) if expiries else None
+
+    def _get_report_summary(
+        self,
+        now_ts: float,
+        audit_sig: tuple[tuple[str, int, int, int], ...],
+    ) -> dict[str, Any]:
+        if self.audit_path is None:
+            return {}
+        window_cache_fresh = (
+            self.window_days <= 0.0
+            or (now_ts - self._cached_summary_ts) < DEFAULT_WINDOW_CACHE_TTL
+        )
+        if self._cached_audit_sig == audit_sig and window_cache_fresh:
+            return self._cached_summary
+        now_dt = datetime.fromtimestamp(now_ts, tz=timezone.utc)
+        summary = generate_report(
+            audit_path=self.audit_path,
+            days=self.window_days,
+            include_simulated=self.include_simulated,
+            now=now_dt,
+        )
+        self._cached_audit_sig = audit_sig
+        self._cached_summary = summary
+        self._cached_summary_ts = now_ts
+        return summary
 
     def render(self) -> str:
-        summary = (
-            generate_report(
-                audit_path=self.audit_path,
-                days=self.window_days,
-                include_simulated=self.include_simulated,
-            )
-            if self.audit_path is not None
-            else {}
-        )
+        now_ts = float(self._clock())
+        audit_sig = self._audit_files_signature()
+        summary = self._get_report_summary(now_ts, audit_sig)
         state_data = self.state_store.load() if self.state_store is not None else None
         return render_prometheus_metrics(
             summary,
             state_data,
-            now=self._clock(),
+            now=now_ts,
             host=self.host,
+            cooldown=self.cooldown,
         )
 
-    def export(self) -> bool:
-        """Render and atomically write `.prom` metrics; never raises on I/O errors."""
+    def export(self, *, force: bool = False) -> bool:
+        """Render and atomically write `.prom` metrics on change or periodic refresh; never raises on I/O errors."""
         try:
-            content = self.render()
+            now_ts = float(self._clock())
+            audit_sig = self._audit_files_signature()
+            state_sig = self._state_file_signature()
+            due = (
+                force
+                or self._last_write_ts <= 0.0
+                or audit_sig != self._last_written_audit_sig
+                or state_sig != self._last_written_state_sig
+                or (self._next_cooldown_expiry is not None and now_ts >= self._next_cooldown_expiry)
+                or self.min_rewrite_interval <= 0.0
+                or (now_ts - self._last_write_ts) >= self.min_rewrite_interval
+            )
+            if not due:
+                return True
+            summary = self._get_report_summary(now_ts, audit_sig)
+            state_data = self.state_store.load() if self.state_store is not None else None
+            content = render_prometheus_metrics(
+                summary,
+                state_data,
+                now=now_ts,
+                host=self.host,
+                cooldown=self.cooldown,
+            )
         except Exception as e:
             log.warning("Failed rendering Prometheus metrics: %s", e)
             return False
-        return write_textfile_atomic(self.output_path, content)
+
+        ok = write_textfile_atomic(self.output_path, content)
+        if ok:
+            self._last_written_audit_sig = audit_sig
+            self._last_written_state_sig = state_sig
+            self._last_write_ts = now_ts
+            self._next_cooldown_expiry = self._compute_next_cooldown_expiry(state_data, now_ts)
+        return ok

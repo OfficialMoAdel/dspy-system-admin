@@ -13,14 +13,19 @@ from .signatures import DiagnosisResult
 log = logging.getLogger(__name__)
 
 
-def load_audit_records(audit_path: str | Path) -> list[dict[str, Any]]:
-    """Read valid JSONL entries from an audit log file."""
+def load_audit_records(
+    audit_path: str | Path,
+    *,
+    include_rotated: bool = True,
+) -> list[dict[str, Any]]:
+    """Read valid JSONL entries from an audit log file (and rotated backups by default)."""
     path = Path(audit_path).expanduser()
     records, _ = read_audit_records(
         path,
         on_malformed=lambda line_no, _raw: log.warning(
             "Skipping malformed JSONL line %d in %s", line_no, path
         ),
+        include_rotated=include_rotated,
     )
     return records
 
@@ -120,11 +125,12 @@ def extract_verified_incidents(
     *,
     include_simulated: bool = False,
     include_dry_run: bool = False,
+    include_shadow: bool = False,
 ) -> list[dict[str, Any]]:
     """Correlate decision and verification events strictly by `incident_id` across all domains.
 
     Falls back to sequential correlation only for legacy records that lack `incident_id`.
-    Excludes `simulated=True` and `mode="dry_run"` entries by default.
+    Excludes `simulated=True`, `mode="dry_run"`, and `mode="shadow"` entries by default.
     """
     records = load_audit_records(audit_path)
     incidents: list[dict[str, Any]] = []
@@ -138,6 +144,7 @@ def extract_verified_incidents(
             rec,
             include_simulated=include_simulated,
             include_dry_run=include_dry_run,
+            include_shadow=include_shadow,
         ):
             continue
 
@@ -261,6 +268,7 @@ def audit_to_dspy_examples(
     *,
     include_simulated: bool = False,
     include_dry_run: bool = False,
+    include_shadow: bool = False,
 ):
     """Convert correlated multi-domain audit.jsonl incidents into DSPy Examples."""
     import dspy
@@ -270,6 +278,7 @@ def audit_to_dspy_examples(
         only_recovered=only_recovered,
         include_simulated=include_simulated,
         include_dry_run=include_dry_run,
+        include_shadow=include_shadow,
     )
     examples = []
     for inc in incidents:
@@ -339,6 +348,7 @@ def export_audit_dataset(
     *,
     include_simulated: bool = False,
     include_dry_run: bool = False,
+    include_shadow: bool = False,
 ) -> int:
     """Export verified multi-domain incidents from audit.jsonl into a clean JSONL training file."""
     incidents = extract_verified_incidents(
@@ -346,6 +356,7 @@ def export_audit_dataset(
         only_recovered=only_recovered,
         include_simulated=include_simulated,
         include_dry_run=include_dry_run,
+        include_shadow=include_shadow,
     )
     out = Path(output_path).expanduser()
     out.parent.mkdir(parents=True, exist_ok=True)

@@ -1,14 +1,16 @@
 """Manual incident resolution workflow service for CLI ground-truth labeling & halt clearing."""
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from ..clients.chatops.models import ChatOpsTicket
-from ..storage.audit import DEFAULT_PATH as DEFAULT_AUDIT_PATH
+from ..config.wiring import resolve_artifact_paths
+from ..shared.audit_io import parse_non_negative_float, parse_non_negative_int
 from ..storage.audit import AuditLogger
-from ..storage.state import DEFAULT_STATE_PATH, StateStore, make_target_key
+from ..storage.state import StateStore, make_target_key
 from .chatops_service import ChatOpsManager, validate_human_labels
 from .incidents import query_incidents
 
@@ -53,8 +55,9 @@ def resolve_incident_manually(
         action=action,
     )
 
-    resolved_audit_path = audit_path or DEFAULT_AUDIT_PATH
-    resolved_state_path = state_path or DEFAULT_STATE_PATH
+    paths = resolve_artifact_paths(audit_path=audit_path, state_path=state_path)
+    resolved_audit_path = paths.audit_path
+    resolved_state_path = paths.state_path
     store = StateStore(resolved_state_path)
     state = store.load()
 
@@ -68,6 +71,8 @@ def resolve_incident_manually(
     target: str | None = None
     ticket_token: str | None = None
     correlation_id: str | None = None
+    orig_mode: str | None = None
+    orig_simulated: bool | None = None
 
     if ticket is not None:
         incident_id = ticket.incident_id
@@ -75,21 +80,39 @@ def resolve_incident_manually(
         target = ticket.target
         ticket_token = ticket.token
         correlation_id = ticket.correlation_id
-    else:
-        # 2. Fallback: look up incident directly in audit.jsonl by exact incident_id
-        q = query_incidents(audit_path=resolved_audit_path, days=0, limit=1, incident_id=ref)
+        orig_mode = ticket.mode
+        orig_simulated = ticket.simulated
+
+    # Look up incident in audit.jsonl when no ticket matched OR legacy ticket lacks mode/simulated metadata
+    lookup_ref = incident_id if ticket is not None else ref
+    if ticket is None or orig_mode is None or orig_simulated is None:
+        q = query_incidents(
+            audit_path=resolved_audit_path,
+            days=0,
+            limit=1,
+            incident_id=lookup_ref,
+            include_simulated=True,
+        )
         if q["incidents"]:
             inc = q["incidents"][0]
-            incident_id = inc["incident_id"]
-            domain = inc["domain"]
-            target = inc["target"]
-            correlation_id = inc.get("correlation_id")
+            if ticket is None:
+                incident_id = inc["incident_id"]
+                domain = inc["domain"]
+                target = inc["target"]
+                correlation_id = inc.get("correlation_id")
+            if orig_mode is None and inc.get("mode"):
+                orig_mode = str(inc["mode"])
+            if orig_simulated is None and inc.get("simulated") is not None:
+                orig_simulated = bool(inc["simulated"])
 
     if not incident_id or not domain or not target:
         raise ResolutionNotFoundError(f"No matching ticket or incident found for '{ref}'.")
 
+    resolved_mode = orig_mode or str(state.get("mode") or "enforce")
+    resolved_simulated = bool(orig_simulated) if orig_simulated is not None else False
     actor_label = f"cli:{actor}"
-    audit = AuditLogger(resolved_audit_path, mode="enforce", simulated=False)
+    now_ts = time.time()
+    audit = AuditLogger(resolved_audit_path, mode=resolved_mode, simulated=resolved_simulated)
     audit.log_human_resolution(
         domain=domain,
         target=target,
@@ -98,7 +121,7 @@ def resolve_incident_manually(
         actor=actor_label,
         verified_issue_type=v_itype,
         verified_severity=v_sev,
-        verified_action=v_act or "escalate",
+        verified_action=v_act,
         recovered=True,
         ticket_token=ticket_token,
         incident_id=incident_id,
@@ -128,9 +151,11 @@ def resolve_incident_manually(
             target_ticket.mark_resolved(
                 resolved_by=actor_label,
                 resolution_reason=reason,
+                resolved_at=target_ticket.resolved_at if target_ticket.resolved_at is not None else now_ts,
                 verified_issue_type=v_itype,
                 verified_severity=v_sev,
                 verified_action=v_act,
+                updated_at=now_ts,
             )
             tickets_map[ticket.token] = target_ticket.to_dict()
             modified = True
@@ -138,6 +163,16 @@ def resolve_incident_manually(
         ack_ok, _ack_msg, ack_modified = StateStore.clear_halt_in_state(fresh_state, canonical)
         if ack_modified:
             modified = True
+        else:
+            targets_map = fresh_state.get("targets")
+            if isinstance(targets_map, dict):
+                existing_entry = targets_map.get(canonical)
+                if isinstance(existing_entry, dict):
+                    last_ts = parse_non_negative_float(existing_entry.get("last_action_ts")) or 0.0
+                    if last_ts > 0.0:
+                        existing_entry["last_action_ts"] = 0.0
+                        existing_entry["ack_seq"] = parse_non_negative_int(existing_entry.get("ack_seq"), 0) + 1
+                        modified = True
         return modified, ack_ok
 
     saved, (_modified, ack_ok) = store.update(

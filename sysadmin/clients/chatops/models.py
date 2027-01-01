@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -91,6 +92,15 @@ class ChatOpsTicket:
     recovered: bool | None = None
     telegram_message_id: int | None = None
     slack_ts: str | None = None
+    revision: int = 0
+    updated_at: float = 0.0
+    mode: str | None = None
+    simulated: bool | None = None
+
+    def _bump_revision(self, ts: float | None = None) -> None:
+        self.revision = max(0, int(self.revision)) + 1
+        eff_ts = float(ts) if ts is not None else time.time()
+        self.updated_at = max(float(self.updated_at), eff_ts)
 
     def set_token(self, token: str) -> None:
         """Assign ticket token when hydrating legacy dict entries without an inline token."""
@@ -104,9 +114,10 @@ class ChatOpsTicket:
         """Record the outbound Slack message timestamp for this ticket."""
         self.slack_ts = str(slack_ts)
 
-    def mark_expired(self) -> None:
+    def mark_expired(self, *, updated_at: float | None = None) -> None:
         """Transition ticket to ``expired``."""
         self.status = "expired"
+        self._bump_revision(updated_at)
 
     def mark_approved(
         self,
@@ -116,6 +127,7 @@ class ChatOpsTicket:
         resolved_at: float,
         verified_action: str | None = None,
         recovered: bool | None = None,
+        updated_at: float | None = None,
     ) -> None:
         """Transition ticket to ``approved`` after shadow or live operator approval."""
         self.status = "approved"
@@ -126,6 +138,7 @@ class ChatOpsTicket:
             self.verified_action = verified_action
         if recovered is not None:
             self.recovered = bool(recovered)
+        self._bump_revision(updated_at if updated_at is not None else resolved_at)
 
     def mark_snoozed(
         self,
@@ -133,12 +146,14 @@ class ChatOpsTicket:
         resolved_by: str,
         resolution_reason: str,
         resolved_at: float,
+        updated_at: float | None = None,
     ) -> None:
         """Transition ticket to ``snoozed``."""
         self.status = "snoozed"
         self.resolved_at = resolved_at
         self.resolved_by = resolved_by
         self.resolution_reason = resolution_reason
+        self._bump_revision(updated_at if updated_at is not None else resolved_at)
 
     def mark_resolved(
         self,
@@ -149,6 +164,7 @@ class ChatOpsTicket:
         verified_issue_type: str | None = None,
         verified_severity: str | None = None,
         verified_action: str | None = None,
+        updated_at: float | None = None,
     ) -> None:
         """Transition ticket to ``resolved`` while preserving optional timestamp/label parity."""
         self.status = "resolved"
@@ -163,6 +179,7 @@ class ChatOpsTicket:
         if verified_action is not None:
             self.verified_action = verified_action
         self.recovered = True
+        self._bump_revision(updated_at if updated_at is not None else resolved_at)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -187,11 +204,18 @@ class ChatOpsTicket:
             "recovered": self.recovered,
             "telegram_message_id": self.telegram_message_id,
             "slack_ts": self.slack_ts,
+            "revision": int(self.revision),
+            "updated_at": float(self.updated_at),
+            "mode": self.mode,
+            "simulated": self.simulated,
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ChatOpsTicket:
         raw_diag = data.get("diagnosis")
+        created_at = _safe_float(data.get("created_at"), 0.0)
+        raw_rev = _safe_opt_int(data.get("revision"))
+        raw_updated = _safe_opt_float(data.get("updated_at"))
         return cls(
             token=str(data.get("token") or ""),
             incident_id=str(data.get("incident_id") or ""),
@@ -202,7 +226,7 @@ class ChatOpsTicket:
             reason=str(data.get("reason") or ""),
             forensic_excerpt=str(data.get("forensic_excerpt") or ""),
             status=str(data.get("status") or "pending"),
-            created_at=_safe_float(data.get("created_at"), 0.0),
+            created_at=created_at,
             expires_at=_safe_float(data.get("expires_at"), 0.0),
             correlation_id=str(data["correlation_id"]) if data.get("correlation_id") else None,
             resolved_at=_safe_opt_float(data.get("resolved_at")),
@@ -214,6 +238,10 @@ class ChatOpsTicket:
             recovered=bool(data["recovered"]) if data.get("recovered") is not None else None,
             telegram_message_id=_safe_opt_int(data.get("telegram_message_id")),
             slack_ts=str(data["slack_ts"]) if data.get("slack_ts") else None,
+            revision=max(0, raw_rev) if raw_rev is not None else 0,
+            updated_at=raw_updated if raw_updated is not None else created_at,
+            mode=str(data["mode"]) if data.get("mode") else None,
+            simulated=bool(data["simulated"]) if data.get("simulated") is not None else None,
         )
 
 

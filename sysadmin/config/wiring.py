@@ -29,6 +29,57 @@ class DaemonOptions:
     skip_verify: bool = False
 
 
+@dataclass(frozen=True)
+class ArtifactPaths:
+    """Resolved artifact storage paths sharing sibling derivation from ``--audit-path``."""
+
+    audit_path: str
+    state_path: str
+    forensics_dir: str
+
+
+def resolve_artifact_paths(
+    cfg: AppConfig | None = None,
+    *,
+    audit_path: str | Path | None = None,
+    state_path: str | Path | None = None,
+    forensics_dir: str | Path | None = None,
+) -> ArtifactPaths:
+    """Resolve ``audit_path``, sibling ``state_path``, and sibling ``forensics_dir`` consistently.
+
+    When ``audit_path`` is explicitly specified (via CLI or ``AppConfig``) and ``state_path``
+    or ``forensics_dir`` is omitted, derive sibling ``state.json`` and ``forensics/`` next to
+    ``audit_path`` — matching ``sysadmin daemon --audit-path <path>`` across all CLI commands.
+    """
+    from ..storage.audit import DEFAULT_PATH as DEFAULT_AUDIT_PATH
+    from ..storage.forensics import DEFAULT_FORENSICS_DIR
+    from ..storage.state import DEFAULT_STATE_PATH
+
+    raw_audit = audit_path if audit_path is not None else (cfg.audit_path if cfg is not None else None)
+    raw_state = state_path if state_path is not None else (cfg.state_path if cfg is not None else None)
+    raw_forensics = (
+        forensics_dir if forensics_dir is not None else (cfg.forensics_dir if cfg is not None else None)
+    )
+
+    audit_parent = Path(raw_audit).expanduser().parent if raw_audit else None
+    resolved_audit = str(raw_audit or DEFAULT_AUDIT_PATH)
+    resolved_state = (
+        str(raw_state)
+        if raw_state
+        else (str(audit_parent / "state.json") if audit_parent is not None else DEFAULT_STATE_PATH)
+    )
+    resolved_forensics = (
+        str(raw_forensics)
+        if raw_forensics
+        else (str(audit_parent / "forensics") if audit_parent is not None else DEFAULT_FORENSICS_DIR)
+    )
+    return ArtifactPaths(
+        audit_path=resolved_audit,
+        state_path=resolved_state,
+        forensics_dir=resolved_forensics,
+    )
+
+
 def resolve_mode_name(dry_run: bool, shadow: bool) -> str:
     """Return canonical audit mode string for daemon execution flags."""
     if shadow:
@@ -65,20 +116,18 @@ def build_daemon_orchestrator(
     from ..services.config_drift import ConfigDriftGate
     from ..services.metrics import PrometheusTextfileExporter
     from ..services.policy import PolicyEngine
+    from ..services.target_state import OrchestratorRuntimeConfig
     from ..storage.audit import AuditLogger
-    from ..storage.forensics import DEFAULT_FORENSICS_DIR, ForensicCollector
-    from ..storage.state import DEFAULT_STATE_PATH, StateStore
+    from ..storage.forensics import ForensicCollector
+    from ..storage.state import StateStore
 
     domains = cfg.domains
     allowed_services = [normalize_unit_name(s) for s in cfg.allowed_services]
     ignored_services = [normalize_unit_name(s) for s in cfg.ignored_services]
+    artifact_paths = resolve_artifact_paths(cfg)
 
     audit_mode = resolve_mode_name(dry_run=options.dry_run, shadow=options.shadow)
-    audit = (
-        AuditLogger(cfg.audit_path, mode=audit_mode, simulated=options.simulate)
-        if cfg.audit_path
-        else AuditLogger(mode=audit_mode, simulated=options.simulate)
-    )
+    audit = AuditLogger(artifact_paths.audit_path, mode=audit_mode, simulated=options.simulate)
     executor = SecureExecutor(
         audit,
         dry_run=options.dry_run or options.shadow,
@@ -122,18 +171,12 @@ def build_daemon_orchestrator(
 
     state_store = None
     if not options.no_state:
-        resolved_state_path = cfg.state_path
-        if not resolved_state_path and cfg.audit_path:
-            resolved_state_path = str(Path(cfg.audit_path).expanduser().parent / "state.json")
-        state_store = StateStore(resolved_state_path or DEFAULT_STATE_PATH)
+        state_store = StateStore(artifact_paths.state_path)
 
     forensics = None
     if not options.no_forensics and not options.shadow:
-        resolved_forensics_dir = cfg.forensics_dir
-        if not resolved_forensics_dir and cfg.audit_path:
-            resolved_forensics_dir = str(Path(cfg.audit_path).expanduser().parent / "forensics")
         forensics = ForensicCollector(
-            output_dir=resolved_forensics_dir or DEFAULT_FORENSICS_DIR,
+            output_dir=artifact_paths.forensics_dir,
             simulate=options.simulate,
         )
 
@@ -164,6 +207,7 @@ def build_daemon_orchestrator(
             telegram_bot_token=cfg.telegram_bot_token,
             telegram_chat_id=cfg.telegram_chat_id,
             telegram_allowed_users=cfg.telegram_allowed_users,
+            telegram_poll=cfg.telegram_poll,
             slack_webhook_url=cfg.slack_webhook_url,
             slack_bot_token=cfg.slack_bot_token,
             slack_channel=cfg.slack_channel,
@@ -183,34 +227,38 @@ def build_daemon_orchestrator(
             audit_path=audit.path,
             state_store=state_store,
             include_simulated=options.simulate,
+            cooldown=cfg.cooldown,
         )
 
     diagnoser = agent.IncidentDiagnoser(compiled_path=cfg.compiled_agent_path or None)
+    runtime_config = OrchestratorRuntimeConfig(
+        interval=max(0.0, float(cfg.poll_interval)),
+        cooldown=max(0.0, float(cfg.cooldown)),
+        post_reset_sleep=max(0.0, float(cfg.post_reset_sleep)),
+        escalation_window=cfg.escalation_window,
+        max_escalation_attempts=cfg.max_escalation_attempts,
+        escalation_cooldown=cfg.escalation_cooldown,
+        webhook_url=cfg.escalation_webhook_url,
+        skip_verify=options.skip_verify,
+        dry_run=bool(options.dry_run),
+        shadow=bool(options.shadow),
+        halt_until_ack=True,
+        llm_failure_threshold=max(1, int(cfg.llm_failure_threshold)),
+        llm_alert_cooldown=max(0.0, float(cfg.llm_alert_cooldown)),
+        deterministic_fallback=bool(cfg.deterministic_fallback),
+        correlation_window=effective_correlation_window,
+        enable_correlation=not options.no_correlation,
+    )
     return orchestrator.MultiDomainOrchestrator(
         plugins=plugins,
         executor=executor,
         audit=audit,
         diagnoser=diagnoser,
         policy_engine=PolicyEngine(),
-        interval=cfg.poll_interval,
-        cooldown=cfg.cooldown,
-        post_reset_sleep=cfg.post_reset_sleep,
-        escalation_window=cfg.escalation_window,
-        max_escalation_attempts=cfg.max_escalation_attempts,
-        escalation_cooldown=cfg.escalation_cooldown,
-        webhook_url=cfg.escalation_webhook_url,
-        skip_verify=options.skip_verify,
-        dry_run=options.dry_run,
-        shadow=options.shadow,
         state_store=state_store,
-        halt_until_ack=True,
         forensics=forensics,
-        llm_failure_threshold=cfg.llm_failure_threshold,
-        llm_alert_cooldown=cfg.llm_alert_cooldown,
-        deterministic_fallback=cfg.deterministic_fallback,
         config_drift_gate=config_drift_gate,
-        correlation_window=effective_correlation_window,
-        enable_correlation=not options.no_correlation,
         chatops=chatops,
         metrics_exporter=metrics_exporter,
+        runtime_config=runtime_config,
     )

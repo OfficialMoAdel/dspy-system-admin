@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 import re
 import socket
+import time
 from collections.abc import Callable, Iterable
 from typing import Any
 
@@ -43,8 +44,9 @@ def build_telegram_alert_payload(
     chat_id: str,
     *,
     host: str | None = None,
+    include_actions: bool = True,
 ) -> dict[str, Any]:
-    """Build Telegram `sendMessage` payload with diagnosis, forensic excerpt, and inline action buttons."""
+    """Build Telegram `sendMessage` payload with diagnosis, forensic excerpt, and optional inline buttons."""
     hostname = host or socket.gethostname()
     diag = ticket.diagnosis or {}
     itype = diag.get("issue_type", "unknown")
@@ -58,9 +60,21 @@ def build_telegram_alert_payload(
     ]
     if ticket.forensic_excerpt:
         lines.append(f"\nForensic Excerpt:\n{ticket.forensic_excerpt[:650]}")
-    lines.append(
-        f"\nManual resolution with ground-truth label:\n/resolve {ticket.token} <reason> [issue_type=<type>]"
-    )
+    if include_actions:
+        lines.append(
+            f"\nManual resolution with ground-truth label:\n/resolve {ticket.token} <reason> [issue_type=<type>]"
+        )
+    else:
+        lines.append(
+            f'\nResolve manually on host:\nsysadmin resolve {ticket.token} --reason "<root cause>"'
+        )
+
+    payload: dict[str, Any] = {
+        "chat_id": str(chat_id),
+        "text": "\n".join(lines)[:4000],
+    }
+    if not include_actions:
+        return payload
 
     row1: list[dict[str, str]] = []
     if is_approvable_action(ticket.domain, ticket.proposed_action):
@@ -72,16 +86,15 @@ def build_telegram_alert_payload(
         )
     row1.append({"text": "Snooze 1h", "callback_data": f"snooze:{ticket.token}"})
     row2 = [{"text": "Resolved Manually", "callback_data": f"resolve:{ticket.token}"}]
-
-    return {
-        "chat_id": str(chat_id),
-        "text": "\n".join(lines)[:4000],
-        "reply_markup": {"inline_keyboard": [row1, row2]},
-    }
+    payload["reply_markup"] = {"inline_keyboard": [row1, row2]}
+    return payload
 
 
 class TelegramClient:
     """Outbound-only Telegram Bot API client (sendMessage, getUpdates, answerCallbackQuery)."""
+
+    _GROUP_AUTH_WARN_COOLDOWN_SEC: float = 300.0
+    _POLL_WARN_COOLDOWN_SEC: float = 300.0
 
     def __init__(
         self,
@@ -89,6 +102,7 @@ class TelegramClient:
         bot_token: str = "",
         chat_id: str = "",
         allowed_users: Iterable[str] | None = None,
+        poll: bool = True,
         dry_run: bool = False,
         shadow: bool = False,
         http_post: Callable[..., tuple[int, dict[str, Any]]] | None = None,
@@ -98,10 +112,24 @@ class TelegramClient:
         self.allowed_users: frozenset[str] = frozenset(
             str(u).strip() for u in (allowed_users or ()) if str(u).strip()
         )
+        self.poll = bool(poll)
         self.dry_run = bool(dry_run)
         self.shadow = bool(shadow)
         self._http_post = http_post or http_json_post
         self.offset: int = 0
+        self._last_group_auth_warn_ts: float = 0.0
+        self._last_poll_warn_ts: float = 0.0
+
+    def _warn_poll_failure(self, detail: str) -> None:
+        now_mono = time.monotonic()
+        if (
+            self._last_poll_warn_ts <= 0.0
+            or (now_mono - self._last_poll_warn_ts) >= self._POLL_WARN_COOLDOWN_SEC
+        ):
+            self._last_poll_warn_ts = now_mono
+            log.warning("Telegram getUpdates poll failed: %s", detail)
+        else:
+            log.debug("Telegram getUpdates poll failed: %s", detail)
 
     @property
     def enabled(self) -> bool:
@@ -115,15 +143,32 @@ class TelegramClient:
             return False
         if str(chat_id or "").strip() != self.chat_id:
             return False
+        # Fail closed on Telegram groups/supergroups (negative chat_id) when no allowed_users whitelist is set
+        if self.chat_id.startswith("-") and not self.allowed_users:
+            now_mono = time.monotonic()
+            if (
+                self._last_group_auth_warn_ts <= 0.0
+                or (now_mono - self._last_group_auth_warn_ts) >= self._GROUP_AUTH_WARN_COOLDOWN_SEC
+            ):
+                self._last_group_auth_warn_ts = now_mono
+                log.warning(
+                    "Rejecting Telegram action in group chat %s: SYSADMIN_TELEGRAM_ALLOWED_USERS is empty",
+                    self.chat_id,
+                )
+            return False
         return not (self.allowed_users and str(user_id or "").strip() not in self.allowed_users)
 
     def send_alert(self, ticket: ChatOpsTicket) -> bool:
-        """Send an interactive escalation alert for ``ticket`` and record its Telegram message_id."""
+        """Send an escalation alert for ``ticket`` (interactive when polling, one-way when poll=False)."""
         if not self.enabled:
             return False
         url = self._url("sendMessage")
         try:
-            tg_payload = build_telegram_alert_payload(ticket, self.chat_id)
+            tg_payload = build_telegram_alert_payload(
+                ticket,
+                self.chat_id,
+                include_actions=self.poll,
+            )
             status, body = self._http_post(url, tg_payload, None, 5.0)
             tg_ok = 200 <= status < 300 and bool(body.get("ok", True))
             res = body.get("result")
@@ -179,7 +224,7 @@ class TelegramClient:
         validate_labels_fn: Callable[..., tuple[str | None, str | None, str | None]] | None = None,
     ) -> list[OperatorAction]:
         """Non-blocking outbound Telegram `getUpdates` poll for button clicks and `/resolve` commands."""
-        if not self.enabled or self.dry_run or self.shadow:
+        if not self.enabled or not self.poll or self.dry_run or self.shadow:
             return []
 
         payload: dict[str, Any] = {
@@ -191,13 +236,16 @@ class TelegramClient:
         try:
             status, body = self._http_post(url, payload, None, 5.0)
         except Exception as e:
-            log.debug(
-                "Telegram getUpdates poll failed: %s",
-                redact_exception(e, url, secrets=(self.bot_token,)),
-            )
+            self._warn_poll_failure(redact_exception(e, url, secrets=(self.bot_token,)))
             return []
 
         if not (200 <= status < 300) or not body.get("ok"):
+            err_code = body.get("error_code") if isinstance(body, dict) else None
+            desc = str(body.get("description") or "")[:160] if isinstance(body, dict) else ""
+            self._warn_poll_failure(
+                f"HTTP {status} (ok={body.get('ok') if isinstance(body, dict) else False}, "
+                f"error_code={err_code}, description={desc!r})"
+            )
             return []
 
         updates = body.get("result")

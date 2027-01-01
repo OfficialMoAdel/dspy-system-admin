@@ -14,8 +14,6 @@ from pathlib import Path
 from .config import AppConfig
 from .config.constants import (
     ACTION_SPECS,
-    DEFAULT_GATEWAY,
-    DEFAULT_INTERFACE,
     VALID_DOMAINS,
     get_action_description,
 )
@@ -83,6 +81,8 @@ def _load_app_config(args) -> AppConfig:
         "webhook_url": getattr(args, "webhook_url", None),
         "llm_failure_threshold": getattr(args, "llm_failure_threshold", None),
         "llm_alert_cooldown": getattr(args, "llm_alert_cooldown", None),
+        "llm_timeout": getattr(args, "llm_timeout", None),
+        "llm_max_retries": getattr(args, "llm_max_retries", None),
         "deterministic_fallback": getattr(args, "deterministic_fallback", None),
         "config_drift_window": getattr(args, "config_drift_window", None),
         "config_drift_paths": getattr(args, "config_drift_paths", None),
@@ -90,6 +90,7 @@ def _load_app_config(args) -> AppConfig:
         "telegram_bot_token": getattr(args, "telegram_bot_token", None),
         "telegram_chat_id": getattr(args, "telegram_chat_id", None),
         "telegram_allowed_users": getattr(args, "telegram_allowed_users", None),
+        "telegram_poll": False if getattr(args, "no_telegram_poll", False) else None,
         "slack_webhook_url": getattr(args, "slack_webhook_url", None),
         "slack_bot_token": getattr(args, "slack_bot_token", None),
         "slack_channel": getattr(args, "slack_channel", None),
@@ -99,7 +100,7 @@ def _load_app_config(args) -> AppConfig:
     }
     try:
         return AppConfig.load(env_path=getattr(args, "env_file", None), cli_overrides=cli_overrides)
-    except FileNotFoundError as e:
+    except (FileNotFoundError, ValueError, TypeError) as e:
         log.error("%s", e)
         sys.exit(2)
 
@@ -127,6 +128,9 @@ def cmd_daemon(args):
             max_tokens=cfg.llm_max_tokens,
             env_path=getattr(args, "env_file", None),
             config=cfg,
+            cache=False,
+            timeout=cfg.llm_timeout,
+            num_retries=cfg.llm_max_retries,
         )
     except Exception as e:
         log.error("Failed to configure LLM: %s", e)
@@ -157,12 +161,14 @@ def cmd_daemon(args):
 
 def cmd_status(args):
     """Display active plugins, cooldowns, active escalation halts, and recent incidents."""
+    from .config.wiring import resolve_artifact_paths
     from .services.status_service import collect_status_summary, format_status_summary
 
     cfg = _load_app_config(args)
+    paths = resolve_artifact_paths(cfg)
     summary = collect_status_summary(
-        state_path=cfg.state_path,
-        audit_path=cfg.audit_path,
+        state_path=paths.state_path,
+        audit_path=paths.audit_path,
         cooldown=cfg.cooldown,
         default_domains=cfg.domains,
         limit=getattr(args, "limit", 5),
@@ -175,10 +181,12 @@ def cmd_status(args):
 
 def cmd_ack(args):
     """Acknowledge and clear an active escalation halt (`<domain>:<target>` or `all`)."""
-    from .storage.state import DEFAULT_STATE_PATH, StateStore
+    from .config.wiring import resolve_artifact_paths
+    from .storage.state import StateStore
 
     cfg = _load_app_config(args)
-    store = StateStore(cfg.state_path or DEFAULT_STATE_PATH)
+    paths = resolve_artifact_paths(cfg)
+    store = StateStore(paths.state_path)
     try:
         ok, message = store.ack(args.target)
     except ValueError as e:
@@ -191,16 +199,18 @@ def cmd_ack(args):
 
 def cmd_resolve(args):
     """Record a verified human manual resolution label (for DSPy training) and clear any active halt."""
+    from .config.wiring import resolve_artifact_paths
     from .services.resolution_service import ResolutionNotFoundError, resolve_incident_manually
 
     cfg = _load_app_config(args)
+    paths = resolve_artifact_paths(cfg, audit_path=args.audit_path, state_path=args.state_path)
     try:
         res = resolve_incident_manually(
             ref=args.ref,
             reason=args.reason,
             actor=args.actor,
-            audit_path=args.audit_path or cfg.audit_path,
-            state_path=args.state_path or cfg.state_path,
+            audit_path=paths.audit_path,
+            state_path=paths.state_path,
             issue_type=args.issue_type,
             severity=args.severity,
             action=args.action,
@@ -220,13 +230,13 @@ def cmd_resolve(args):
 
 def cmd_report(args):
     """Summarize decisions, shadow would-have-executed actions, and escalations from audit.jsonl."""
+    from .config.wiring import resolve_artifact_paths
     from .services.report import format_report, generate_report
-    from .storage.audit import DEFAULT_PATH as DEFAULT_AUDIT_PATH
 
     cfg = _load_app_config(args)
-    audit_path = args.audit_path or cfg.audit_path or DEFAULT_AUDIT_PATH
+    paths = resolve_artifact_paths(cfg, audit_path=args.audit_path)
     summary = generate_report(
-        audit_path=audit_path,
+        audit_path=paths.audit_path,
         days=args.days,
         mode=args.mode,
         domain=args.domain,
@@ -240,22 +250,22 @@ def cmd_report(args):
 
 def cmd_metrics(args):
     """Export Prometheus textfile collector metrics (`.prom` for `node_exporter`)."""
+    from .config.wiring import resolve_artifact_paths
     from .services.metrics import PrometheusTextfileExporter
-    from .storage.audit import DEFAULT_PATH as DEFAULT_AUDIT_PATH
-    from .storage.state import DEFAULT_STATE_PATH, StateStore
+    from .storage.state import StateStore
 
     cfg = _load_app_config(args)
-    audit_path = args.audit_path or cfg.audit_path or DEFAULT_AUDIT_PATH
-    state_path = args.state_path or cfg.state_path or DEFAULT_STATE_PATH
-    store = StateStore(state_path)
+    paths = resolve_artifact_paths(cfg, audit_path=args.audit_path, state_path=args.state_path)
+    store = StateStore(paths.state_path)
     out_path = args.output or cfg.metrics_path
 
     exporter = PrometheusTextfileExporter(
         output_path=out_path or "sysadmin.prom",
-        audit_path=audit_path,
+        audit_path=paths.audit_path,
         state_store=store,
         window_days=args.days,
         include_simulated=args.include_simulated,
+        cooldown=cfg.cooldown,
     )
     if out_path:
         ok = exporter.export()
@@ -269,16 +279,14 @@ def cmd_metrics(args):
 
 def cmd_incidents(args):
     """Query correlated audit.jsonl incidents and optional forensic snapshots (read-only)."""
+    from .config.wiring import resolve_artifact_paths
     from .services.incidents import format_incidents, query_incidents
-    from .storage.audit import DEFAULT_PATH as DEFAULT_AUDIT_PATH
-    from .storage.forensics import DEFAULT_FORENSICS_DIR
 
     cfg = _load_app_config(args)
-    audit_path = args.audit_path or cfg.audit_path or DEFAULT_AUDIT_PATH
-    forensics_dir = args.forensics_dir or cfg.forensics_dir or DEFAULT_FORENSICS_DIR
+    paths = resolve_artifact_paths(cfg, audit_path=args.audit_path, forensics_dir=args.forensics_dir)
     try:
         result = query_incidents(
-            audit_path=audit_path,
+            audit_path=paths.audit_path,
             days=args.days,
             limit=args.limit,
             domain=args.domain,
@@ -288,7 +296,7 @@ def cmd_incidents(args):
             mode=args.mode,
             include_simulated=not args.exclude_simulated,
             with_forensics=args.with_forensics,
-            forensics_dir=forensics_dir,
+            forensics_dir=paths.forensics_dir,
         )
     except (ValueError, TypeError) as e:
         print(f"Error: {e}", file=sys.stderr)
@@ -353,11 +361,19 @@ def cmd_action(args):
 
 
 def cmd_list_actions(args):
+    from .shared.units import normalize_unit_name
+
+    cfg = _load_app_config(args)
     print("Allowed actions:")
     for name, spec in ACTION_SPECS.items():
-        targets = list(spec.allowed_targets)
+        if spec.param_key == "service":
+            targets = [normalize_unit_name(s) for s in cfg.allowed_services]
+        elif spec.param_key == "iface":
+            targets = list(cfg.allowed_interfaces)
+        else:
+            targets = list(spec.allowed_targets)
         scope = "auto" if spec.auto_remediate else "manual-only"
-        desc = get_action_description(spec)
+        desc = get_action_description(spec, pkg_manager=cfg.pkg_manager)
         print(f"  [{spec.domain}/{scope}] {name} (Tier {spec.tier}): {desc}")
         print(f"    targets: {targets}")
 
@@ -385,15 +401,17 @@ def cmd_generate_sudoers(args):
             domains=domains,
             pkg_manager=cfg.pkg_manager,
             wifi_driver=cfg.wifi_driver,
+            include_reload=bool(getattr(args, "include_reload", False)),
         )
     except ValueError as e:
         log.error("Invalid sudoers configuration: %s", e)
         sys.exit(2)
 
     if args.output:
+        from .shared.atomic_io import write_text_atomic
+
         out_path = Path(args.output)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(content, encoding="utf-8", newline="\n")
+        write_text_atomic(out_path, content, mode=0o600, restrictive_create=True, newline="\n")
         print(f"Generated sudoers written to {out_path}")
         print(f"Validate on Linux: sudo visudo -cf {out_path}")
     else:
@@ -401,16 +419,46 @@ def cmd_generate_sudoers(args):
 
 
 def cmd_watchdog(args):
-    from .plugins.watchdog import run as run_watchdog
+    import threading
 
-    run_watchdog(
-        gateway=args.gateway,
-        iface=args.interface,
-        interval=args.interval,
-        max_failures=args.failures,
-        cooldown=args.cooldown,
-        post_reset_sleep=args.post_reset_sleep,
+    from .plugins.watchdog import DEFAULT_COOLDOWN as WATCHDOG_DEFAULT_COOLDOWN
+    from .plugins.watchdog import run as run_watchdog
+    from .storage.audit import AuditLogger
+
+    cfg = _load_app_config(args)
+    gateway = args.gateway if args.gateway is not None else cfg.gateway
+    iface = args.interface if args.interface is not None else cfg.wifi_interface
+    interval = args.interval if args.interval is not None else int(cfg.poll_interval)
+    failures = args.failures if args.failures is not None else int(cfg.max_failures)
+    cooldown = args.cooldown if args.cooldown is not None else WATCHDOG_DEFAULT_COOLDOWN
+    post_reset_sleep = (
+        args.post_reset_sleep if args.post_reset_sleep is not None else int(cfg.post_reset_sleep)
     )
+    audit_path = getattr(args, "audit_path", None) or cfg.audit_path
+    audit = AuditLogger(audit_path, mode="enforce") if audit_path else None
+
+    stop_event = threading.Event()
+    prev_handlers = _install_signal_handlers(stop_event.set)
+    try:
+        run_watchdog(
+            gateway=gateway,
+            iface=iface,
+            interval=interval,
+            max_failures=failures,
+            cooldown=cooldown,
+            post_reset_sleep=post_reset_sleep,
+            max_cycles=getattr(args, "max_cycles", 0),
+            stop_event=stop_event,
+            audit=audit,
+        )
+    except ValueError as e:
+        log.error("%s", e)
+        sys.exit(2)
+    except KeyboardInterrupt:
+        log.info("Shutting down WiFi watchdog...")
+        stop_event.set()
+    finally:
+        _restore_signal_handlers(prev_handlers)
 
 
 def cmd_optimize(args):
@@ -428,6 +476,8 @@ def cmd_optimize(args):
         max_rounds=args.max_rounds,
         output_path=args.output,
         env_path=args.env_file,
+        config=cfg,
+        use_cache=not getattr(args, "no_cache", False),
         audit_path=args.audit_dataset,
         skip_eval=args.skip_eval,
         force_save=args.force_save,
@@ -464,6 +514,7 @@ def cmd_export_dataset(args):
         only_recovered=not args.include_failed,
         include_simulated=args.include_simulated,
         include_dry_run=args.include_dry_run,
+        include_shadow=getattr(args, "include_shadow", False),
     )
     print(f"Exported {count} incidents from {args.audit_path} -> {args.output}")
 
@@ -479,6 +530,7 @@ def cmd_export_traces(args):
         audit_path=args.audit_dataset,
         compiled_model=cfg.compiled_agent_path or None,
         env_path=args.env_file,
+        config=cfg,
         request_delay=args.request_delay,
         max_retries=args.retries,
         include_metadata=not args.strip_metadata,
@@ -537,6 +589,8 @@ def main():
     p.add_argument("--webhook-url", default=None)
     p.add_argument("--llm-failure-threshold", type=int, default=None)
     p.add_argument("--llm-alert-cooldown", type=float, default=None)
+    p.add_argument("--llm-timeout", type=float, default=None, help="Per-attempt LLM request timeout in seconds (default: 30)")
+    p.add_argument("--llm-max-retries", type=int, default=None, help="LLM retry count after initial attempt (default: 1)")
     p.add_argument(
         "--deterministic-fallback",
         action="store_true",
@@ -577,6 +631,11 @@ def main():
         default=None,
         help="Optional comma-separated Telegram user IDs allowed to click action buttons",
     )
+    p.add_argument(
+        "--no-telegram-poll",
+        action="store_true",
+        help="Send-only Telegram alerts (skip getUpdates polling and omit interactive buttons)",
+    )
     p.add_argument("--slack-webhook-url", default=None, help="Slack Incoming Webhook URL for Block Kit alerts")
     p.add_argument("--slack-bot-token", default=None, help="Slack Bot token for chat.postMessage interactive alerts")
     p.add_argument("--slack-channel", default=None, help="Slack channel ID/name (used with --slack-bot-token)")
@@ -605,6 +664,7 @@ def main():
     p.add_argument("target", help="Target key '<domain>:<target>' (e.g. systemd:nginx.service, disk:/, wifi:wlP9s9) or 'all'")
     p.add_argument("--env-file", default=None)
     p.add_argument("--state-path", default=None)
+    p.add_argument("--audit-path", default=None)
     p.set_defaults(func=cmd_ack)
 
     # resolve
@@ -616,7 +676,11 @@ def main():
     p.add_argument("--reason", required=True, help="Human root-cause / resolution explanation")
     p.add_argument("--issue-type", default=None, help="Optional verified IssueType label override")
     p.add_argument("--severity", choices=["critical", "warning", "none"], default=None)
-    p.add_argument("--action", default=None, help="Optional verified expected action label (default: escalate)")
+    p.add_argument(
+        "--action",
+        default=None,
+        help="Optional verified expected action label (inferred when omitted: 'none' for issue_type=none, otherwise 'escalate')",
+    )
     p.add_argument("--actor", default="operator", help="Operator identifier recorded in audit.jsonl")
     p.add_argument("--audit-path", default=None)
     p.add_argument("--state-path", default=None)
@@ -672,6 +736,8 @@ def main():
     p.add_argument("--env-file", default=None)
     p.add_argument("--domains", default=None)
     p.add_argument("--allowed-services", default=None)
+    p.add_argument("--interface", default=None, help="WiFi interface to validate when wifi domain is enabled")
+    p.add_argument("--wifi-driver", default=None, help="WiFi kernel driver name to validate in sudoers")
     p.add_argument("--pkg-manager", choices=list(PACKAGE_MANAGERS.keys()), default=None)
     p.add_argument("--user", default=None, help="Linux service user to check (defaults to current user)")
     p.add_argument("--json", action="store_true", help="Emit JSON output")
@@ -697,6 +763,13 @@ def main():
 
     # list-actions
     p = sub.add_parser("list-actions", help="List allowed tiered actions")
+    p.add_argument("--env-file", default=None)
+    p.add_argument(
+        "--pkg-manager",
+        choices=list(PACKAGE_MANAGERS.keys()),
+        default=None,
+        help="Override distro package manager for pkg_cache_clean description",
+    )
     p.set_defaults(func=cmd_list_actions)
 
     # generate-sudoers
@@ -721,22 +794,33 @@ def main():
     )
     p.add_argument("--env-file", default=None)
     p.add_argument("--output", default=None, help="Write sudoers to file instead of stdout")
+    p.add_argument(
+        "--include-reload",
+        action="store_true",
+        help="Opt-in: also include `systemctl reload <unit>` rules for manual `sysadmin action service_reload`",
+    )
     p.set_defaults(func=cmd_generate_sudoers)
 
     # watchdog
     p = sub.add_parser("watchdog", help="Run fallback ping-based WiFi watchdog")
-    p.add_argument("--gateway", default=DEFAULT_GATEWAY)
-    p.add_argument("--interface", default=DEFAULT_INTERFACE)
-    p.add_argument("--interval", type=int, default=10)
-    p.add_argument("--failures", type=int, default=3)
-    p.add_argument("--cooldown", type=int, default=60)
-    p.add_argument("--post-reset-sleep", type=int, default=10)
+    p.add_argument("--env-file", default=None)
+    p.add_argument("--audit-path", default=None, help="Optional audit.jsonl path for watchdog reset logging")
+    p.add_argument("--gateway", default=None)
+    p.add_argument("--interface", default=None)
+    p.add_argument("--interval", type=int, default=None)
+    p.add_argument("--failures", type=int, default=None)
+    p.add_argument("--cooldown", type=int, default=None)
+    p.add_argument("--post-reset-sleep", type=int, default=None)
+    p.add_argument("--max-cycles", type=int, default=0)
     p.set_defaults(func=cmd_watchdog)
 
     # optimize
     p = sub.add_parser("optimize", help="Optimize DSPy diagnoser/agent (bootstrap/simba/gepa) and save compiled JSON")
     p.add_argument("--model", default=None)
     p.add_argument("--env-file", default=None)
+    p.add_argument("--llm-timeout", type=float, default=None, help="Per-attempt LLM request timeout in seconds")
+    p.add_argument("--llm-max-retries", type=int, default=None, help="LLM retry count after initial attempt")
+    p.add_argument("--no-cache", action="store_true", help="Disable DSPy disk cache during optimization")
     p.add_argument("--target", choices=["agent", "diagnoser", "incident"], default="incident")
     p.add_argument("--optimizer", choices=["bootstrap", "simba", "gepa"], default="bootstrap")
     p.add_argument(
@@ -779,6 +863,8 @@ def main():
     )
     p.add_argument("--model", default=None, help="Teacher LM name (reads LLM_MODEL from .env)")
     p.add_argument("--env-file", default=None)
+    p.add_argument("--llm-timeout", type=float, default=None, help="Per-attempt LLM request timeout in seconds")
+    p.add_argument("--llm-max-retries", type=int, default=None, help="LLM retry count after initial attempt")
     p.add_argument("--train-n", type=int, default=2, help="Rounds of 6 synthetic scenarios")
     p.add_argument("--audit-dataset", default=None, help="Optional audit.jsonl path to include real verified incidents")
     p.add_argument("--compiled-model", default=None, help="Optional compiled DSPy artifact for teacher")
@@ -795,6 +881,7 @@ def main():
     p.add_argument("--include-failed", action="store_true")
     p.add_argument("--include-simulated", action="store_true")
     p.add_argument("--include-dry-run", action="store_true")
+    p.add_argument("--include-shadow", action="store_true", help="Include human-verified shadow-mode incidents")
     p.set_defaults(func=cmd_export_dataset)
 
     args = ap.parse_args()

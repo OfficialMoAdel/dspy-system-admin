@@ -608,8 +608,8 @@ class TestPhase2AuditAndReportRobustness:
         from sysadmin.shared.audit_io import infer_domain, infer_target, parse_non_negative_float
 
         assert parse_non_negative_float(10**400) is None
-        assert infer_domain({"event": "decision", "metrics": 5}) == "wifi"
-        assert infer_domain({"event": "decision", "metrics": "unit"}) == "wifi"
+        assert infer_domain({"event": "decision", "metrics": 5}) == "unknown"
+        assert infer_domain({"event": "decision", "metrics": "unit"}) == "unknown"
         assert infer_target({"event": "decision", "metrics": "oops"}, "systemd") == "unknown"
         assert infer_target({"event": "decision", "metrics": [1, 2]}, "disk") == "/"
 
@@ -809,3 +809,219 @@ class TestPhase3And4StreamingAndFormatting:
         )
         targets = [rec["target"] for rec in summary["recent_incidents"]]
         assert targets == ["svc-7.service", "svc-8.service", "svc-9.service"]
+
+
+class TestP12AuditDomainInferenceAndTagging:
+    def test_log_error_and_log_intent_attributed_to_correct_domain_in_report(self, tmp_path):
+        audit_path = tmp_path / "audit.jsonl"
+        audit = AuditLogger(str(audit_path), mode="enforce")
+        audit.log_error("poll:systemd", "systemctl dbus timeout", domain="systemd")
+        audit.log_error("verify:disk", "df timeout", domain="disk", target="/")
+        audit.log_intent(
+            "service_restart",
+            {"service": "nginx.service"},
+            [["sudo", "-n", "/usr/bin/systemctl", "restart", "nginx.service"]],
+            "restarting nginx",
+            domain="systemd",
+            target="nginx.service",
+        )
+
+        systemd_rep = generate_report(audit_path, days=0, domain="systemd")
+        disk_rep = generate_report(audit_path, days=0, domain="disk")
+        wifi_rep = generate_report(audit_path, days=0, domain="wifi")
+
+        assert systemd_rep["errors"] == 1
+        assert systemd_rep["total_records"] == 2  # error + intent
+        assert disk_rep["errors"] == 1
+        assert wifi_rep["errors"] == 0
+        assert wifi_rep["total_records"] == 0
+
+    def test_infer_domain_preserves_legacy_v1_wifi_and_infers_stage_and_params(self):
+        from sysadmin.shared.audit_io import infer_domain
+
+        # Legacy v1 WiFi records without explicit domain
+        assert infer_domain({"event": "decision", "metrics": {"interface": "wlP9s9", "rx_mbps": 5.0}}) == "wifi"
+        assert infer_domain({"event": "decision", "metrics": {"signal": -78}}) == "wifi"
+        assert infer_domain({"event": "escalation", "interface": "wlP9s9"}) == "wifi"
+
+        # Legacy error stage prefixes without explicit domain
+        assert infer_domain({"event": "error", "stage": "poll:systemd", "error": "boom"}) == "systemd"
+        assert infer_domain({"event": "error", "stage": "verify:disk", "error": "boom"}) == "disk"
+        assert infer_domain({"event": "error", "stage": "agent:wifi", "error": "boom"}) == "wifi"
+
+        # Legacy intent params keys without explicit domain
+        assert infer_domain({"event": "intent", "params": {"service": "nginx.service"}}) == "systemd"
+        assert infer_domain({"event": "intent", "params": {"mount": "/"}}) == "disk"
+        assert infer_domain({"event": "intent", "params": {"iface": "wlP9s9"}}) == "wifi"
+
+        # Truly unattributed records resolve to "unknown" (never falsely inflating wifi)
+        assert infer_domain({"event": "error", "stage": "startup", "error": "oops"}) == "unknown"
+
+
+class TestP13RotatedAuditReadingAndNaiveUtcIncidents:
+    def test_rotated_audit_files_preserved_across_report_incidents_metrics_and_dataset(self, tmp_path):
+        from sysadmin.services.audit_dataset import extract_verified_incidents
+        from sysadmin.services.metrics import PrometheusTextfileExporter
+        from sysadmin.shared.audit_io import list_audit_files
+
+        audit_path = tmp_path / "audit.jsonl"
+        rot2 = tmp_path / "audit.jsonl.2"
+        rot1 = tmp_path / "audit.jsonl.1"
+        prom_path = tmp_path / "sysadmin.prom"
+
+        # Oldest backup (.2): legacy record without incident_id + decision for inc-rot-1
+        rot2.write_text(
+            "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "ts": "2026-06-01T10:00:00+00:00",
+                            "event": "error",
+                            "domain": "systemd",
+                            "target": "nginx.service",
+                            "stage": "poll:systemd",
+                            "error": "transient error in .2",
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "ts": "2026-06-01T10:05:00+00:00",
+                            "event": "decision",
+                            "mode": "enforce",
+                            "simulated": False,
+                            "domain": "systemd",
+                            "target": "nginx.service",
+                            "incident_id": "inc-rot-1",
+                            "metrics": {"unit": "nginx.service", "active_state": "failed"},
+                            "diag": {"issue_detected": True, "issue_type": "service_crash", "severity": "critical"},
+                            "decision": {"action": "service_restart", "confidence": 0.9},
+                            "reason": "crashed",
+                        }
+                    ),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        # Middle backup (.1): another legacy record on line 1 (would collide as legacy-1!) + verification for inc-rot-1
+        rot1.write_text(
+            "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "ts": "2026-06-01T10:10:00+00:00",
+                            "event": "error",
+                            "domain": "disk",
+                            "target": "/",
+                            "stage": "poll:disk",
+                            "error": "transient error in .1",
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "ts": "2026-06-01T10:11:00+00:00",
+                            "event": "verification",
+                            "mode": "enforce",
+                            "simulated": False,
+                            "domain": "systemd",
+                            "target": "nginx.service",
+                            "incident_id": "inc-rot-1",
+                            "action": "service_restart",
+                            "recovered": True,
+                        }
+                    ),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        # Active file: third legacy record on line 1 + decision for inc-rot-2 (healthy)
+        audit_path.write_text(
+            "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "ts": "2026-06-01T10:20:00+00:00",
+                            "event": "error",
+                            "domain": "wifi",
+                            "target": "wlP9s9",
+                            "stage": "poll:wifi",
+                            "error": "transient error in active",
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "ts": "2026-06-01T10:25:00+00:00",
+                            "event": "decision",
+                            "mode": "enforce",
+                            "simulated": False,
+                            "domain": "disk",
+                            "target": "/",
+                            "incident_id": "inc-rot-2",
+                            "metrics": {"mount": "/", "space_pct": 50.0},
+                            "diag": {"issue_detected": False, "issue_type": "none", "severity": "none"},
+                            "decision": {"action": "none", "confidence": 0.95},
+                            "reason": "healthy",
+                        }
+                    ),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        # Chronological discovery order: .2 -> .1 -> active
+        assert list_audit_files(audit_path) == [rot2, rot1, audit_path]
+
+        rep = generate_report(audit_path, days=0)
+        assert rep["file_exists"] is True
+        assert rep["total_records"] == 6
+        assert rep["errors"] == 3
+        assert rep["decisions"]["total"] == 2
+        assert rep["verifications"]["recovered"] == 1
+
+        # Unique legacy-<seq> IDs across all 3 rotated files (3 legacy + 2 correlated = 5 incidents)
+        inc_res = query_incidents(audit_path, days=0, limit=20)
+        assert inc_res["file_exists"] is True
+        assert inc_res["total_matched"] == 5
+        legacy_ids = [item["incident_id"] for item in inc_res["incidents"] if item["incident_id"].startswith("legacy-")]
+        assert len(legacy_ids) == 3
+        assert len(set(legacy_ids)) == 3
+
+        # Dataset extraction correlates decision in .2 with verification in .1 + healthy decision in active
+        verified = extract_verified_incidents(audit_path, only_recovered=True)
+        assert {v["incident_id"] for v in verified} == {"inc-rot-1", "inc-rot-2"}
+
+        # Prometheus exporter sees all rotated counters
+        prom = PrometheusTextfileExporter(output_path=prom_path, audit_path=audit_path).render()
+        assert "sysadmin_errors_total 3" in prom
+        assert 'sysadmin_verifications_total{outcome="recovered"} 1' in prom
+
+        # Missing active file with .1 present -> file_exists is STILL True and rotated records remain readable
+        audit_path.unlink()
+        rep_rot_only = generate_report(audit_path, days=0)
+        assert rep_rot_only["file_exists"] is True
+        assert rep_rot_only["total_records"] == 4
+        inc_rot_only = query_incidents(audit_path, days=0, limit=20)
+        assert inc_rot_only["file_exists"] is True
+        assert inc_rot_only["total_matched"] == 3
+
+    def test_query_incidents_treats_naive_now_as_utc(self, tmp_path):
+        audit_path = tmp_path / "audit.jsonl"
+        audit_path.write_text(
+            json.dumps(
+                {
+                    "ts": "2026-06-01T12:00:00+00:00",
+                    "event": "decision",
+                    "domain": "systemd",
+                    "target": "nginx.service",
+                    "incident_id": "inc-utc-1",
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        naive_now = datetime(2026, 6, 1, 12, 30, 0)
+        res = query_incidents(audit_path, days=1.0, now=naive_now)
+        assert res["generated_at"] == "2026-06-01T12:30:00+00:00"
+        assert res["total_matched"] == 1

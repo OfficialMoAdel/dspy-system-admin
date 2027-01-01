@@ -79,6 +79,7 @@ class ChatOpsService:
         telegram_bot_token: str = "",
         telegram_chat_id: str = "",
         telegram_allowed_users: Iterable[str] | None = None,
+        telegram_poll: bool = True,
         slack_webhook_url: str = "",
         slack_bot_token: str = "",
         slack_channel: str = "",
@@ -102,6 +103,7 @@ class ChatOpsService:
             bot_token=telegram_bot_token,
             chat_id=telegram_chat_id,
             allowed_users=telegram_allowed_users,
+            poll=telegram_poll,
             dry_run=self.dry_run,
             shadow=self.shadow,
             http_post=http_post,
@@ -118,6 +120,7 @@ class ChatOpsService:
         self.telegram_bot_token = self.telegram_client.bot_token
         self.telegram_chat_id = self.telegram_client.chat_id
         self.telegram_allowed_users = self.telegram_client.allowed_users
+        self.telegram_poll = self.telegram_client.poll
         self.slack_webhook_url = self.slack_client.webhook_url
         self.slack_bot_token = self.slack_client.bot_token
         self.slack_channel = self.slack_client.channel
@@ -174,19 +177,69 @@ class ChatOpsService:
 
     @staticmethod
     def _merge_ticket_pair(mem_ticket: ChatOpsTicket, disk_ticket: ChatOpsTicket) -> ChatOpsTicket:
-        """Merge an in-memory ticket with a concurrently persisted disk copy without losing external resolutions."""
-        if (mem_ticket.status == "pending" and disk_ticket.status != "pending") or (
-            disk_ticket.status == "resolved"
-            and mem_ticket.status in ("pending", "snoozed", "expired", "approved")
-        ):
+        """Merge an in-memory ticket with a concurrently persisted disk copy using 3-tier precedence.
+
+        1. ``resolved`` always supersedes non-``resolved``.
+        2. When both sides are ``resolved``, higher ``(revision, updated_at)`` wins
+           (tie-breaking toward ``disk_ticket`` when it carries richer reason/labels).
+        3. Otherwise higher ``(revision, updated_at)`` wins (tie-breaking toward non-``pending``).
+        Always preserves transport IDs and null ``resolved_at`` / ``verified_*`` backfill.
+        """
+        mem_ver = (int(mem_ticket.revision), float(mem_ticket.updated_at))
+        disk_ver = (int(disk_ticket.revision), float(disk_ticket.updated_at))
+
+        if disk_ticket.status == "resolved" and mem_ticket.status != "resolved":
+            winner, other = disk_ticket, mem_ticket
+        elif mem_ticket.status == "resolved" and disk_ticket.status != "resolved":
+            winner, other = mem_ticket, disk_ticket
+        elif mem_ticket.status == "resolved" and disk_ticket.status == "resolved":
+            if disk_ver > mem_ver:
+                winner, other = disk_ticket, mem_ticket
+            elif mem_ver > disk_ver:
+                winner, other = mem_ticket, disk_ticket
+            else:
+                disk_richness = sum(
+                    bool(v)
+                    for v in (
+                        disk_ticket.verified_issue_type,
+                        disk_ticket.verified_severity,
+                        disk_ticket.verified_action,
+                        disk_ticket.resolution_reason,
+                    )
+                )
+                mem_richness = sum(
+                    bool(v)
+                    for v in (
+                        mem_ticket.verified_issue_type,
+                        mem_ticket.verified_severity,
+                        mem_ticket.verified_action,
+                        mem_ticket.resolution_reason,
+                    )
+                )
+                if disk_richness > mem_richness:
+                    winner, other = disk_ticket, mem_ticket
+                else:
+                    winner, other = mem_ticket, disk_ticket
+        elif mem_ticket.status == "pending" and disk_ticket.status != "pending":
+            winner, other = disk_ticket, mem_ticket
+        elif disk_ticket.status == "pending" and mem_ticket.status != "pending":
+            winner, other = mem_ticket, disk_ticket
+        elif disk_ver > mem_ver:
             winner, other = disk_ticket, mem_ticket
         else:
             winner, other = mem_ticket, disk_ticket
+
+        winner.revision = max(int(winner.revision), int(other.revision))
+        winner.updated_at = max(float(winner.updated_at), float(other.updated_at))
 
         if winner.telegram_message_id is None and other.telegram_message_id is not None:
             winner.telegram_message_id = other.telegram_message_id
         if winner.slack_ts is None and other.slack_ts is not None:
             winner.slack_ts = other.slack_ts
+        if winner.mode is None and other.mode is not None:
+            winner.mode = other.mode
+        if winner.simulated is None and other.simulated is not None:
+            winner.simulated = other.simulated
         if winner.status == "resolved" and other.status in ("resolved", "approved"):
             if winner.resolved_at is None and other.resolved_at is not None:
                 winner.resolved_at = other.resolved_at
@@ -255,10 +308,18 @@ class ChatOpsService:
         reason: str,
         forensic_excerpt: str = "",
         correlation_id: str | None = None,
+        mode: str | None = None,
+        simulated: bool | None = None,
     ) -> ChatOpsTicket:
         now = self._now()
         token = uuid.uuid4().hex[:10]
         safe_action = proposed_action if is_approvable_action(domain, proposed_action) else None
+        resolved_mode = mode
+        if resolved_mode is None:
+            if self.shadow:
+                resolved_mode = "shadow"
+            elif self.dry_run:
+                resolved_mode = "dry_run"
         ticket = ChatOpsTicket(
             token=token,
             incident_id=incident_id,
@@ -272,6 +333,10 @@ class ChatOpsService:
             created_at=now,
             expires_at=now + self.ticket_ttl,
             correlation_id=correlation_id,
+            revision=0,
+            updated_at=now,
+            mode=resolved_mode,
+            simulated=simulated,
         )
         self._tickets[token] = ticket
         self._prune_tickets()
@@ -289,6 +354,8 @@ class ChatOpsService:
         forensic_snapshot: Path | str | dict[str, Any] | None = None,
         recent_logs: str = "",
         correlation_id: str | None = None,
+        mode: str | None = None,
+        simulated: bool | None = None,
     ) -> ChatOpsNotifyResult:
         """Create a persistent escalation ticket and dispatch interactive Telegram/Slack alerts."""
         excerpt = format_forensic_excerpt(forensic_snapshot, fallback_logs=recent_logs)
@@ -301,6 +368,8 @@ class ChatOpsService:
             reason=reason,
             forensic_excerpt=excerpt,
             correlation_id=correlation_id,
+            mode=mode,
+            simulated=simulated,
         )
 
         if self.dry_run or self.shadow:
@@ -328,6 +397,27 @@ class ChatOpsService:
             slack_notified=slack_ok,
             token=ticket.token,
         )
+
+    def send_reminder(self, domain: str, target: str, reason: str) -> bool:
+        """Dispatch an exponential-backoff halt reminder via configured Telegram/Slack without creating new tickets."""
+        if not self.enabled:
+            return False
+        if self.dry_run or self.shadow:
+            log.info(
+                "[%s] ChatOps reminder for %s:%s: %s",
+                "SHADOW" if self.shadow else "DRY-RUN",
+                domain,
+                target,
+                reason,
+            )
+            return True
+        notified = False
+        if self.telegram_enabled:
+            self.telegram_client.send_reply(reason)
+            notified = True
+        if self.slack_enabled and self.slack_client.send_text(reason):
+            notified = True
+        return notified
 
     def poll_telegram(self) -> list[OperatorAction]:
         """Non-blocking outbound Telegram `getUpdates` poll for button clicks and `/resolve` commands."""
@@ -481,6 +571,7 @@ class ChatOpsService:
             verified_issue_type=v_itype,
             verified_severity=v_sev,
             verified_action=v_act,
+            updated_at=now,
         )
         if audit is not None:
             audit.log_human_resolution(
@@ -491,7 +582,7 @@ class ChatOpsService:
                 actor=op.actor,
                 verified_issue_type=ticket.verified_issue_type,
                 verified_severity=ticket.verified_severity,
-                verified_action=ticket.verified_action or "escalate",
+                verified_action=ticket.verified_action,
                 recovered=True,
                 ticket_token=ticket.token,
                 incident_id=ticket.incident_id,
@@ -533,14 +624,26 @@ class ChatOpsService:
             and bool(op.reason or op.verified_issue_type or op.verified_severity or op.verified_action)
         )
         if not is_resolve_enrichment:
-            if ticket.status != "pending":
+            allowed_transition = False
+            if op.verb == "approve":
+                allowed_transition = ticket.status in ("pending", "snoozed")
+            elif op.verb == "snooze":
+                allowed_transition = ticket.status in ("pending", "snoozed", "expired")
+            elif op.verb == "resolve":
+                allowed_transition = ticket.status in ("pending", "snoozed", "expired") or (
+                    ticket.status == "approved" and ticket.recovered is not True
+                )
+
+            if not allowed_transition:
                 msg = f"Ticket '{ticket.token}' is already {ticket.status}."
                 self.telegram_client.answer_callback(op.callback_query_id, msg)
                 return ChatOpsOutcome(
                     False, op.verb, ticket.token, ticket.incident_id, ticket.domain, ticket.target, msg
                 )
-            if ticket.expires_at > 0.0 and now > ticket.expires_at:
-                ticket.mark_expired()
+
+            # Enforce expires_at TTL strictly on `approve` (never block `resolve` or `snooze` on halted incidents)
+            if op.verb == "approve" and ticket.expires_at > 0.0 and now > ticket.expires_at:
+                ticket.mark_expired(updated_at=now)
                 msg = f"Ticket '{ticket.token}' expired before operator response."
                 self.telegram_client.answer_callback(op.callback_query_id, msg)
                 return ChatOpsOutcome(

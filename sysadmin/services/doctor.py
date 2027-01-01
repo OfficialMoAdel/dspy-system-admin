@@ -98,6 +98,7 @@ def _check_journalctl_k(
     *,
     is_linux: bool,
     run_cmd: Callable[[list[str], int], tuple[int, str, str]],
+    current_user: str | None = None,
 ) -> CheckResult:
     if not is_linux:
         return CheckResult(
@@ -105,8 +106,29 @@ def _check_journalctl_k(
             status="WARN",
             detail="Non-Linux host; skipping journalctl -k readability check.",
         )
+    invoker = (current_user or service_user).strip()
+    if invoker != service_user and invoker != "root":
+        return CheckResult(
+            name="journalctl_kernel_access",
+            status="WARN",
+            detail=(
+                f"Invoking user '{invoker}' differs from --user '{service_user}'; "
+                f"journalctl -k would only verify '{invoker}'."
+            ),
+            fix=f"Run as service user: sudo -u {service_user} sysadmin doctor --user {service_user}",
+        )
     rc, _out, err = run_cmd(["journalctl", "-k", "-n", "1", "--no-pager"], 5)
     if rc == 0:
+        if invoker == "root" and service_user != "root":
+            return CheckResult(
+                name="journalctl_kernel_access",
+                status="WARN",
+                detail=(
+                    f"journalctl -k succeeded as 'root', not as '{service_user}'; "
+                    "re-run as the service user to verify unprivileged journal read access."
+                ),
+                fix=f"sudo -u {service_user} sysadmin doctor --user {service_user}",
+            )
         return CheckResult(
             name="journalctl_kernel_access",
             status="OK",
@@ -189,9 +211,35 @@ def _expected_sudoers_markers(
         markers.append(get_pkg_clean_command(override=cfg.pkg_manager, which_fn=which_fn))
     if "wifi" in cfg.domains:
         ip_bin = resolve_binary("ip", "/usr/sbin/ip", which_fn=which_fn)
+        nmcli_bin = resolve_binary("nmcli", "/usr/bin/nmcli", which_fn=which_fn)
+        modprobe_bin = resolve_binary("modprobe", "/usr/sbin/modprobe", which_fn=which_fn)
         markers.append(f"{ip_bin} link set {cfg.wifi_interface} down")
         markers.append(f"{ip_bin} link set {cfg.wifi_interface} up")
+        markers.append(f"{nmcli_bin} device disconnect {cfg.wifi_interface}")
+        markers.append(f"{nmcli_bin} device connect {cfg.wifi_interface}")
+        markers.append(f"{modprobe_bin} -r {cfg.wifi_driver}")
+        markers.append(f"{modprobe_bin} {cfg.wifi_driver}")
     return markers
+
+
+def _sudoers_output_has_nopasswd_rule(out: str, marker: str) -> bool:
+    """Return True only when ``marker`` appears under an active ``NOPASSWD:`` tag on a sudoers rule line."""
+    for raw_line in out.splitlines():
+        line = raw_line.strip()
+        if not line or "NOPASSWD:" not in line:
+            continue
+        nopasswd_active = False
+        for segment in line.split(","):
+            seg = segment.strip()
+            if "NOPASSWD:" in seg:
+                nopasswd_active = True
+                seg = seg.split("NOPASSWD:", 1)[1].strip()
+            elif "PASSWD:" in seg:
+                nopasswd_active = False
+                continue
+            if nopasswd_active and marker in seg:
+                return True
+    return False
 
 
 def _format_preview(items: list[str], limit: int = 3) -> str:
@@ -213,6 +261,7 @@ def _check_sudoers(
     is_linux: bool,
     run_cmd: Callable[[list[str], int], tuple[int, str, str]],
     which_fn: Callable[[str], str | None],
+    current_user: str | None = None,
 ) -> CheckResult:
     invalid_units = _invalid_allowed_services(cfg)
     if invalid_units:
@@ -231,9 +280,10 @@ def _check_sudoers(
         )
     domains_csv = ",".join(cfg.domains)
     gen_fix = (
+        f'TMP="$(mktemp)" && trap \'rm -f "$TMP"\' EXIT && '
         f"sysadmin generate-sudoers --user {service_user} --domains {domains_csv} "
-        f"--output /tmp/sysadmin.sudoers && sudo visudo -cf /tmp/sysadmin.sudoers && "
-        f"sudo install -m 0440 /tmp/sysadmin.sudoers /etc/sudoers.d/sysadmin"
+        f'--output "$TMP" && sudo visudo -cf "$TMP" && '
+        f'sudo install -m 0440 "$TMP" /etc/sudoers.d/sysadmin'
     )
     if not is_linux:
         return CheckResult(
@@ -242,16 +292,32 @@ def _check_sudoers(
             detail="Non-Linux host; skipping sudo -n -l verification.",
             fix=gen_fix,
         )
-    rc, out, err = run_cmd(["sudo", "-n", "-l"], 5)
+    invoker = (current_user or service_user).strip()
+    if invoker != service_user and invoker != "root":
+        return CheckResult(
+            name="sudoers_rules",
+            status="WARN",
+            detail=(
+                f"Invoking user '{invoker}' differs from --user '{service_user}'; "
+                f"sudo -n -l only inspects '{invoker}'."
+            ),
+            fix=f"Run as service user: sudo -u {service_user} sysadmin doctor --user {service_user}",
+        )
+    sudo_cmd = (
+        ["sudo", "-n", "-l", "-U", service_user]
+        if (invoker == "root" and service_user != "root")
+        else ["sudo", "-n", "-l"]
+    )
+    rc, out, err = run_cmd(sudo_cmd, 5)
     if rc != 0:
         return CheckResult(
             name="sudoers_rules",
             status="FAIL",
-            detail=f"sudo -n -l failed (rc={rc}): {(err or out).strip()[:160]}",
+            detail=f"{' '.join(sudo_cmd)} failed (rc={rc}): {(err or out).strip()[:160]}",
             fix=gen_fix,
         )
     expected = _expected_sudoers_markers(cfg, which_fn=which_fn)
-    missing = [m for m in expected if m not in out]
+    missing = [m for m in expected if not _sudoers_output_has_nopasswd_rule(out, m)]
     if missing:
         return CheckResult(
             name="sudoers_rules",
@@ -262,7 +328,7 @@ def _check_sudoers(
     return CheckResult(
         name="sudoers_rules",
         status="OK",
-        detail=f"sudo -n -l matches all {len(expected)} configured action rule(s).",
+        detail=f"{' '.join(sudo_cmd)} matches all {len(expected)} configured NOPASSWD action rule(s).",
     )
 
 
@@ -290,7 +356,7 @@ def _check_llm_endpoint(
             names = [str(m.get("name", "")) for m in parsed.get("models", []) if isinstance(m, dict)]
         except ValueError:
             names = []
-        if names and not any(n == target_model or n.startswith(f"{target_model}:") for n in names):
+        if not any(n == target_model or n.startswith(f"{target_model}:") for n in names):
             return CheckResult(
                 name="llm_endpoint",
                 status="WARN",
@@ -425,10 +491,105 @@ def _check_selinux_context(
     )
 
 
+def _check_config_drift_readability(
+    cfg: AppConfig,
+    service_user: str,
+    *,
+    is_linux: bool,
+    probe_fn: Callable[[AppConfig], list[str]],
+) -> CheckResult | None:
+    if "systemd" not in cfg.domains or cfg.config_drift_window <= 0:
+        return None
+    if not is_linux:
+        return CheckResult(
+            name="config_drift_readability",
+            status="OK",
+            detail="Non-Linux host; skipping config-drift path readability check.",
+        )
+    unreadable = probe_fn(cfg)
+    if unreadable:
+        return CheckResult(
+            name="config_drift_readability",
+            status="WARN",
+            detail=(
+                f"Config-Drift Gate cannot read {len(unreadable)} watched config path(s) "
+                f"(PermissionError): {_format_preview(unreadable)}."
+            ),
+            fix=(
+                f"Grant read access (e.g. group membership or ACL) for '{service_user}' on those paths, "
+                "or narrow SYSADMIN_CONFIG_DRIFT_PATHS to readable config directories."
+            ),
+        )
+    return CheckResult(
+        name="config_drift_readability",
+        status="OK",
+        detail="All existing watched config-drift paths are readable.",
+    )
+
+
+def _check_telegram_auth(cfg: AppConfig) -> CheckResult | None:
+    chat_id = (cfg.telegram_chat_id or "").strip()
+    if not chat_id:
+        return None
+    if chat_id.startswith("-") and not cfg.telegram_allowed_users:
+        return CheckResult(
+            name="telegram_auth",
+            status="WARN",
+            detail=(
+                f"Telegram group chat '{chat_id}' is configured with empty SYSADMIN_TELEGRAM_ALLOWED_USERS; "
+                "all interactive actions (approve/snooze/resolve) will fail closed."
+            ),
+            fix=(
+                "Set SYSADMIN_TELEGRAM_ALLOWED_USERS=<comma-separated Telegram user IDs> in .env "
+                "(or set SYSADMIN_TELEGRAM_POLL=false for send-only alerts)."
+            ),
+        )
+    return CheckResult(
+        name="telegram_auth",
+        status="OK",
+        detail=(
+            f"Telegram chat '{chat_id}' auth policy configured "
+            f"(poll={'enabled' if cfg.telegram_poll else 'disabled'}, "
+            f"allowed_users={len(cfg.telegram_allowed_users)})."
+        ),
+    )
+
+
+def _check_wifi_tools(
+    cfg: AppConfig,
+    *,
+    is_linux: bool,
+    which_fn: Callable[[str], str | None],
+) -> CheckResult | None:
+    if "wifi" not in cfg.domains:
+        return None
+    if not is_linux:
+        return CheckResult(
+            name="wifi_tools",
+            status="OK",
+            detail="Non-Linux host; skipping WiFi binary presence check.",
+        )
+    required = ("iw", "ip", "nmcli", "modprobe")
+    missing = [tool for tool in required if not which_fn(tool)]
+    if missing:
+        return CheckResult(
+            name="wifi_tools",
+            status="WARN",
+            detail=f"Missing WiFi domain tool(s) on PATH: {', '.join(missing)}.",
+            fix="Install required WiFi utilities (iw, iproute2, NetworkManager/nmcli, kmod/modprobe).",
+        )
+    return CheckResult(
+        name="wifi_tools",
+        status="OK",
+        detail=f"All WiFi domain tools present ({', '.join(required)}).",
+    )
+
+
 def run_doctor(
     cfg: AppConfig,
     *,
     service_user: str | None = None,
+    current_user: str | None = None,
     run_cmd: Callable[[list[str], int], tuple[int, str, str]] | None = None,
     which_fn: Callable[[str], str | None] | None = None,
     http_get: Callable[[str, float], tuple[int, str]] | None = None,
@@ -436,26 +597,41 @@ def run_doctor(
     get_groups_fn: Callable[[str], set[str]] | None = None,
     platform_name: str | None = None,
     executable_path: str | None = None,
+    config_drift_probe: Callable[[AppConfig], list[str]] | None = None,
 ) -> list[CheckResult]:
     """Run all read-only preflight checks and return structured CheckResults."""
+    from .config_drift import check_config_drift_readability
+
     plat = (platform_name or platform.system()).lower()
     is_linux = plat == "linux"
     runner = run_cmd or _default_run_cmd
     which = which_fn or (shutil.which if is_linux else (lambda _name: None))
     getter = http_get or http_get_text
     statter = stat_fn or os.stat
-    user = (service_user or getpass.getuser()).strip()
+    invoker = (current_user or getpass.getuser()).strip()
+    user = (service_user or invoker).strip()
     groups_fn = get_groups_fn or (lambda u: _default_get_groups(u, runner))
+    drift_probe = config_drift_probe or check_config_drift_readability
 
-    return [
+    results = [
         _check_service_user_and_journal_group(user, is_linux=is_linux, get_groups_fn=groups_fn),
-        _check_journalctl_k(user, is_linux=is_linux, run_cmd=runner),
+        _check_journalctl_k(user, is_linux=is_linux, run_cmd=runner, current_user=invoker),
         _check_env_file_permissions(cfg.env_file_path, is_linux=is_linux, stat_fn=statter),
-        _check_sudoers(cfg, user, is_linux=is_linux, run_cmd=runner, which_fn=which),
+        _check_sudoers(cfg, user, is_linux=is_linux, run_cmd=runner, which_fn=which, current_user=invoker),
         _check_llm_endpoint(cfg, http_get=getter),
         _check_package_manager(cfg, is_linux=is_linux, which_fn=which),
         _check_selinux_context(is_linux=is_linux, run_cmd=runner, executable_path=executable_path),
     ]
+    wifi_check = _check_wifi_tools(cfg, is_linux=is_linux, which_fn=which)
+    if wifi_check is not None:
+        results.append(wifi_check)
+    drift_check = _check_config_drift_readability(cfg, user, is_linux=is_linux, probe_fn=drift_probe)
+    if drift_check is not None:
+        results.append(drift_check)
+    tg_check = _check_telegram_auth(cfg)
+    if tg_check is not None:
+        results.append(tg_check)
+    return results
 
 
 def has_failures(results: list[CheckResult]) -> bool:

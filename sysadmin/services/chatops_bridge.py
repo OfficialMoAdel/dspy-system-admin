@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 from ..clients.chatops import ChatOpsOutcome, ChatOpsTicket, OperatorAction
 from .chatops_service import ChatOpsManager
+from .policy import DOMAIN_ISSUE_TO_ACTION
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -56,8 +57,26 @@ class ChatOpsActionBridge:
         """Select a safe, whitelisted action to offer for human Approve & Execute (or None when unsafe)."""
         if not event.auto_remediate_allowed:
             return None
-        if diag is not None and diag.issue_type in ("disk_data_growth", "disk_inode_exhaustion"):
+
+        tracker = self._state_coordinator.get_tracker(event.domain, event.target)
+        failed = tracker.failed_attempts(float(self._clock()))
+        if any(a.permission_error for a in failed):
             return None
+
+        if diag is not None:
+            if diag.issue_type in ("disk_data_growth", "disk_inode_exhaustion"):
+                return None
+            domain_map = DOMAIN_ISSUE_TO_ACTION.get(event.domain)
+            if domain_map is None or diag.issue_type not in domain_map:
+                return None
+            mapped = domain_map[diag.issue_type]
+            if mapped is not None:
+                return str(mapped)
+            # For whitelisted systemd escalations (e.g. service_config_error), allow operator to approve Tier 1 restart
+            # after fixing config; for non-systemd escalate-only issues, return None.
+            if event.domain != "systemd":
+                return None
+
         plugin = self._plugins.get(event.domain)
         tiers = getattr(plugin, "remediation_tiers", ()) if plugin is not None else ()
         return str(tiers[0]) if tiers else None
@@ -100,6 +119,8 @@ class ChatOpsActionBridge:
             forensic_snapshot=snap_ref,
             recent_logs=event.recent_logs,
             correlation_id=correlation_id,
+            mode=self._config.mode_name,
+            simulated=bool(getattr(self._audit, "simulated", False)),
         )
         return bool(chatops_res.notified)
 
@@ -136,7 +157,13 @@ class ChatOpsActionBridge:
                     )
                 except Exception as e:
                     log.exception("ChatOps post-approval verify failed for %s:%s", ticket.domain, ticket.target)
-                    self._audit.log_error(f"verify:{ticket.domain}", str(e), incident_id=ticket.incident_id)
+                    self._audit.log_error(
+                        f"verify:{ticket.domain}",
+                        str(e),
+                        domain=ticket.domain,
+                        target=ticket.target,
+                        incident_id=ticket.incident_id,
+                    )
                     recovered = False
 
         tracker = self._state_coordinator.get_tracker(ticket.domain, ticket.target)
@@ -220,5 +247,6 @@ class ChatOpsActionBridge:
             except Exception:
                 log.exception("ChatOps action %s failed for token %s", op.verb, op.token)
         if actions or self._chatops.telegram_client.offset != prev_offset:
+            self._state_coordinator.sync_all_external_acks()
             self._state_coordinator.persist(float(self._clock()))
         return outcomes

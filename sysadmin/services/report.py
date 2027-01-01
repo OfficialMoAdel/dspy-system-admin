@@ -13,6 +13,7 @@ from ..shared.audit_io import (
     infer_domain,
     infer_target,
     iter_audit_records,
+    list_audit_files,
     parse_iso_ts,
     parse_non_negative_float,
 )
@@ -276,7 +277,7 @@ class _ReportAccumulator:
 
         return {
             "audit_path": str(self.path),
-            "file_exists": self.path.is_file(),
+            "file_exists": bool(list_audit_files(self.path)),
             "window_days": self.days,
             "mode_filter": self.mode,
             "domain_filter": self.domain,

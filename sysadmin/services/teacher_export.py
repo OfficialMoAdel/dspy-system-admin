@@ -9,13 +9,23 @@ import json
 import logging
 import time
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from ..config.constants import ACTION_SPECS, DEFAULT_MODEL, KNOWN_WIFI_ISSUES, get_action_description
+from ..config.constants import (
+    ACTION_SPECS,
+    DEFAULT_LLM_TIMEOUT,
+    DEFAULT_MODEL,
+    GEPA_MIN_LLM_TIMEOUT,
+    KNOWN_WIFI_ISSUES,
+    get_action_description,
+)
 from .agent import SysAdminAgent, configure_lm
 from .audit_dataset import audit_to_dspy_examples
 from .dataset import build_splits
 from .optimize import agent_metric
+
+if TYPE_CHECKING:
+    from ..config import AppConfig
 
 log = logging.getLogger(__name__)
 
@@ -222,14 +232,25 @@ def export_teacher_traces(
     audit_path: str | None = None,
     compiled_model: str | None = None,
     env_path: str | None = None,
+    config: AppConfig | None = None,
     request_delay: float = 1.0,
     max_retries: int = 2,
     include_metadata: bool = True,
 ) -> dict[str, Any]:
     """[Experimental] Generate and save verified teacher traces in ChatML JSONL format."""
     log.warning(EXPERIMENTAL_WARNING)
-    resolved_model = model or DEFAULT_MODEL
-    configure_lm(model=resolved_model, env_path=env_path)
+    resolved_model = model or (config.llm_model if config is not None else DEFAULT_MODEL)
+    export_timeout = max(
+        config.llm_timeout if config is not None else DEFAULT_LLM_TIMEOUT,
+        GEPA_MIN_LLM_TIMEOUT,
+    )
+    configure_lm(
+        model=resolved_model,
+        env_path=env_path,
+        config=config,
+        cache=False,
+        timeout=export_timeout,
+    )
 
     trainset, _ = build_splits(target="agent", train_n=train_n, val_n=1)
     audit_added = 0

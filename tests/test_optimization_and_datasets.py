@@ -664,7 +664,7 @@ class TestPhase2DatasetAndOptimizeValidation:
 
         with caplog.at_level(logging.WARNING, logger="sysadmin.services.dataset"):
             t_inc, v_inc, te_inc = build_three_way_splits(target="incident", train_n=5, val_n=2, test_n=2)
-        assert (len(t_inc), len(v_inc), len(te_inc)) == (18, 9, 9)
+        assert (len(t_inc), len(v_inc), len(te_inc)) == (30, 15, 15)
         assert any("ignoring train_n=5" in m for m in caplog.messages)
 
     def test_wifi_log_family_length_validation_and_generalized_variant_error(self, monkeypatch):
@@ -693,3 +693,122 @@ class TestPhase2DatasetAndOptimizeValidation:
         monkeypatch.setattr(dataset_mod, "_NUM_WIFI_LOG_VARIANTS", 4)
         with pytest.raises(ValueError, match=r"^variant must be an integer in 0\.\.3; got 4$"):
             generate_examples(n=1, seed=42, variant=4)
+
+
+class TestP15CompiledArtifactIncidentDefaults:
+    def test_run_optimization_default_target_round_trips_into_incident_diagnoser(self, tmp_path, caplog):
+        import logging
+
+        from sysadmin.services.agent import IncidentDiagnoser
+
+        out_file = tmp_path / "compiled_incident_diagnoser.json"
+        real_mod = IncidentDiagnoser()
+        fake_opt = MagicMock()
+        fake_opt.compile.return_value = real_mod
+
+        with (
+            patch("sysadmin.services.optimize.configure_lm", return_value=SimpleNamespace(model="ollama_chat/qwen3:1.7b")),
+            patch("sysadmin.services.optimize.dspy.BootstrapFewShot", return_value=fake_opt),
+        ):
+            res = run_optimization(
+                model="ollama_chat/qwen3:1.7b",
+                output_path=str(out_file),
+                skip_eval=True,
+            )
+
+        assert res["target"] == "incident"
+        assert res["saved"] is True
+        assert out_file.is_file()
+
+        loaded = IncidentDiagnoser(compiled_path=str(out_file))
+        assert loaded.compiled_loaded is True
+
+        # Default splits also target "incident" (30/15/15 from expanded 60-case bank)
+        tr2, va2 = build_splits()
+        tr3, va3, te3 = build_three_way_splits()
+        assert (len(tr2), len(va2)) == (30, 15)
+        assert (len(tr3), len(va3), len(te3)) == (30, 15, 15)
+
+        # Incompatible legacy artifact warning points to `--target incident`
+        legacy_file = tmp_path / "legacy_agent.json"
+        legacy_file.write_text('{"diagnoser.predict": {}}', encoding="utf-8")
+        with caplog.at_level(logging.WARNING, logger="sysadmin.services.agent"):
+            legacy_diag = IncidentDiagnoser(compiled_path=str(legacy_file))
+        assert legacy_diag.compiled_loaded is False
+        assert any("--target incident" in m for m in caplog.messages)
+
+
+class TestP25ExpandedFixturesAndRealAuditStratification:
+    def test_expanded_eval_fixtures_bank_has_60_balanced_disjoint_cases(self):
+        cases = generate_multidomain_eval_cases()
+        assert len(cases) == 60
+        assert len({c["case_id"] for c in cases}) == 60
+        by_dom: dict[str, int] = {}
+        for c in cases:
+            by_dom[c["domain"]] = by_dom.get(c["domain"], 0) + 1
+        assert by_dom == {"wifi": 20, "systemd": 20, "disk": 20}
+
+        train, val, test = split_multidomain_eval_cases(seed=42)
+        assert (len(train), len(val), len(test)) == (30, 15, 15)
+        test_by_dom: dict[str, int] = {}
+        for c in test:
+            test_by_dom[c["domain"]] = test_by_dom.get(c["domain"], 0) + 1
+        assert test_by_dom == {"wifi": 5, "systemd": 5, "disk": 5}
+
+    def test_stratify_three_way_examples_and_optimize_spreads_audit_data_across_splits(self, tmp_path):
+        from sysadmin.services.dataset import stratify_three_way_examples
+
+        # Edge bucket sizes: 1 (wifi), 2 (disk), 4 (systemd)
+        fake_examples = (
+            [SimpleNamespace(domain="wifi", idx=0)]
+            + [SimpleNamespace(domain="disk", idx=i) for i in range(2)]
+            + [SimpleNamespace(domain="systemd", idx=i) for i in range(4)]
+        )
+        r_tr, r_va, r_te = stratify_three_way_examples(fake_examples, seed=42)
+        assert len(r_tr) == 4  # 1 wifi + 1 disk + 2 systemd
+        assert len(r_va) == 1  # 1 systemd
+        assert len(r_te) == 2  # 1 disk + 1 systemd
+        all_ids = {(e.domain, e.idx) for e in r_tr + r_va + r_te}
+        assert len(all_ids) == 7
+
+        # End-to-end run_optimization stratifies real audit.jsonl incidents into train, val, AND test
+        audit_path = tmp_path / "real_audit.jsonl"
+        audit = AuditLogger(str(audit_path), mode="enforce", simulated=False)
+        for i in range(4):
+            inc_id = f"inc-real-{i}"
+            audit.log_decision(
+                diag={"issue_detected": True, "issue_type": "service_crash", "severity": "critical"},
+                decision={"action": "service_restart", "confidence": 0.9},
+                reason="crashed",
+                metrics={"unit": "nginx.service", "active_state": "failed"},
+                recent_logs="segfault",
+                domain="systemd",
+                target="nginx.service",
+                incident_id=inc_id,
+            )
+            audit.log_plugin_verification(
+                domain="systemd",
+                target="nginx.service",
+                action="service_restart",
+                recovered=True,
+                details={},
+                incident_id=inc_id,
+            )
+
+        fake_opt = MagicMock()
+        fake_opt.compile.return_value = MagicMock()
+        with (
+            patch("sysadmin.services.optimize.configure_lm", return_value=SimpleNamespace(model="ollama_chat/qwen3:1.7b")),
+            patch("sysadmin.services.optimize.dspy.BootstrapFewShot", return_value=fake_opt),
+        ):
+            res = run_optimization(
+                model="ollama_chat/qwen3:1.7b",
+                target="incident",
+                audit_path=str(audit_path),
+                output_path=str(tmp_path / "out.json"),
+                skip_eval=True,
+            )
+
+        assert res["audit_examples_added"] == 4
+        # 4 systemd real examples split 2 train / 1 val / 1 test on top of 30 / 15 / 15 fixtures
+        assert (res["train_size"], res["val_size"], res["test_size"]) == (32, 16, 16)

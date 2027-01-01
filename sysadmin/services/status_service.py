@@ -7,20 +7,11 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from ..shared.audit_io import iter_audit_records, parse_non_negative_float
-from ..storage.audit import DEFAULT_PATH as DEFAULT_AUDIT_PATH
-from ..storage.state import DEFAULT_STATE_PATH, StateStore
+from ..config.wiring import resolve_artifact_paths
+from ..shared.audit_io import iter_audit_records, parse_non_negative_float, parse_non_negative_int
+from ..storage.state import StateStore
 
 _RECENT_INCIDENT_EVENTS = ("decision", "escalation", "shadow_action", "llm_unavailable")
-
-
-def _safe_non_negative_int(raw: Any) -> int:
-    if raw is None or isinstance(raw, bool):
-        return 0
-    try:
-        return max(0, int(raw))
-    except (TypeError, ValueError, OverflowError):
-        return 0
 
 
 def collect_status_summary(
@@ -33,8 +24,9 @@ def collect_status_summary(
     now: float | None = None,
 ) -> dict[str, Any]:
     """Collect active plugins, cooldowns, escalation halts, and recent incidents."""
-    resolved_state_path = state_path or DEFAULT_STATE_PATH
-    resolved_audit_path = Path(audit_path or DEFAULT_AUDIT_PATH).expanduser()
+    paths = resolve_artifact_paths(audit_path=audit_path, state_path=state_path)
+    resolved_state_path = paths.state_path
+    resolved_audit_path = Path(paths.audit_path).expanduser()
     store = StateStore(resolved_state_path)
     state = store.load()
     current_ts = time.time() if now is None else float(now)
@@ -56,7 +48,7 @@ def collect_status_summary(
                     "reason": entry.get("halt_reason", ""),
                     "elapsed_sec": elapsed,
                     "attempts": len(raw_attempts) if isinstance(raw_attempts, list) else 0,
-                    "reminders": _safe_non_negative_int(entry.get("reminder_count")),
+                    "reminders": parse_non_negative_int(entry.get("reminder_count"), 0),
                 }
             )
         last_ts = parse_non_negative_float(entry.get("last_action_ts")) or 0.0

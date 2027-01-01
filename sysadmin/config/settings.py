@@ -1,12 +1,13 @@
 """Post-CLI application configuration with explicit precedence: CLI > OS env > --env-file > defaults."""
 from __future__ import annotations
 
+import math
 import os
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from ..shared.env_io import parse_env_file as parse_env_file
 from .constants import (
@@ -27,6 +28,8 @@ from .constants import (
     DEFAULT_INTERFACE,
     DEFAULT_LLM_ALERT_COOLDOWN,
     DEFAULT_LLM_FAILURE_THRESHOLD,
+    DEFAULT_LLM_MAX_RETRIES,
+    DEFAULT_LLM_TIMEOUT,
     DEFAULT_MAX_ESCALATION_ATTEMPTS,
     DEFAULT_MAX_FAILURES,
     DEFAULT_MAX_TOKENS,
@@ -56,6 +59,35 @@ def _parse_int(raw: str | int | None, default: int) -> int:
         return int(raw)
     except (TypeError, ValueError):
         return default
+
+
+def parse_strict_positive_float(raw: Any, default: float, *, field_name: str) -> float:
+    if raw is None or (isinstance(raw, str) and raw.strip() == ""):
+        return default
+    if isinstance(raw, bool):
+        raise TypeError(f"{field_name} must be a positive finite number, got {raw!r}")
+    try:
+        val = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{field_name} must be a positive finite number, got {raw!r}") from exc
+    if not math.isfinite(val) or val <= 0.0:
+        raise ValueError(f"{field_name} must be a positive finite number, got {raw!r}")
+    return val
+
+
+def parse_strict_non_negative_int(raw: Any, default: int, *, field_name: str) -> int:
+    if raw is None or (isinstance(raw, str) and raw.strip() == ""):
+        return default
+    if isinstance(raw, (bool, float)):
+        raise TypeError(f"{field_name} must be a non-negative integer, got {raw!r}")
+    try:
+        text = raw.strip() if isinstance(raw, str) else raw
+        val = int(text)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{field_name} must be a non-negative integer, got {raw!r}") from exc
+    if val < 0:
+        raise ValueError(f"{field_name} must be a non-negative integer, got {raw!r}")
+    return val
 
 
 def _parse_csv_list(raw: str | list[str] | tuple[str, ...] | None, default: list[str]) -> list[str]:
@@ -88,6 +120,8 @@ class AppConfig(BaseModel):
     llm_model: str = DEFAULT_OLLAMA_MODEL
     llm_temperature: float = DEFAULT_TEMPERATURE
     llm_max_tokens: int = DEFAULT_MAX_TOKENS
+    llm_timeout: float = DEFAULT_LLM_TIMEOUT
+    llm_max_retries: int = DEFAULT_LLM_MAX_RETRIES
     llm_api_key: str = ""
     openrouter_api_key: str = ""
     openrouter_api_base: str = DEFAULT_OPENROUTER_BASE
@@ -113,6 +147,7 @@ class AppConfig(BaseModel):
     telegram_bot_token: str = ""
     telegram_chat_id: str = ""
     telegram_allowed_users: list[str] = Field(default_factory=list)
+    telegram_poll: bool = True
     slack_webhook_url: str = ""
     slack_bot_token: str = ""
     slack_channel: str = ""
@@ -137,6 +172,16 @@ class AppConfig(BaseModel):
     llm_alert_cooldown: float = DEFAULT_LLM_ALERT_COOLDOWN
     deterministic_fallback: bool = False
     env_file_path: str | None = None
+
+    @field_validator("llm_timeout", mode="before")
+    @classmethod
+    def _validate_llm_timeout(cls, value: Any) -> float:
+        return parse_strict_positive_float(value, DEFAULT_LLM_TIMEOUT, field_name="llm_timeout")
+
+    @field_validator("llm_max_retries", mode="before")
+    @classmethod
+    def _validate_llm_max_retries(cls, value: Any) -> int:
+        return parse_strict_non_negative_int(value, DEFAULT_LLM_MAX_RETRIES, field_name="llm_max_retries")
 
     @classmethod
     def load(
@@ -235,6 +280,18 @@ class AppConfig(BaseModel):
             llm_model=pick_str("model", "LLM_MODEL", DEFAULT_OLLAMA_MODEL),
             llm_temperature=pick_float("temperature", "LLM_TEMPERATURE", DEFAULT_TEMPERATURE),
             llm_max_tokens=pick_int("max_tokens", "LLM_MAX_TOKENS", DEFAULT_MAX_TOKENS),
+            llm_timeout=parse_strict_positive_float(
+                cli.get("llm_timeout") if cli.get("llm_timeout") is not None else get_env("SYSADMIN_LLM_TIMEOUT"),
+                DEFAULT_LLM_TIMEOUT,
+                field_name="SYSADMIN_LLM_TIMEOUT",
+            ),
+            llm_max_retries=parse_strict_non_negative_int(
+                cli.get("llm_max_retries")
+                if cli.get("llm_max_retries") is not None
+                else get_env("SYSADMIN_LLM_MAX_RETRIES"),
+                DEFAULT_LLM_MAX_RETRIES,
+                field_name="SYSADMIN_LLM_MAX_RETRIES",
+            ),
             llm_api_key=pick_str("api_key", "LLM_API_KEY", ""),
             openrouter_api_key=pick_str("openrouter_api_key", "OPENROUTER_API_KEY", ""),
             openrouter_api_base=pick_str(
@@ -276,6 +333,12 @@ class AppConfig(BaseModel):
             telegram_bot_token=pick_str("telegram_bot_token", "SYSADMIN_TELEGRAM_BOT_TOKEN", ""),
             telegram_chat_id=pick_str("telegram_chat_id", "SYSADMIN_TELEGRAM_CHAT_ID", ""),
             telegram_allowed_users=pick_list("telegram_allowed_users", "SYSADMIN_TELEGRAM_ALLOWED_USERS", []),
+            telegram_poll=_parse_bool(
+                cli.get("telegram_poll")
+                if cli.get("telegram_poll") is not None
+                else get_env_raw("SYSADMIN_TELEGRAM_POLL"),
+                True,
+            ),
             slack_webhook_url=pick_str("slack_webhook_url", "SYSADMIN_SLACK_WEBHOOK_URL", ""),
             slack_bot_token=pick_str("slack_bot_token", "SYSADMIN_SLACK_BOT_TOKEN", ""),
             slack_channel=pick_str("slack_channel", "SYSADMIN_SLACK_CHANNEL", ""),

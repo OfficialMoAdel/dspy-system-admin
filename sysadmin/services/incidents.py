@@ -14,6 +14,7 @@ from ..shared.audit_io import (
     infer_domain,
     infer_target,
     iter_audit_records,
+    list_audit_files,
     parse_iso_ts,
     parse_non_negative_float,
 )
@@ -423,7 +424,10 @@ def query_incidents(
 
     path = Path(audit_path).expanduser()
     f_dir = Path(forensics_dir).expanduser()
-    now_utc = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    base_now = now or datetime.now(timezone.utc)
+    if base_now.tzinfo is None:
+        base_now = base_now.replace(tzinfo=timezone.utc)
+    now_utc = base_now.astimezone(timezone.utc)
     cutoff = now_utc - timedelta(days=norm["days"]) if norm["days"] > 0 else None
 
     malformed_lines = 0
@@ -433,7 +437,9 @@ def query_incidents(
         nonlocal malformed_lines
         malformed_lines += 1
 
-    for line_no, rec in iter_audit_records(path, on_malformed=_count_malformed):
+    stream_seq = 0
+    for _line_no, rec in iter_audit_records(path, on_malformed=_count_malformed):
+        stream_seq += 1
         ts = parse_iso_ts(rec.get("ts"))
         if cutoff is not None and ts is not None and ts < cutoff:
             continue
@@ -445,11 +451,11 @@ def query_incidents(
             continue
 
         raw_inc = rec.get("incident_id")
-        inc_key = str(raw_inc).strip() if raw_inc else f"legacy-{line_no}"
+        inc_key = str(raw_inc).strip() if raw_inc else f"legacy-{stream_seq}"
         if norm["incident_id"] and inc_key != norm["incident_id"]:
             continue
 
-        grouped.setdefault(inc_key, []).append((ts, line_no, rec))
+        grouped.setdefault(inc_key, []).append((ts, stream_seq, rec))
 
     matched: list[dict[str, Any]] = []
     for inc_key, recs in grouped.items():
@@ -476,7 +482,7 @@ def query_incidents(
 
     return {
         "audit_path": str(path),
-        "file_exists": path.is_file(),
+        "file_exists": bool(list_audit_files(path)),
         "generated_at": now_utc.isoformat(),
         "filters": {
             **norm,
