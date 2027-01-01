@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import logging
+import os
+import random
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -10,9 +12,11 @@ from typing import TYPE_CHECKING, Any
 import dspy
 
 from ..config.constants import DEFAULT_LLM_TIMEOUT, GEPA_MIN_LLM_TIMEOUT
+from ..config.settings import parse_strict_positive_float
+from ..shared.env_io import parse_env_file
 from .agent import IncidentDiagnoser, NetworkDiagnoser, SysAdminAgent, build_lm, configure_lm
 from .audit_dataset import audit_to_dspy_examples
-from .dataset import build_three_way_splits, stratify_three_way_examples
+from .dataset import build_three_way_splits, extract_example_domain, stratify_three_way_examples
 
 if TYPE_CHECKING:
     from ..config import AppConfig
@@ -22,6 +26,36 @@ log = logging.getLogger(__name__)
 DEFAULT_AGENT_ARTIFACT = "artifacts/compiled_agent.json"
 DEFAULT_DIAGNOSER_ARTIFACT = "artifacts/compiled_diagnoser.json"
 DEFAULT_INCIDENT_ARTIFACT = "artifacts/compiled_incident_diagnoser.json"
+DEFAULT_MAX_AUDIT_EXAMPLES = 120
+
+
+def _sample_stratified_examples(examples: list[Any], cap: int, *, seed: int = 42) -> list[Any]:
+    """Deterministically cap ``examples`` to ``cap`` items via round-robin sampling across domains."""
+    if cap <= 0 or len(examples) <= cap:
+        return list(examples)
+    rng = random.Random(seed)
+    by_domain: dict[str, list[Any]] = {}
+    for ex in examples:
+        by_domain.setdefault(_example_domain(ex), []).append(ex)
+    ordered_domains = sorted(by_domain)
+    for dom in ordered_domains:
+        rng.shuffle(by_domain[dom])
+
+    sampled: list[Any] = []
+    idx = 0
+    while len(sampled) < cap:
+        progressed = False
+        for dom in ordered_domains:
+            bucket = by_domain[dom]
+            if idx < len(bucket):
+                sampled.append(bucket[idx])
+                progressed = True
+                if len(sampled) >= cap:
+                    break
+        if not progressed:
+            break
+        idx += 1
+    return sampled
 
 
 def diagnoser_metric(example, pred, trace=None) -> float | bool:
@@ -201,18 +235,7 @@ metric = diagnoser_metric
 
 
 def _example_domain(ex: Any) -> str:
-    dom = getattr(ex, "domain", None)
-    if dom:
-        return str(dom)
-    inputs_fn = getattr(ex, "inputs", None)
-    if callable(inputs_fn):
-        try:
-            inp = inputs_fn()
-            if isinstance(inp, dict) and inp.get("domain"):
-                return str(inp["domain"])
-        except Exception:
-            pass
-    return "wifi"
+    return extract_example_domain(ex)
 
 
 def _fmt_pct(score: float | None) -> str:
@@ -480,7 +503,7 @@ def _apply_regression_guard(
         and optimized_score is not None
         and optimized_score < baseline_score
     )
-    if regressed and not force_save:
+    if regressed and not force_save and baseline_score is not None and optimized_score is not None:
         log.warning(
             "Skipping save: optimized test score (%.2f%%) is below baseline (%.2f%%). "
             "Pass --force-save to save anyway.",
@@ -536,6 +559,7 @@ def run_optimization(
     config: AppConfig | None = None,
     use_cache: bool = True,
     audit_path: str | None = None,
+    max_audit_examples: int | None = DEFAULT_MAX_AUDIT_EXAMPLES,
     skip_eval: bool = False,
     force_save: bool = False,
     request_delay: float = 0.0,
@@ -551,7 +575,18 @@ def run_optimization(
     module, metric_fn, gepa_metric_fn, default_out = _resolve_target_spec(target)
     gepa_timeout: float | None = None
     if optimizer_name == "gepa":
-        base_timeout = config.llm_timeout if config is not None else DEFAULT_LLM_TIMEOUT
+        if config is not None:
+            base_timeout = config.llm_timeout
+        else:
+            raw_env_timeout = os.getenv("SYSADMIN_LLM_TIMEOUT")
+            if (raw_env_timeout is None or raw_env_timeout.strip() == "") and env_path is not None:
+                _, file_env = parse_env_file(env_path)
+                raw_env_timeout = file_env.get("SYSADMIN_LLM_TIMEOUT")
+            base_timeout = parse_strict_positive_float(
+                raw_env_timeout,
+                DEFAULT_LLM_TIMEOUT,
+                field_name="SYSADMIN_LLM_TIMEOUT",
+            )
         gepa_timeout = max(base_timeout, GEPA_MIN_LLM_TIMEOUT)
     base_lm = configure_lm(
         model=model,
@@ -566,6 +601,15 @@ def run_optimization(
     audit_added = 0
     if audit_path:
         real_examples = audit_to_dspy_examples(audit_path, target=target, only_recovered=True)
+        total_real = len(real_examples)
+        if max_audit_examples is not None and max_audit_examples > 0 and total_real > max_audit_examples:
+            real_examples = _sample_stratified_examples(real_examples, max_audit_examples, seed=42)
+            log.info(
+                "Stratified-capped %d verified audit examples down to %d (max_audit_examples=%d)",
+                total_real,
+                len(real_examples),
+                max_audit_examples,
+            )
         audit_added = len(real_examples)
         if real_examples:
             real_train, real_val, real_test = stratify_three_way_examples(real_examples, seed=42)
@@ -582,7 +626,8 @@ def run_optimization(
         else:
             log.warning("No verified incidents found in %s; using synthetic split only", audit_path)
 
-    baseline_score, baseline_details = None, {}
+    baseline_score: float | None = None
+    baseline_details: dict[str, Any] = {}
     if not skip_eval:
         log.info("Evaluating uncompiled %s on %d held-out test examples...", target, len(testset))
         baseline_score = evaluate_module(
@@ -597,7 +642,8 @@ def run_optimization(
         env_path=env_path, config=config, use_cache=use_cache, gepa_timeout=gepa_timeout,
         gepa_budget=gepa_budget, gepa_max_metric_calls=gepa_max_metric_calls, num_threads=num_threads,
     )
-    optimized_score, optimized_details = None, {}
+    optimized_score: float | None = None
+    optimized_details: dict[str, Any] = {}
     if not skip_eval:
         log.info("Evaluating compiled %s on %d held-out test examples...", target, len(testset))
         optimized_score = evaluate_module(

@@ -193,7 +193,7 @@ def build_lm(
     cache: bool = False,
     timeout: float | None = None,
     num_retries: int | None = None,
-):
+) -> tuple[dspy.LM, str]:
     """Build a dspy.LM instance without mutating global dspy.settings or os.environ.
 
     Precedence: explicit function arg > AppConfig (if provided) > OS env > explicit env_path > static defaults.
@@ -215,16 +215,8 @@ def build_lm(
         resolved_model = (model or config.llm_model or DEFAULT_MODEL).strip()
         resolved_temp = config.llm_temperature if temp is None else temp
         resolved_max_tokens = config.llm_max_tokens if max_tokens is None else max_tokens
-        resolved_timeout = parse_strict_positive_float(
-            config.llm_timeout if timeout is None else timeout,
-            DEFAULT_LLM_TIMEOUT,
-            field_name="llm_timeout",
-        )
-        resolved_retries = parse_strict_non_negative_int(
-            config.llm_max_retries if num_retries is None else num_retries,
-            DEFAULT_LLM_MAX_RETRIES,
-            field_name="llm_max_retries",
-        )
+        raw_timeout: Any = config.llm_timeout if timeout is None else timeout
+        raw_retries: Any = config.llm_max_retries if num_retries is None else num_retries
     else:
         resolved_model = (model or _env_get("LLM_MODEL") or DEFAULT_MODEL).strip()
         if temp is not None:
@@ -245,16 +237,19 @@ def build_lm(
             except ValueError:
                 resolved_max_tokens = DEFAULT_MAX_TOKENS
 
-        resolved_timeout = parse_strict_positive_float(
-            timeout if timeout is not None else _env_get("SYSADMIN_LLM_TIMEOUT"),
-            DEFAULT_LLM_TIMEOUT,
-            field_name="llm_timeout",
-        )
-        resolved_retries = parse_strict_non_negative_int(
-            num_retries if num_retries is not None else _env_get("SYSADMIN_LLM_MAX_RETRIES"),
-            DEFAULT_LLM_MAX_RETRIES,
-            field_name="llm_max_retries",
-        )
+        raw_timeout = timeout if timeout is not None else _env_get("SYSADMIN_LLM_TIMEOUT")
+        raw_retries = num_retries if num_retries is not None else _env_get("SYSADMIN_LLM_MAX_RETRIES")
+
+    resolved_timeout = parse_strict_positive_float(
+        raw_timeout,
+        DEFAULT_LLM_TIMEOUT,
+        field_name="llm_timeout",
+    )
+    resolved_retries = parse_strict_non_negative_int(
+        raw_retries,
+        DEFAULT_LLM_MAX_RETRIES,
+        field_name="llm_max_retries",
+    )
 
     if "/" not in resolved_model:
         resolved_model = f"ollama_chat/{resolved_model}"
@@ -325,7 +320,7 @@ def configure_lm(
     cache: bool = False,
     timeout: float | None = None,
     num_retries: int | None = None,
-):
+) -> dspy.LM:
     """Configure DSPy globally with OpenRouter, Gemini, Ollama, or any compatible provider."""
     lm, resolved_model = build_lm(
         model=model,

@@ -812,3 +812,63 @@ class TestP25ExpandedFixturesAndRealAuditStratification:
         assert res["audit_examples_added"] == 4
         # 4 systemd real examples split 2 train / 1 val / 1 test on top of 30 / 15 / 15 fixtures
         assert (res["train_size"], res["val_size"], res["test_size"]) == (32, 16, 16)
+
+    def test_optimize_stratified_caps_large_audit_corpus_and_allows_unlimited_override(self, tmp_path):
+        audit_path = tmp_path / "large_audit.jsonl"
+        audit = AuditLogger(str(audit_path), mode="enforce", simulated=False)
+        domains_specs = [
+            ("systemd", "nginx.service", {"unit": "nginx.service", "active_state": "failed"}, "service_crash", "service_restart"),
+            ("disk", "/", {"mount": "/", "space_pct": 92.0, "inode_pct": 20.0}, "disk_journal_bloat", "journal_vacuum"),
+            ("wifi", "wlP9s9", {"interface": "wlP9s9", "state": "down", "rx_mbps": 0.0, "tx_mbps": 0.0, "signal": -80}, "interface_down", "wifi_up"),
+        ]
+        # 12 examples per domain = 36 total verified incidents
+        for dom, tgt, metrics, itype, act in domains_specs:
+            for i in range(12):
+                inc_id = f"inc-{dom}-{i}"
+                audit.log_decision(
+                    diag={"issue_detected": True, "issue_type": itype, "severity": "critical"},
+                    decision={"action": act, "confidence": 0.9},
+                    reason="test",
+                    metrics=metrics,
+                    recent_logs="logs",
+                    domain=dom,
+                    target=tgt,
+                    incident_id=inc_id,
+                )
+                audit.log_plugin_verification(
+                    domain=dom,
+                    target=tgt,
+                    action=act,
+                    recovered=True,
+                    details={},
+                    incident_id=inc_id,
+                )
+
+        fake_opt = MagicMock()
+        fake_opt.compile.return_value = MagicMock()
+        with (
+            patch("sysadmin.services.optimize.configure_lm", return_value=SimpleNamespace(model="ollama_chat/qwen3:1.7b")),
+            patch("sysadmin.services.optimize.dspy.BootstrapFewShot", return_value=fake_opt),
+        ):
+            res_capped = run_optimization(
+                model="ollama_chat/qwen3:1.7b",
+                target="incident",
+                audit_path=str(audit_path),
+                max_audit_examples=12,
+                output_path=str(tmp_path / "capped.json"),
+                skip_eval=True,
+            )
+            res_unlimited = run_optimization(
+                model="ollama_chat/qwen3:1.7b",
+                target="incident",
+                audit_path=str(audit_path),
+                max_audit_examples=0,
+                output_path=str(tmp_path / "unlimited.json"),
+                skip_eval=True,
+            )
+
+        assert res_capped["audit_examples_added"] == 12
+        # 12 capped examples (4 per domain -> 2/1/1 each) = 6/3/3 on top of 30/15/15
+        assert (res_capped["train_size"], res_capped["val_size"], res_capped["test_size"]) == (36, 18, 18)
+        assert res_unlimited["audit_examples_added"] == 36
+        assert (res_unlimited["train_size"], res_unlimited["val_size"], res_unlimited["test_size"]) == (48, 24, 24)

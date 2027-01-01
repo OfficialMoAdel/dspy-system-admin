@@ -170,8 +170,9 @@ class TelegramClient:
                 include_actions=self.poll,
             )
             status, body = self._http_post(url, tg_payload, None, 5.0)
-            tg_ok = 200 <= status < 300 and bool(body.get("ok", True))
-            res = body.get("result")
+            is_dict = isinstance(body, dict)
+            tg_ok = 200 <= status < 300 and is_dict and bool(body.get("ok", True))
+            res = body.get("result") if is_dict else None
             if tg_ok and isinstance(res, dict) and res.get("message_id") is not None:
                 ticket.record_telegram_message(int(res["message_id"]))
             return tg_ok
@@ -201,22 +202,24 @@ class TelegramClient:
                 redact_exception(e, url, secrets=(self.bot_token,)),
             )
 
-    def send_reply(self, text: str) -> None:
+    def send_reply(self, text: str) -> bool:
         if not self.enabled or self.dry_run or self.shadow:
-            return
+            return False
         url = self._url("sendMessage")
         try:
-            self._http_post(
+            status, body = self._http_post(
                 url,
                 {"chat_id": self.chat_id, "text": text[:3900]},
                 None,
                 5.0,
             )
+            return 200 <= status < 300 and isinstance(body, dict) and bool(body.get("ok", True))
         except Exception as e:
             log.debug(
                 "Telegram confirmation message failed: %s",
                 redact_exception(e, url, secrets=(self.bot_token,)),
             )
+            return False
 
     def poll_updates(
         self,
@@ -239,16 +242,17 @@ class TelegramClient:
             self._warn_poll_failure(redact_exception(e, url, secrets=(self.bot_token,)))
             return []
 
-        if not (200 <= status < 300) or not body.get("ok"):
-            err_code = body.get("error_code") if isinstance(body, dict) else None
-            desc = str(body.get("description") or "")[:160] if isinstance(body, dict) else ""
+        body_dict = body if isinstance(body, dict) else {}
+        if not (200 <= status < 300) or not body_dict.get("ok"):
+            err_code = body_dict.get("error_code")
+            desc = str(body_dict.get("description") or "")[:160]
             self._warn_poll_failure(
-                f"HTTP {status} (ok={body.get('ok') if isinstance(body, dict) else False}, "
+                f"HTTP {status} (ok={body_dict.get('ok', False)}, "
                 f"error_code={err_code}, description={desc!r})"
             )
             return []
 
-        updates = body.get("result")
+        updates = body_dict.get("result")
         if not isinstance(updates, list):
             return []
 
@@ -277,12 +281,16 @@ class TelegramClient:
 
     def _parse_callback_query(self, cb: dict[str, Any]) -> OperatorAction | None:
         cb_id = str(cb.get("id") or "")
-        from_user = cb.get("from") if isinstance(cb.get("from"), dict) else {}
+        raw_from = cb.get("from")
+        from_user: dict[str, Any] = raw_from if isinstance(raw_from, dict) else {}
         user_id = str(from_user.get("id") or "")
-        msg = cb.get("message") if isinstance(cb.get("message"), dict) else {}
-        chat = msg.get("chat") if isinstance(msg.get("chat"), dict) else {}
+        raw_msg = cb.get("message")
+        msg: dict[str, Any] = raw_msg if isinstance(raw_msg, dict) else {}
+        raw_chat = msg.get("chat")
+        chat: dict[str, Any] = raw_chat if isinstance(raw_chat, dict) else {}
         chat_id = str(chat.get("id") or "")
-        msg_id = msg.get("message_id") if isinstance(msg.get("message_id"), int) else None
+        raw_msg_id = msg.get("message_id")
+        msg_id = raw_msg_id if isinstance(raw_msg_id, int) else None
 
         if not self.is_authorized(chat_id, user_id):
             log.warning("Rejected unauthorized Telegram callback from chat=%s user=%s", chat_id, user_id)
@@ -308,9 +316,11 @@ class TelegramClient:
         *,
         validate_labels_fn: Callable[..., tuple[str | None, str | None, str | None]] | None,
     ) -> OperatorAction | None:
-        from_user = msg.get("from") if isinstance(msg.get("from"), dict) else {}
+        raw_from = msg.get("from")
+        from_user: dict[str, Any] = raw_from if isinstance(raw_from, dict) else {}
         user_id = str(from_user.get("id") or "")
-        chat = msg.get("chat") if isinstance(msg.get("chat"), dict) else {}
+        raw_chat = msg.get("chat")
+        chat: dict[str, Any] = raw_chat if isinstance(raw_chat, dict) else {}
         chat_id = str(chat.get("id") or "")
         if not self.is_authorized(chat_id, user_id):
             return None

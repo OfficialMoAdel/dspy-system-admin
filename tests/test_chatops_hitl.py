@@ -2189,3 +2189,67 @@ class TestP16AndP17ChatOpsStateMachineRemindersAndSlackOneWay:
             for b in sent[0]["blocks"]
         )
 
+    def test_medium_fixes_slack_interactive_opt_in_and_telegram_reminder_delivery_status(self):
+        from sysadmin.config.wiring import DaemonOptions, build_daemon_orchestrator
+
+        # 1. F47: SYSADMIN_SLACK_INTERACTIVE opt-in wires SlackClient.include_actions end-to-end
+        cfg_default = AppConfig.load(
+            environ={"SYSADMIN_SLACK_WEBHOOK_URL": "https://hooks.slack.com/services/T/B/X"}
+        )
+        assert cfg_default.slack_interactive is False
+        orch_default = build_daemon_orchestrator(cfg_default, DaemonOptions(simulate=True, no_state=True, no_forensics=True))
+        assert orch_default.chatops is not None
+        assert orch_default.chatops.slack_client.include_actions is False
+
+        cfg_optin = AppConfig.load(
+            environ={
+                "SYSADMIN_SLACK_WEBHOOK_URL": "https://hooks.slack.com/services/T/B/X",
+                "SYSADMIN_SLACK_INTERACTIVE": "true",
+            }
+        )
+        assert cfg_optin.slack_interactive is True
+        orch_optin = build_daemon_orchestrator(cfg_optin, DaemonOptions(simulate=True, no_state=True, no_forensics=True))
+        assert orch_optin.chatops is not None
+        assert orch_optin.chatops.slack_client.include_actions is True
+
+        sent_interactive: list[dict] = []
+        mgr_interactive = ChatOpsManager(
+            slack_webhook_url="https://hooks.slack.com/services/T/B/X",
+            slack_include_actions=True,
+            http_post=lambda _u, payload, _h=None, _t=5.0: (sent_interactive.append(payload), (200, {"ok": True}))[1],
+        )
+        mgr_interactive.notify_escalation(
+            incident_id="inc-slack-btn",
+            domain="systemd",
+            target="nginx.service",
+            diagnosis={"issue_detected": True, "issue_type": "service_crash", "severity": "critical"},
+            proposed_action="service_restart",
+            reason="crashed",
+        )
+        assert len(sent_interactive) == 1
+        assert any(b["type"] == "actions" for b in sent_interactive[0]["blocks"])
+
+        # 2. F53: TelegramClient.send_reply returns bool and ChatOpsService.send_reminder gates notified on it
+        mgr_tg_err = ChatOpsManager(
+            telegram_bot_token="123:tok",
+            telegram_chat_id="55501",
+            http_post=lambda _u, _p, _h=None, _t=5.0: (500, {"ok": False}),
+        )
+        assert mgr_tg_err.telegram_client.send_reply("hi") is False
+        assert mgr_tg_err.send_reminder("systemd", "nginx.service", "still halted") is False
+
+        mgr_tg_exc = ChatOpsManager(
+            telegram_bot_token="123:tok",
+            telegram_chat_id="55501",
+            http_post=MagicMock(side_effect=RuntimeError("network down")),
+        )
+        assert mgr_tg_exc.send_reminder("systemd", "nginx.service", "still halted") is False
+
+        mgr_tg_ok = ChatOpsManager(
+            telegram_bot_token="123:tok",
+            telegram_chat_id="55501",
+            http_post=lambda _u, _p, _h=None, _t=5.0: (200, {"ok": True}),
+        )
+        assert mgr_tg_ok.telegram_client.send_reply("hi") is True
+        assert mgr_tg_ok.send_reminder("systemd", "nginx.service", "still halted") is True
+

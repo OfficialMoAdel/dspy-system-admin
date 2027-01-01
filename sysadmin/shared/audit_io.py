@@ -129,7 +129,7 @@ def list_audit_files(
                     if not name.startswith(prefix):
                         continue
                     suffix = name[len(prefix) :]
-                    if suffix.isdigit():
+                    if suffix.isascii() and suffix.isdigit():
                         idx = int(suffix)
                         if idx >= 1 and entry.is_file():
                             rotated.append((idx, entry))
@@ -147,15 +147,16 @@ def iter_audit_records(
     path: str | Path,
     *,
     on_malformed: Callable[[int, str], None] | None = None,
+    on_malformed_file: Callable[[Path, int, str], None] | None = None,
     include_rotated: bool = True,
 ) -> Iterator[tuple[int, dict[str, Any]]]:
     """Stream ``(line_no, record)`` line-by-line across rotated backups and active ``audit.jsonl``.
 
     ``line_no`` is 1-based physical line numbering within each file. Both ``JSONDecodeError``
-    and valid non-dict JSON values trigger ``on_malformed(line_no, raw_line)``.
-    Undecodable byte sequences are replaced so damaged lines degrade to malformed
-    entries rather than crashing callers, and concurrent log rotation between
-    existence check and open skips vanished files cleanly.
+    and valid non-dict JSON values trigger ``on_malformed(line_no, raw_line)`` and/or
+    ``on_malformed_file(file_path, line_no, raw_line)``. Undecodable byte sequences are replaced
+    so damaged lines degrade to malformed entries rather than crashing callers, and concurrent
+    log rotation between existence check and open skips vanished files cleanly.
     """
     for fpath in list_audit_files(path, include_rotated=include_rotated):
         try:
@@ -171,10 +172,14 @@ def iter_audit_records(
                 try:
                     rec = json.loads(line)
                 except json.JSONDecodeError:
+                    if on_malformed_file is not None:
+                        on_malformed_file(fpath, line_no, raw_no_nl)
                     if on_malformed is not None:
                         on_malformed(line_no, raw_no_nl)
                     continue
                 if not isinstance(rec, dict):
+                    if on_malformed_file is not None:
+                        on_malformed_file(fpath, line_no, raw_no_nl)
                     if on_malformed is not None:
                         on_malformed(line_no, raw_no_nl)
                     continue
@@ -185,21 +190,24 @@ def read_audit_records(
     path: str | Path,
     *,
     on_malformed: Callable[[int, str], None] | None = None,
+    on_malformed_file: Callable[[Path, int, str], None] | None = None,
     include_rotated: bool = True,
 ) -> tuple[list[dict[str, Any]], int]:
     """Read all valid dict JSONL records from ``path`` (and rotated backups), returning ``(records, malformed_count)``."""
     records: list[dict[str, Any]] = []
     malformed = 0
 
-    def _handle_malformed(line_no: int, raw_line: str) -> None:
+    def _handle_malformed(fpath: Path, line_no: int, raw_line: str) -> None:
         nonlocal malformed
         malformed += 1
+        if on_malformed_file is not None:
+            on_malformed_file(fpath, line_no, raw_line)
         if on_malformed is not None:
             on_malformed(line_no, raw_line)
 
     for _line_no, rec in iter_audit_records(
         path,
-        on_malformed=_handle_malformed,
+        on_malformed_file=_handle_malformed,
         include_rotated=include_rotated,
     ):
         records.append(rec)

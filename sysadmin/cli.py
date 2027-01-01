@@ -95,6 +95,7 @@ def _load_app_config(args) -> AppConfig:
         "slack_bot_token": getattr(args, "slack_bot_token", None),
         "slack_channel": getattr(args, "slack_channel", None),
         "slack_signing_secret": getattr(args, "slack_signing_secret", None),
+        "slack_interactive": getattr(args, "slack_interactive", None),
         "chatops_snooze_seconds": getattr(args, "chatops_snooze_seconds", None),
         "chatops_ticket_ttl": getattr(args, "chatops_ticket_ttl", None),
     }
@@ -341,12 +342,11 @@ def cmd_action(args):
     if param_key == "service":
         target = normalize_unit_name(target)
     allowed_services = [normalize_unit_name(s) for s in cfg.allowed_services]
+    from .config.wiring import resolve_artifact_paths
+
+    paths = resolve_artifact_paths(cfg, audit_path=getattr(args, "audit_path", None))
     audit_mode = "dry_run" if args.dry_run else "enforce"
-    audit = (
-        AuditLogger(cfg.audit_path, mode=audit_mode)
-        if cfg.audit_path
-        else AuditLogger(mode=audit_mode)
-    )
+    audit = AuditLogger(paths.audit_path, mode=audit_mode)
     executor = SecureExecutor(
         audit,
         dry_run=args.dry_run,
@@ -428,14 +428,19 @@ def cmd_watchdog(args):
     cfg = _load_app_config(args)
     gateway = args.gateway if args.gateway is not None else cfg.gateway
     iface = args.interface if args.interface is not None else cfg.wifi_interface
-    interval = args.interval if args.interval is not None else int(cfg.poll_interval)
-    failures = args.failures if args.failures is not None else int(cfg.max_failures)
-    cooldown = args.cooldown if args.cooldown is not None else WATCHDOG_DEFAULT_COOLDOWN
-    post_reset_sleep = (
-        args.post_reset_sleep if args.post_reset_sleep is not None else int(cfg.post_reset_sleep)
+    interval = max(1, int(args.interval if args.interval is not None else cfg.poll_interval))
+    failures = max(1, int(args.failures if args.failures is not None else cfg.max_failures))
+    # Intentionally uses the faster watchdog default cooldown (60s) rather than daemon's 300s
+    # AppConfig.cooldown unless explicitly overridden via --cooldown.
+    cooldown = max(0, int(args.cooldown if args.cooldown is not None else WATCHDOG_DEFAULT_COOLDOWN))
+    post_reset_sleep = max(
+        0,
+        int(args.post_reset_sleep if args.post_reset_sleep is not None else cfg.post_reset_sleep),
     )
-    audit_path = getattr(args, "audit_path", None) or cfg.audit_path
-    audit = AuditLogger(audit_path, mode="enforce") if audit_path else None
+    from .config.wiring import resolve_artifact_paths
+
+    paths = resolve_artifact_paths(cfg, audit_path=getattr(args, "audit_path", None))
+    audit = AuditLogger(paths.audit_path, mode="enforce")
 
     stop_event = threading.Event()
     prev_handlers = _install_signal_handlers(stop_event.set)
@@ -479,6 +484,7 @@ def cmd_optimize(args):
         config=cfg,
         use_cache=not getattr(args, "no_cache", False),
         audit_path=args.audit_dataset,
+        max_audit_examples=getattr(args, "max_audit_examples", None),
         skip_eval=args.skip_eval,
         force_save=args.force_save,
         request_delay=args.request_delay,
@@ -640,6 +646,12 @@ def main():
     p.add_argument("--slack-bot-token", default=None, help="Slack Bot token for chat.postMessage interactive alerts")
     p.add_argument("--slack-channel", default=None, help="Slack channel ID/name (used with --slack-bot-token)")
     p.add_argument("--slack-signing-secret", default=None, help="Slack signing secret for interaction verification")
+    p.add_argument(
+        "--slack-interactive",
+        action="store_true",
+        default=None,
+        help="Opt-in: include Slack Block Kit Approve/Snooze/Resolve buttons (requires external interaction handler)",
+    )
     p.add_argument("--chatops-snooze-seconds", type=float, default=None, help="Snooze duration in seconds (default: 3600)")
     p.add_argument("--chatops-ticket-ttl", type=float, default=None, help="Approval ticket TTL in seconds (default: 3600)")
     p.add_argument("--no-chatops", action="store_true", help="Disable Telegram/Slack ChatOps integration")
@@ -848,6 +860,12 @@ def main():
     p.add_argument("--gepa-max-calls", type=int, default=None, help="Explicit GEPA max_metric_calls cap")
     p.add_argument("--num-threads", type=int, default=1)
     p.add_argument("--audit-dataset", default=None)
+    p.add_argument(
+        "--max-audit-examples",
+        type=int,
+        default=120,
+        help="Cap stratified audit examples added to optimize splits (0 = unlimited, default: 120)",
+    )
     p.add_argument("--output", default=None)
     p.add_argument("--report-md", default=None, help="Optional path to write a dated Markdown evaluation report")
     p.add_argument("--skip-eval", action="store_true")

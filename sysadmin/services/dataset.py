@@ -151,6 +151,22 @@ def split_multidomain_eval_cases(
     return train, val, test
 
 
+def extract_example_domain(ex: Any) -> str:
+    """Resolve the domain label for a DSPy Example from its top-level attribute or ``inputs()``."""
+    dom = getattr(ex, "domain", None)
+    if dom:
+        return str(dom)
+    inputs_fn = getattr(ex, "inputs", None)
+    if callable(inputs_fn):
+        try:
+            inp = inputs_fn()
+            if isinstance(inp, dict) and inp.get("domain"):
+                return str(inp["domain"])
+        except Exception:
+            pass
+    return "wifi"
+
+
 def stratify_three_way_examples(
     examples: Sequence[Any],
     *,
@@ -158,15 +174,17 @@ def stratify_three_way_examples(
 ) -> tuple[list[Any], list[Any], list[Any]]:
     """Stratify real-world DSPy Examples across ``(train, val, test)`` by domain without leakage.
 
-    For small per-domain buckets:
+    For per-domain bucket size ``n``:
       - ``1`` example -> ``train``
       - ``2`` examples -> ``1 train / 1 test``
       - ``3`` examples -> ``1 train / 1 val / 1 test``
-      - ``>= 4`` examples -> ``~50% train / 25% val / 25% test``
+      - ``>= 4`` examples -> ``n_train = n // 2``, ``n_val = (n - n_train) // 2``,
+        remainder (``n - n_train - n_val``) to ``test`` (~50% train / 25% val / 25% test,
+        with odd remainders favoring the held-out regression test split).
     """
     by_domain: dict[str, list[Any]] = {}
     for ex in examples:
-        dom = str(getattr(ex, "domain", None) or "wifi")
+        dom = extract_example_domain(ex)
         by_domain.setdefault(dom, []).append(ex)
 
     rng = random.Random(seed)

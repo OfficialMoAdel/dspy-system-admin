@@ -13,9 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 from ..config.constants import (
     ACTION_SPECS,
-    DEFAULT_LLM_TIMEOUT,
     DEFAULT_MODEL,
-    GEPA_MIN_LLM_TIMEOUT,
     KNOWN_WIFI_ISSUES,
     get_action_description,
 )
@@ -240,10 +238,7 @@ def export_teacher_traces(
     """[Experimental] Generate and save verified teacher traces in ChatML JSONL format."""
     log.warning(EXPERIMENTAL_WARNING)
     resolved_model = model or (config.llm_model if config is not None else DEFAULT_MODEL)
-    export_timeout = max(
-        config.llm_timeout if config is not None else DEFAULT_LLM_TIMEOUT,
-        GEPA_MIN_LLM_TIMEOUT,
-    )
+    export_timeout = config.llm_timeout if config is not None else None
     configure_lm(
         model=resolved_model,
         env_path=env_path,

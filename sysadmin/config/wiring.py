@@ -211,6 +211,7 @@ def build_daemon_orchestrator(
             slack_webhook_url=cfg.slack_webhook_url,
             slack_bot_token=cfg.slack_bot_token,
             slack_channel=cfg.slack_channel,
+            slack_include_actions=cfg.slack_interactive,
             slack_signing_secret=cfg.slack_signing_secret,
             snooze_seconds=cfg.chatops_snooze_seconds,
             ticket_ttl=cfg.chatops_ticket_ttl,

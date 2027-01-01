@@ -463,8 +463,39 @@ class TestP01BuildLMHardeningAndConfigForwarding:
         assert trace_lm.kwargs["api_base"] == "http://10.20.30.40:11434"
         assert trace_lm.kwargs["temperature"] == 0.25
         assert trace_lm.kwargs["max_tokens"] == 2048
-        assert trace_lm.kwargs["timeout"] == 120.0
+        assert trace_lm.kwargs["timeout"] == 45.0
         assert trace_lm.num_retries == 2
+
+        # Explicit CLI --llm-timeout 20 is respected as-is (not bumped to GEPA_MIN_LLM_TIMEOUT=120)
+        captured_lms.clear()
+        with (
+            patch("sysadmin.services.agent.dspy.configure", side_effect=fake_configure),
+            patch(
+                "sysadmin.services.teacher_export.collect_teacher_traces",
+                return_value=([], {
+                    "total_examples": 0,
+                    "passed_examples": 0,
+                    "rejected_examples": 0,
+                    "failed_calls": 0,
+                    "exported_records": 0,
+                }),
+            ),
+            patch.object(
+                sys,
+                "argv",
+                [
+                    "sysadmin",
+                    "export-traces",
+                    "--llm-timeout",
+                    "20",
+                    "--output",
+                    str(tmp_path / "traces2.jsonl"),
+                ],
+            ),
+        ):
+            cli.main()
+        assert len(captured_lms) == 1
+        assert captured_lms[0].kwargs["timeout"] == 20.0
 
     def test_simulated_llm_timeout_triggers_llm_health_guard_without_cache(self, tmp_path):
         from sysadmin.config.settings import AppConfig

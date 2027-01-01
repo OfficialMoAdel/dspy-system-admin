@@ -65,7 +65,8 @@ def parse_strict_positive_float(raw: Any, default: float, *, field_name: str) ->
     if raw is None or (isinstance(raw, str) and raw.strip() == ""):
         return default
     if isinstance(raw, bool):
-        raise TypeError(f"{field_name} must be a positive finite number, got {raw!r}")
+        # Pydantic v2 @field_validator wraps ValueError (not TypeError) into ValidationError
+        raise ValueError(f"{field_name} must be a positive finite number, got {raw!r}")  # noqa: TRY004
     try:
         val = float(raw)
     except (TypeError, ValueError) as exc:
@@ -79,7 +80,8 @@ def parse_strict_non_negative_int(raw: Any, default: int, *, field_name: str) ->
     if raw is None or (isinstance(raw, str) and raw.strip() == ""):
         return default
     if isinstance(raw, (bool, float)):
-        raise TypeError(f"{field_name} must be a non-negative integer, got {raw!r}")
+        # Pydantic v2 @field_validator wraps ValueError (not TypeError) into ValidationError
+        raise ValueError(f"{field_name} must be a non-negative integer, got {raw!r}")  # noqa: TRY004
     try:
         text = raw.strip() if isinstance(raw, str) else raw
         val = int(text)
@@ -152,6 +154,7 @@ class AppConfig(BaseModel):
     slack_bot_token: str = ""
     slack_channel: str = ""
     slack_signing_secret: str = ""
+    slack_interactive: bool = False
     chatops_snooze_seconds: float = DEFAULT_CHATOPS_SNOOZE_SEC
     chatops_ticket_ttl: float = DEFAULT_CHATOPS_TICKET_TTL
 
@@ -283,14 +286,16 @@ class AppConfig(BaseModel):
             llm_timeout=parse_strict_positive_float(
                 cli.get("llm_timeout") if cli.get("llm_timeout") is not None else get_env("SYSADMIN_LLM_TIMEOUT"),
                 DEFAULT_LLM_TIMEOUT,
-                field_name="SYSADMIN_LLM_TIMEOUT",
+                field_name="--llm-timeout" if cli.get("llm_timeout") is not None else "SYSADMIN_LLM_TIMEOUT",
             ),
             llm_max_retries=parse_strict_non_negative_int(
                 cli.get("llm_max_retries")
                 if cli.get("llm_max_retries") is not None
                 else get_env("SYSADMIN_LLM_MAX_RETRIES"),
                 DEFAULT_LLM_MAX_RETRIES,
-                field_name="SYSADMIN_LLM_MAX_RETRIES",
+                field_name=(
+                    "--llm-max-retries" if cli.get("llm_max_retries") is not None else "SYSADMIN_LLM_MAX_RETRIES"
+                ),
             ),
             llm_api_key=pick_str("api_key", "LLM_API_KEY", ""),
             openrouter_api_key=pick_str("openrouter_api_key", "OPENROUTER_API_KEY", ""),
@@ -343,6 +348,12 @@ class AppConfig(BaseModel):
             slack_bot_token=pick_str("slack_bot_token", "SYSADMIN_SLACK_BOT_TOKEN", ""),
             slack_channel=pick_str("slack_channel", "SYSADMIN_SLACK_CHANNEL", ""),
             slack_signing_secret=pick_str("slack_signing_secret", "SYSADMIN_SLACK_SIGNING_SECRET", ""),
+            slack_interactive=_parse_bool(
+                cli.get("slack_interactive")
+                if cli.get("slack_interactive") is not None
+                else get_env_raw("SYSADMIN_SLACK_INTERACTIVE"),
+                False,
+            ),
             chatops_snooze_seconds=pick_float(
                 "chatops_snooze_seconds",
                 "SYSADMIN_CHATOPS_SNOOZE_SECONDS",

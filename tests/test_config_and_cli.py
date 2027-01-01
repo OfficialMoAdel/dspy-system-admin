@@ -1043,3 +1043,140 @@ class TestP21P22P24CleanupEdgeCasesAndDocs:
         ]
         assert non_comment == [], f"Stale active sudoers rules remain: {non_comment}"
         assert "sysadmin generate-sudoers" in sudoers
+
+    def test_doctor_handles_wrapped_sudo_l_output_and_malformed_ollama_tags_json(self):
+        from sysadmin.services.doctor import _sudoers_output_has_nopasswd_rule
+
+        # 1. Realistic 80-column wrapped `sudo -l` output (comma wraps + mid-command wrap)
+        wrapped_sudo_l = (
+            "Matching Defaults entries for sysadmin-agent on web-01:\n"
+            "    env_reset, mail_badpass,\n"
+            "    secure_path=/usr/local/sbin\\:/usr/local/bin\\:/usr/sbin\\:/usr/bin\n"
+            "\n"
+            "User sysadmin-agent may run the following commands on web-01:\n"
+            "    (root) NOPASSWD: /usr/bin/systemctl restart nginx.service,\n"
+            "        /usr/bin/systemctl restart postgresql.service,\n"
+            "        /usr/bin/systemctl restart docker.service\n"
+            "    (root) NOPASSWD: /usr/bin/journalctl --vacuum-size=500M, /usr/bin/apt-get\n"
+            "        clean\n"
+            "    (root) NOPASSWD: /usr/sbin/ip link set wlan0 down,\n"
+            "        /usr/sbin/ip link set wlan0 up, /usr/bin/nmcli device disconnect wlan0,\n"
+            "        /usr/bin/nmcli device connect wlan0, /usr/sbin/modprobe -r iwlwifi,\n"
+            "        /usr/sbin/modprobe iwlwifi\n"
+            "    (root) NOPASSWD: /usr/bin/true,\n"
+            "        PASSWD: /usr/bin/systemctl restart forbidden.service\n"
+            "Unindented footer mentioning /usr/bin/systemctl restart footer.service\n"
+        )
+        cfg_all = AppConfig(
+            domains=["systemd", "disk", "wifi"],
+            allowed_services=["nginx.service", "postgresql.service", "docker.service"],
+            wifi_interface="wlan0",
+            wifi_driver="iwlwifi",
+            pkg_manager="apt",
+        )
+        res_wrapped = {
+            r.name: r
+            for r in run_doctor(
+                cfg_all,
+                service_user="sysadmin-agent",
+                current_user="sysadmin-agent",
+                run_cmd=lambda _c, _t: (0, wrapped_sudo_l, ""),
+                which_fn=lambda name: (
+                    f"/usr/sbin/{name}" if name in ("ip", "modprobe") else f"/usr/bin/{name}"
+                ),
+                http_get=lambda _u, _t: (200, json.dumps({"models": [{"name": "qwen3:1.7b"}]})),
+                get_groups_fn=lambda _u: {"systemd-journal"},
+                platform_name="Linux",
+                config_drift_probe=lambda _c: [],
+            )
+        }
+        assert res_wrapped["sudoers_rules"].status == "OK"
+
+        # PASSWD: on continuation line and unindented footer must NEVER match as NOPASSWD
+        assert _sudoers_output_has_nopasswd_rule(wrapped_sudo_l, "/usr/bin/systemctl restart forbidden.service") is False
+        assert _sudoers_output_has_nopasswd_rule(wrapped_sudo_l, "/usr/bin/systemctl restart footer.service") is False
+
+        # 2. Malformed / non-dict / null-models HTTP 200 `/api/tags` responses must NEVER crash
+        #    and must NOT misreport as "ollama pull <model>"
+        cfg_ollama = AppConfig(llm_model="ollama_chat/qwen3:1.7b", domains=["disk"])
+        for bad_body in (
+            "<html>Not Ollama</html>",
+            "[]",
+            '"ok"',
+            "123",
+            "{}",
+            json.dumps({"models": None}),
+            json.dumps({"models": "not-a-list"}),
+        ):
+            res_bad = {
+                r.name: r
+                for r in run_doctor(
+                    cfg_ollama,
+                    http_get=lambda _u, _t, b=bad_body: (200, b),
+                    platform_name="Windows",
+                )
+            }
+            llm_check = res_bad["llm_endpoint"]
+            assert llm_check.status == "WARN"
+            assert "ollama pull" not in llm_check.fix
+            assert "OLLAMA_HOST" in llm_check.fix
+
+    def test_medium_fixes_doctor_drift_invoker_warn_and_watchdog_default_audit_path(self, tmp_path):
+        # 1. F58: Running doctor as root for --user sysadmin-agent warns on config_drift_readability
+        #    when probe_fn returns [] (cannot prove unprivileged service_user can read watched paths)
+        cfg_svc = AppConfig(domains=["systemd"], allowed_services=["nginx.service"])
+        res_root = {
+            r.name: r
+            for r in run_doctor(
+                cfg_svc,
+                service_user="sysadmin-agent",
+                current_user="root",
+                run_cmd=lambda _c, _t: (0, "(root) NOPASSWD: /usr/bin/systemctl restart nginx.service\n", ""),
+                which_fn=lambda name: f"/usr/bin/{name}",
+                http_get=lambda _u, _t: (200, json.dumps({"models": [{"name": "qwen3:1.7b"}]})),
+                get_groups_fn=lambda _u: {"systemd-journal"},
+                platform_name="Linux",
+                config_drift_probe=lambda _c: [],
+            )
+        }
+        assert res_root["config_drift_readability"].status == "WARN"
+        assert "sudo -u sysadmin-agent" in res_root["config_drift_readability"].fix
+
+        res_same = {
+            r.name: r
+            for r in run_doctor(
+                cfg_svc,
+                service_user="sysadmin-agent",
+                current_user="sysadmin-agent",
+                run_cmd=lambda _c, _t: (0, "(root) NOPASSWD: /usr/bin/systemctl restart nginx.service\n", ""),
+                which_fn=lambda name: f"/usr/bin/{name}",
+                http_get=lambda _u, _t: (200, json.dumps({"models": [{"name": "qwen3:1.7b"}]})),
+                get_groups_fn=lambda _u: {"systemd-journal"},
+                platform_name="Linux",
+                config_drift_probe=lambda _c: [],
+            )
+        }
+        assert res_same["config_drift_readability"].status == "OK"
+
+        # 2. F59: `sysadmin watchdog` resolves default audit path via resolve_artifact_paths when omitted
+        from sysadmin.storage.audit import DEFAULT_PATH as DEFAULT_AUDIT_PATH
+
+        env_file = tmp_path / "empty.env"
+        env_file.write_text("SYSADMIN_WIFI_INTERFACE=wlan0\n", encoding="utf-8")
+        captured: dict = {}
+
+        def fake_wd_run(**kwargs):
+            captured.update(kwargs)
+
+        with (
+            patch("sysadmin.plugins.watchdog.run", side_effect=fake_wd_run),
+            patch.object(
+                sys,
+                "argv",
+                ["sysadmin", "watchdog", "--env-file", str(env_file), "--max-cycles", "1"],
+            ),
+        ):
+            cli.main()
+
+        assert captured["audit"] is not None
+        assert captured["audit"].path == Path(DEFAULT_AUDIT_PATH).expanduser()

@@ -22,8 +22,8 @@ def load_audit_records(
     path = Path(audit_path).expanduser()
     records, _ = read_audit_records(
         path,
-        on_malformed=lambda line_no, _raw: log.warning(
-            "Skipping malformed JSONL line %d in %s", line_no, path
+        on_malformed_file=lambda fpath, line_no, _raw: log.warning(
+            "Skipping malformed JSONL line %d in %s", line_no, fpath
         ),
         include_rotated=include_rotated,
     )

@@ -5,7 +5,7 @@ import logging
 import socket
 import time
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -59,8 +59,18 @@ def render_prometheus_metrics(
     state = state_data if isinstance(state_data, dict) else {}
     mode = str(state.get("mode") or report_summary.get("mode_filter") or "enforce")
     window_days = parse_non_negative_float(report_summary.get("window_days")) or 0.0
-    count_metric_type = "gauge" if window_days > 0.0 else "counter"
+    is_windowed = window_days > 0.0
+    count_metric_type = "gauge" if is_windowed else "counter"
     eff_cooldown = max(0.0, float(cooldown))
+
+    def _count_name(base: str) -> str:
+        """Keep all-time counters as ``sysadmin_<base>_total`` and windowed gauges as ``sysadmin_window_<base>``."""
+        return f"sysadmin_window_{base}" if is_windowed else f"sysadmin_{base}_total"
+
+    def _count_help(all_time_help: str) -> str:
+        if not is_windowed:
+            return all_time_help
+        return f"{all_time_help.rstrip('.')} (rolling lookback window)."
 
     lines: list[str] = []
 
@@ -68,7 +78,7 @@ def render_prometheus_metrics(
         name: str,
         help_text: str,
         metric_type: str,
-        samples: list[tuple[dict[str, Any] | None, float | int]],
+        samples: Sequence[tuple[dict[str, Any] | None, float | int]],
     ) -> None:
         if not samples:
             return
@@ -89,11 +99,18 @@ def render_prometheus_metrics(
         "gauge",
         [(None, round(now_ts, 3))],
     )
+    if is_windowed:
+        add_family(
+            "sysadmin_metrics_window_days",
+            "Configured lookback window in days for rolling sysadmin_window_* gauge metrics.",
+            "gauge",
+            [(None, window_days)],
+        )
 
     decisions = report_summary.get("decisions") or {}
     add_family(
-        "sysadmin_decisions_total",
-        "Total IncidentDiagnoser decisions recorded in audit.jsonl by outcome.",
+        _count_name("decisions"),
+        _count_help("Total IncidentDiagnoser decisions recorded in audit.jsonl by outcome."),
         count_metric_type,
         [
             ({"outcome": "issue_detected"}, int(decisions.get("issues_detected", 0))),
@@ -104,8 +121,8 @@ def render_prometheus_metrics(
     by_issue = decisions.get("by_issue_type") or {}
     if by_issue:
         add_family(
-            "sysadmin_issues_by_type_total",
-            "Total detected incidents grouped by diagnosed issue_type.",
+            _count_name("issues_by_type"),
+            _count_help("Total detected incidents grouped by diagnosed issue_type."),
             count_metric_type,
             [({"issue_type": k}, int(v)) for k, v in sorted(by_issue.items())],
         )
@@ -114,14 +131,14 @@ def render_prometheus_metrics(
     exe_counts = exe.get("counts") or {}
     if exe_counts:
         add_family(
-            "sysadmin_actions_executed_total",
-            "Total executed whitelisted remediation actions by action name.",
+            _count_name("actions_executed"),
+            _count_help("Total executed whitelisted remediation actions by action name."),
             count_metric_type,
             [({"action": k}, int(v)) for k, v in sorted(exe_counts.items())],
         )
     add_family(
-        "sysadmin_actions_outcome_total",
-        "Total executed remediation actions by execution outcome.",
+        _count_name("actions_outcome"),
+        _count_help("Total executed remediation actions by execution outcome."),
         count_metric_type,
         [
             ({"outcome": "succeeded"}, int(exe.get("succeeded", 0))),
@@ -132,16 +149,16 @@ def render_prometheus_metrics(
     shadow_counts = report_summary.get("shadow_would_execute") or {}
     if shadow_counts:
         add_family(
-            "sysadmin_shadow_actions_total",
-            "Total actions that would have been executed in --shadow mode.",
+            _count_name("shadow_actions"),
+            _count_help("Total actions that would have been executed in --shadow mode."),
             count_metric_type,
             [({"action": k}, int(v)) for k, v in sorted(shadow_counts.items())],
         )
 
     ver = report_summary.get("verifications") or {}
     add_family(
-        "sysadmin_verifications_total",
-        "Total closed-loop post-remediation verifications by recovery outcome.",
+        _count_name("verifications"),
+        _count_help("Total closed-loop post-remediation verifications by recovery outcome."),
         count_metric_type,
         [
             ({"outcome": "recovered"}, int(ver.get("recovered", 0))),
@@ -150,44 +167,44 @@ def render_prometheus_metrics(
     )
 
     add_family(
-        "sysadmin_escalations_total",
-        "Total escalation alerts emitted by the agent.",
+        _count_name("escalations"),
+        _count_help("Total escalation alerts emitted by the agent."),
         count_metric_type,
         [(None, int(report_summary.get("escalations", 0)))],
     )
     add_family(
-        "sysadmin_llm_unavailable_total",
-        "Total rate-limited LLM unavailability alerts recorded.",
+        _count_name("llm_unavailable"),
+        _count_help("Total rate-limited LLM unavailability alerts recorded."),
         count_metric_type,
         [(None, int(report_summary.get("llm_unavailable", 0)))],
     )
     add_family(
-        "sysadmin_forensic_snapshots_total",
-        "Total pre-action forensic snapshots captured.",
+        _count_name("forensic_snapshots"),
+        _count_help("Total pre-action forensic snapshots captured."),
         count_metric_type,
         [(None, int(report_summary.get("forensic_snapshots", 0)))],
     )
     add_family(
-        "sysadmin_config_drifts_total",
-        "Total Config-Drift Gate triggers blocking auto-restart after recent config changes.",
+        _count_name("config_drifts"),
+        _count_help("Total Config-Drift Gate triggers blocking auto-restart after recent config changes."),
         count_metric_type,
         [(None, int(report_summary.get("config_drifts", 0)))],
     )
     add_family(
-        "sysadmin_correlated_holds_total",
-        "Total cross-domain correlation holds deferring downstream restarts.",
+        _count_name("correlated_holds"),
+        _count_help("Total cross-domain correlation holds deferring downstream restarts."),
         count_metric_type,
         [(None, int(report_summary.get("correlated_holds", 0)))],
     )
     add_family(
-        "sysadmin_human_resolutions_total",
-        "Total verified human-in-the-loop resolutions recorded via ChatOps or CLI.",
+        _count_name("human_resolutions"),
+        _count_help("Total verified human-in-the-loop resolutions recorded via ChatOps or CLI."),
         count_metric_type,
         [(None, int(report_summary.get("human_resolutions", 0)))],
     )
     add_family(
-        "sysadmin_errors_total",
-        "Total runtime errors logged to audit.jsonl.",
+        _count_name("errors"),
+        _count_help("Total runtime errors logged to audit.jsonl."),
         count_metric_type,
         [(None, int(report_summary.get("errors", 0)))],
     )
@@ -237,7 +254,8 @@ def render_prometheus_metrics(
         )
 
     # Live operational state gauges from state.json
-    targets_map = state.get("targets") if isinstance(state.get("targets"), dict) else {}
+    raw_targets = state.get("targets")
+    targets_map: dict[str, Any] = raw_targets if isinstance(raw_targets, dict) else {}
     active_halts = 0
     active_cooldowns = 0
     target_halted_samples: list[tuple[dict[str, Any] | None, int]] = []
@@ -267,7 +285,7 @@ def render_prometheus_metrics(
     )
     add_family(
         "sysadmin_active_cooldowns",
-        "Number of non-halted targets currently in active escalation cooldown.",
+        "Number of non-halted targets currently in active escalation or action cooldown.",
         "gauge",
         [(None, active_cooldowns)],
     )
@@ -279,8 +297,10 @@ def render_prometheus_metrics(
             target_halted_samples,
         )
 
-    chatops_state = state.get("chatops") if isinstance(state.get("chatops"), dict) else {}
-    raw_tickets = chatops_state.get("tickets") if isinstance(chatops_state.get("tickets"), dict) else {}
+    raw_chatops = state.get("chatops")
+    chatops_state: dict[str, Any] = raw_chatops if isinstance(raw_chatops, dict) else {}
+    raw_tickets_val = chatops_state.get("tickets")
+    raw_tickets: dict[str, Any] = raw_tickets_val if isinstance(raw_tickets_val, dict) else {}
     if raw_tickets:
         ticket_counts: Counter[str] = Counter()
         for t in raw_tickets.values():

@@ -223,21 +223,51 @@ def _expected_sudoers_markers(
 
 
 def _sudoers_output_has_nopasswd_rule(out: str, marker: str) -> bool:
-    """Return True only when ``marker`` appears under an active ``NOPASSWD:`` tag on a sudoers rule line."""
+    """Return True only when ``marker`` appears under an active ``NOPASSWD:`` tag on a sudoers rule line.
+
+    ``sudo -l`` wraps long command lists at ~80 columns (``def_colwidth``) without repeating
+    ``NOPASSWD:`` on continuation lines, so wrapped logical rules are re-joined before evaluating
+    comma-separated ``NOPASSWD:`` / ``PASSWD:`` tag segments.
+    """
+    norm_marker = " ".join(marker.split())
+    rules: list[str] = []
+    rule_indent: int | None = None
     for raw_line in out.splitlines():
-        line = raw_line.strip()
-        if not line or "NOPASSWD:" not in line:
+        expanded = raw_line.expandtabs(8)
+        line = expanded.strip()
+        if not line:
+            rule_indent = None
+            continue
+        indent = len(expanded) - len(expanded.lstrip(" "))
+        if line.startswith("(") or line.startswith(("NOPASSWD:", "PASSWD:")):
+            rules.append(line)
+            rule_indent = indent
+            continue
+        if rule_indent is not None and rules:
+            is_indented_cont = indent > rule_indent or (
+                indent == rule_indent and rule_indent > 0 and not line.endswith(":")
+            )
+            is_unindented_cont = indent == rule_indent == 0 and (
+                rules[-1].endswith(",") or rules[-1].endswith(":")
+            )
+            if is_indented_cont or is_unindented_cont:
+                rules[-1] = f"{rules[-1]} {line}"
+                continue
+        rule_indent = None
+
+    for line in rules:
+        if "NOPASSWD:" not in line:
             continue
         nopasswd_active = False
         for segment in line.split(","):
-            seg = segment.strip()
+            seg = " ".join(segment.split())
             if "NOPASSWD:" in seg:
                 nopasswd_active = True
                 seg = seg.split("NOPASSWD:", 1)[1].strip()
             elif "PASSWD:" in seg:
                 nopasswd_active = False
                 continue
-            if nopasswd_active and marker in seg:
+            if nopasswd_active and norm_marker in seg:
                 return True
     return False
 
@@ -353,9 +383,21 @@ def _check_llm_endpoint(
         target_model = model.split("/", 1)[1]
         try:
             parsed = json.loads(body)
-            names = [str(m.get("name", "")) for m in parsed.get("models", []) if isinstance(m, dict)]
         except ValueError:
-            names = []
+            return CheckResult(
+                name="llm_endpoint",
+                status="WARN",
+                detail=f"Ollama endpoint at {url} returned HTTP 200 with invalid JSON.",
+                fix=f"Verify OLLAMA_HOST ({base}) points to a running Ollama server.",
+            )
+        if not isinstance(parsed, dict) or not isinstance(parsed.get("models"), list):
+            return CheckResult(
+                name="llm_endpoint",
+                status="WARN",
+                detail=f"Ollama endpoint at {url} returned HTTP 200 with unexpected payload (missing 'models' list).",
+                fix=f"Verify OLLAMA_HOST ({base}) points to a running Ollama server.",
+            )
+        names = [str(m.get("name", "")) for m in parsed["models"] if isinstance(m, dict)]
         if not any(n == target_model or n.startswith(f"{target_model}:") for n in names):
             return CheckResult(
                 name="llm_endpoint",
@@ -497,6 +539,7 @@ def _check_config_drift_readability(
     *,
     is_linux: bool,
     probe_fn: Callable[[AppConfig], list[str]],
+    current_user: str | None = None,
 ) -> CheckResult | None:
     if "systemd" not in cfg.domains or cfg.config_drift_window <= 0:
         return None
@@ -506,6 +549,7 @@ def _check_config_drift_readability(
             status="OK",
             detail="Non-Linux host; skipping config-drift path readability check.",
         )
+    invoker = (current_user or service_user).strip()
     unreadable = probe_fn(cfg)
     if unreadable:
         return CheckResult(
@@ -520,6 +564,16 @@ def _check_config_drift_readability(
                 "or narrow SYSADMIN_CONFIG_DRIFT_PATHS to readable config directories."
             ),
         )
+    if invoker != service_user:
+        return CheckResult(
+            name="config_drift_readability",
+            status="WARN",
+            detail=(
+                f"Watched config-drift paths were probed as '{invoker}', not as '{service_user}'; "
+                "re-run as the service user to verify unprivileged read access."
+            ),
+            fix=f"sudo -u {service_user} sysadmin doctor --user {service_user}",
+        )
     return CheckResult(
         name="config_drift_readability",
         status="OK",
@@ -531,7 +585,7 @@ def _check_telegram_auth(cfg: AppConfig) -> CheckResult | None:
     chat_id = (cfg.telegram_chat_id or "").strip()
     if not chat_id:
         return None
-    if chat_id.startswith("-") and not cfg.telegram_allowed_users:
+    if cfg.telegram_poll and chat_id.startswith("-") and not cfg.telegram_allowed_users:
         return CheckResult(
             name="telegram_auth",
             status="WARN",
@@ -625,7 +679,13 @@ def run_doctor(
     wifi_check = _check_wifi_tools(cfg, is_linux=is_linux, which_fn=which)
     if wifi_check is not None:
         results.append(wifi_check)
-    drift_check = _check_config_drift_readability(cfg, user, is_linux=is_linux, probe_fn=drift_probe)
+    drift_check = _check_config_drift_readability(
+        cfg,
+        user,
+        is_linux=is_linux,
+        probe_fn=drift_probe,
+        current_user=invoker,
+    )
     if drift_check is not None:
         results.append(drift_check)
     tg_check = _check_telegram_auth(cfg)

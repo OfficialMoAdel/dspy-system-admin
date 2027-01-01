@@ -83,6 +83,7 @@ class ChatOpsService:
         slack_webhook_url: str = "",
         slack_bot_token: str = "",
         slack_channel: str = "",
+        slack_include_actions: bool = False,
         slack_signing_secret: str = "",
         snooze_seconds: float = DEFAULT_CHATOPS_SNOOZE_SEC,
         ticket_ttl: float = DEFAULT_CHATOPS_TICKET_TTL,
@@ -112,6 +113,7 @@ class ChatOpsService:
             webhook_url=slack_webhook_url,
             bot_token=slack_bot_token,
             channel=slack_channel,
+            include_actions=slack_include_actions,
             signing_secret=slack_signing_secret,
             http_post=http_post,
         )
@@ -124,6 +126,7 @@ class ChatOpsService:
         self.slack_webhook_url = self.slack_client.webhook_url
         self.slack_bot_token = self.slack_client.bot_token
         self.slack_channel = self.slack_client.channel
+        self.slack_include_actions = self.slack_client.include_actions
         self.slack_signing_secret = self.slack_client.signing_secret
 
         self._tickets: dict[str, ChatOpsTicket] = {}
@@ -320,6 +323,8 @@ class ChatOpsService:
                 resolved_mode = "shadow"
             elif self.dry_run:
                 resolved_mode = "dry_run"
+            else:
+                resolved_mode = "enforce"
         ticket = ChatOpsTicket(
             token=token,
             incident_id=incident_id,
@@ -412,8 +417,7 @@ class ChatOpsService:
             )
             return True
         notified = False
-        if self.telegram_enabled:
-            self.telegram_client.send_reply(reason)
+        if self.telegram_enabled and self.telegram_client.send_reply(reason):
             notified = True
         if self.slack_enabled and self.slack_client.send_text(reason):
             notified = True
@@ -458,9 +462,10 @@ class ChatOpsService:
 
         executed, recovered = on_approve(ticket)
         resolution = "approved_and_executed" if executed else "approved_execution_failed"
+        approval_reason = op.reason or f"Approved '{ticket.proposed_action}' via {op.actor}"
         ticket.mark_approved(
             resolved_by=op.actor,
-            resolution_reason=op.reason or f"Approved '{ticket.proposed_action}' via {op.actor}",
+            resolution_reason=approval_reason,
             resolved_at=now,
             verified_action=ticket.proposed_action,
             recovered=bool(recovered),
@@ -470,7 +475,7 @@ class ChatOpsService:
                 domain=ticket.domain,
                 target=ticket.target,
                 resolution=resolution,
-                reason=ticket.resolution_reason,
+                reason=approval_reason,
                 actor=op.actor,
                 verified_action=ticket.proposed_action,
                 recovered=bool(recovered),
@@ -511,9 +516,10 @@ class ChatOpsService:
         audit: AuditLogger | None,
     ) -> ChatOpsOutcome:
         on_snooze(ticket, self.snooze_seconds)
+        snooze_reason = op.reason or f"Snoozed for {round(self.snooze_seconds / 60)}m via {op.actor}"
         ticket.mark_snoozed(
             resolved_by=op.actor,
-            resolution_reason=op.reason or f"Snoozed for {round(self.snooze_seconds / 60)}m via {op.actor}",
+            resolution_reason=snooze_reason,
             resolved_at=now,
         )
         if audit is not None:
@@ -521,7 +527,7 @@ class ChatOpsService:
                 domain=ticket.domain,
                 target=ticket.target,
                 resolution="snoozed",
-                reason=ticket.resolution_reason,
+                reason=snooze_reason,
                 actor=op.actor,
                 recovered=False,
                 ticket_token=ticket.token,

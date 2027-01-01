@@ -4,7 +4,6 @@ from __future__ import annotations
 import json
 import math
 import re
-import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -99,8 +98,8 @@ class ChatOpsTicket:
 
     def _bump_revision(self, ts: float | None = None) -> None:
         self.revision = max(0, int(self.revision)) + 1
-        eff_ts = float(ts) if ts is not None else time.time()
-        self.updated_at = max(float(self.updated_at), eff_ts)
+        if ts is not None:
+            self.updated_at = max(float(self.updated_at), float(ts))
 
     def set_token(self, token: str) -> None:
         """Assign ticket token when hydrating legacy dict entries without an inline token."""
