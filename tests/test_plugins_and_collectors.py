@@ -524,3 +524,79 @@ class TestDiskPluginImprovements:
         assert recorded_timeouts[1][1] == 60
         assert recorded_timeouts[2][1] == 90
         assert recorded_timeouts[3][1] == 30
+
+    def test_medium_fixes_nrestarts_parse_failure_partial_df_and_shared_du_extractor(self):
+        import ast
+        from pathlib import Path
+
+        from sysadmin.shared.disk_io import extract_unreadable_du_paths
+
+        # 1. F40: Unparseable NRestarts returns ok=False, marks unit failed, and preserves baseline counter
+        svc = SystemdPlugin(allowed_services=["nginx.service"], max_failures=1, simulate=False)
+        svc._last_n_restarts["nginx.service"] = 4
+
+        def fake_systemd_cmd(cmd, timeout=5):
+            if "list-units" in cmd and "--state=failed" in cmd:
+                return 0, ""
+            if "list-units" in cmd and "--state=activating" in cmd:
+                return 0, "nginx.service loaded activating auto-restart Nginx\n"
+            if "NRestarts" in cmd:
+                return 0, "not-a-number\n"
+            return 0, ""
+
+        with patch.object(svc, "_run_cmd", side_effect=fake_systemd_cmd):
+            res_svc = svc.check_health_detailed()
+        assert res_svc.poll_ok is True
+        assert "nginx.service" in res_svc.failed_targets
+        assert svc._last_n_restarts["nginx.service"] == 4
+
+        # 2. F52: Partial df failure (`df -P` fails, `df -i` healthy) marks mount failed and preserves failure count
+        disk = DiskPlugin(mounts=["/"], space_threshold=85.0, inode_threshold=85.0, max_failures=2, simulate=False)
+        disk._failure_counts["/"] = 1
+        with patch.object(
+            disk,
+            "collect_mount_metrics",
+            return_value={
+                "mount": "/",
+                "space_pct": None,
+                "inode_pct": 20.0,
+                "space_threshold": 85.0,
+                "inode_threshold": 85.0,
+                "error": "df_space_failed(rc=1)",
+            },
+        ):
+            res_partial = disk.check_health_detailed()
+        assert res_partial.poll_ok is False
+        assert res_partial.failed_targets == {"/"}
+        assert res_partial.anomalous_targets == set()
+        assert disk._failure_counts["/"] == 1
+
+        # Partial df failure (`df -P` fails) WITH genuine inode exhaustion (>= 85%) STILL triggers anomaly!
+        with patch.object(
+            disk,
+            "collect_mount_metrics",
+            return_value={
+                "mount": "/",
+                "space_pct": None,
+                "inode_pct": 95.0,
+                "space_threshold": 85.0,
+                "inode_threshold": 85.0,
+                "error": "df_space_failed(rc=1)",
+            },
+        ):
+            res_inode = disk.check_health_detailed()
+        assert res_inode.poll_ok is True
+        assert res_inode.anomalous_targets == {"/"}
+        assert len(res_inode.triggered_candidates) == 1
+
+        # 3. F46: forensics.py uses shared sysadmin.shared.disk_io without importing from plugins
+        forensics_src = (
+            Path(__file__).resolve().parent.parent / "sysadmin" / "storage" / "forensics.py"
+        ).read_text(encoding="utf-8")
+        tree = ast.parse(forensics_src)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module:
+                assert "plugins" not in node.module
+        assert extract_unreadable_du_paths("du: cannot read directory '/var/lib/pg': Permission denied") == [
+            "/var/lib/pg"
+        ]

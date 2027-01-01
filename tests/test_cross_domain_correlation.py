@@ -750,3 +750,58 @@ class TestP02RealPluginCorrelationAndCollectorErrors:
             assert res2.triggered_candidates == []
             assert res2.failed_targets == {"wlP9s9"}
             assert plugin.monitor._consecutive_failures == 0
+
+    def test_wifi_down_interface_triggers_anomaly_when_iw_exits_nonzero_and_normalizes_iface(self):
+        plugin = WiFiPlugin(iface="  wlP9s9  ", max_failures=1, simulate=False)
+        assert plugin.iface == "wlP9s9"
+
+        # 1. Interface is down and `iw dev wlP9s9 link` exits non-zero ("Network is down (-100)")
+        #    -> poll_ok MUST remain True so interface_down anomaly is detected and triggered!
+        with (
+            patch("sysadmin.plugins.monitor.Path.read_text", return_value="down\n"),
+            patch(
+                "sysadmin.plugins.monitor.subprocess.run",
+                return_value=subprocess.CompletedProcess(
+                    ["iw"],
+                    156,
+                    stdout="",
+                    stderr="command failed: Network is down (-100)\n",
+                ),
+            ),
+        ):
+            res_down = plugin.check_health_detailed()
+            assert res_down.poll_ok is True
+            assert res_down.failed_targets == set()
+            assert res_down.anomalous_targets == {"wlP9s9"}
+            assert len(res_down.triggered_candidates) == 1
+            cand = res_down.triggered_candidates[0]
+            assert cand.target == "wlP9s9"
+            assert cand.metrics["state"] == "down"
+
+        # 2. Interface is dormant and `iw` times out -> still detects non-up state anomaly
+        plugin.reset_target("wlP9s9")
+        with (
+            patch("sysadmin.plugins.monitor.Path.read_text", return_value="dormant\n"),
+            patch(
+                "sysadmin.plugins.monitor.subprocess.run",
+                side_effect=subprocess.TimeoutExpired(["iw"], 5),
+            ),
+        ):
+            res_dormant = plugin.check_health_detailed()
+            assert res_dormant.poll_ok is True
+            assert res_dormant.anomalous_targets == {"wlP9s9"}
+            assert len(res_dormant.triggered_candidates) == 1
+
+        # 3. Interface is up and `iw` exits non-zero -> collector error (poll_ok=False), normalized failed_targets
+        plugin.reset_target("wlP9s9")
+        with (
+            patch("sysadmin.plugins.monitor.Path.read_text", return_value="up\n"),
+            patch(
+                "sysadmin.plugins.monitor.subprocess.run",
+                return_value=subprocess.CompletedProcess(["iw"], 1, stdout="", stderr="iw error"),
+            ),
+        ):
+            res_up_err = plugin.check_health_detailed()
+            assert res_up_err.poll_ok is False
+            assert res_up_err.triggered_candidates == []
+            assert res_up_err.failed_targets == {"wlP9s9"}

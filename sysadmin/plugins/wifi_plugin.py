@@ -36,13 +36,13 @@ class WiFiPlugin(DomainPlugin):
         max_failures: int = DEFAULT_MAX_FAILURES,
         simulate: bool = False,
     ):
-        self.iface = iface
         self.simulate = simulate
         if simulate:
             self.monitor: NetworkMonitor = SimulatedNetworkMonitor(
                 iface=iface, interval=0.0, max_failures=max_failures
             )
-            self.log_collector: LogCollector = SimulatedLogCollector(iface=iface)
+            self.iface = self.monitor.iface
+            self.log_collector: LogCollector = SimulatedLogCollector(iface=self.iface)
             self.verifier: NetworkVerifier = SimulatedNetworkVerifier(
                 monitor=self.monitor, gateway=gateway
             )
@@ -50,7 +50,8 @@ class WiFiPlugin(DomainPlugin):
             self.monitor = NetworkMonitor(
                 iface=iface, interval=0.0, max_failures=max_failures
             )
-            self.log_collector = LogCollector(iface=iface)
+            self.iface = self.monitor.iface
+            self.log_collector = LogCollector(iface=self.iface)
             self.verifier = NetworkVerifier(monitor=self.monitor, gateway=gateway)
 
     def check_health_detailed(self) -> HealthCheckResult:
@@ -60,7 +61,7 @@ class WiFiPlugin(DomainPlugin):
                 triggered_candidates=[],
                 anomalous_targets=set(),
                 poll_ok=False,
-                failed_targets={self.iface},
+                failed_targets={self.monitor.iface},
             )
         anomalous, triggered = self.monitor.check_sample_detailed(m)
         anomalous_targets = {m.interface} if anomalous else set()

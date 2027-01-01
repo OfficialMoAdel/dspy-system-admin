@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import logging
-import re
 import subprocess
 from collections.abc import Iterable
 from typing import ClassVar
@@ -16,6 +15,8 @@ from ..config.constants import (
     KNOWN_DISK_ISSUES,
     REMEDIATION_TIERS_BY_DOMAIN,
 )
+from ..shared.disk_io import MAX_TOP_DU_LINES as MAX_TOP_DU_LINES
+from ..shared.disk_io import extract_unreadable_du_paths
 from ..shared.distro import detect_package_manager
 from ..shared.log_collector import sanitize_untrusted_logs
 from .base import DomainPlugin, HealthCandidate, HealthCheckResult, IncidentEvent, PluginVerification
@@ -24,7 +25,9 @@ log = logging.getLogger(__name__)
 
 SAFE_CLEANUP_MOUNTS: frozenset[str] = frozenset({"/", "/var", "/var/log"})
 TOP_INSPECTION_DIRS: tuple[str, ...] = ("/var/lib", "/var/log", "/tmp")
-MAX_TOP_DU_LINES = 12
+DEFAULT_DU_TIMEOUT = 10
+
+_extract_unreadable_du_paths = extract_unreadable_du_paths  # Backward-compatible alias
 
 
 def parse_df_percent(df_output: str) -> float | None:
@@ -35,43 +38,9 @@ def parse_df_percent(df_output: str) -> float | None:
     for token in reversed(lines[-1].split()):
         if token.endswith("%"):
             raw = token[:-1]
-            if raw.isdigit():
+            if raw.isascii() and raw.isdigit():
                 return float(raw)
     return None
-
-
-_DU_DENIED_QUOTED_RE = re.compile(r"['\"`]([^'\"`]+)['\"`]")
-_DU_DENIED_COLON_RE = re.compile(r"^du:\s*(?:cannot\s+(?:read\s+directory|access)\s+)?([^:]+?):\s*permission denied", re.IGNORECASE)
-DEFAULT_DU_TIMEOUT = 10
-
-
-def _extract_unreadable_du_paths(*outputs: str, limit: int = MAX_TOP_DU_LINES) -> list[str]:
-    """Extract deduplicated directory paths from GNU/BSD ``du`` Permission denied lines."""
-    found: list[str] = []
-    seen: set[str] = set()
-    for text in outputs:
-        if not text:
-            continue
-        for raw_line in text.splitlines():
-            line = raw_line.strip()
-            if not line or "permission denied" not in line.lower():
-                continue
-            path_cand: str | None = None
-            m_q = _DU_DENIED_QUOTED_RE.search(line)
-            if m_q:
-                path_cand = m_q.group(1).strip()
-            else:
-                m_c = _DU_DENIED_COLON_RE.search(line)
-                if m_c:
-                    cand = m_c.group(1).strip()
-                    if cand.startswith("/"):
-                        path_cand = cand
-            if path_cand and path_cand not in seen:
-                seen.add(path_cand)
-                found.append(path_cand)
-                if len(found) >= limit:
-                    return found
-    return found
 
 
 def _parse_du_mb_lines(du_output: str, limit: int = MAX_TOP_DU_LINES) -> list[str]:
@@ -85,7 +54,7 @@ def _parse_du_mb_lines(du_output: str, limit: int = MAX_TOP_DU_LINES) -> list[st
         if len(parts) != 2:
             continue
         size_token, path = parts
-        if size_token.isdigit():
+        if size_token.isascii() and size_token.isdigit():
             parsed.append((int(size_token), f"{size_token}M\t{path}"))
     parsed.sort(key=lambda item: item[0], reverse=True)
     return [entry for _, entry in parsed[:limit]]
@@ -116,11 +85,14 @@ class DiskPlugin(DomainPlugin):
         pkg_manager: str | None = None,
         du_timeout: int = DEFAULT_DU_TIMEOUT,
     ):
-        self.mounts = [
-            m.strip()
-            for m in (mounts if mounts is not None else DEFAULT_DISK_MOUNTS)
-            if m and m.strip()
-        ] or ["/"]
+        dedup_mounts: list[str] = []
+        seen_mounts: set[str] = set()
+        for m in mounts if mounts is not None else DEFAULT_DISK_MOUNTS:
+            cleaned = m.strip() if m else ""
+            if cleaned and cleaned not in seen_mounts:
+                seen_mounts.add(cleaned)
+                dedup_mounts.append(cleaned)
+        self.mounts = dedup_mounts or ["/"]
         self.space_threshold = float(space_threshold)
         self.inode_threshold = float(inode_threshold)
         self.max_failures = max(1, int(max_failures))
@@ -224,14 +196,17 @@ class DiskPlugin(DomainPlugin):
             timeout=self.du_timeout,
         )
         top_lines = _parse_du_mb_lines(out_top)
-        if top_lines:
-            sections.append("[top-dirs]\n" + "\n".join(top_lines))
-
-        unreadable_paths = _extract_unreadable_du_paths(err_top, out_top, err_d, out_d)
+        unreadable_paths = extract_unreadable_du_paths(err_top, out_top, err_d, out_d)
         if unreadable_paths:
-            sections.append(
+            unreadable_block = (
                 "[unreadable-dirs (likely root/service data)]\n" + "\n".join(unreadable_paths)
             )
+            # Place unreadable-dirs before [top-dirs] and bound its size so tail truncation
+            # in sanitize_untrusted_logs() always preserves primary disk diagnostics.
+            sections.append(unreadable_block[: max(80, self.max_log_chars // 2)])
+
+        if top_lines:
+            sections.append("[top-dirs]\n" + "\n".join(top_lines))
 
         if not sections:
             return f"High disk utilization detected on mount {mount}; no detailed breakdown available."
@@ -269,10 +244,6 @@ class DiskPlugin(DomainPlugin):
             items = [(m, self.collect_mount_metrics(m), None) for m in self.mounts]
 
         for mount, metrics, sim_logs in items:
-            if metrics.get("error") and metrics.get("space_pct") is None and metrics.get("inode_pct") is None:
-                log.warning("Disk collector error on %s: %s", mount, metrics["error"])
-                failed_targets.add(mount)
-                continue
             if self.is_anomalous(metrics):
                 anomalous_targets.add(mount)
                 count = self._failure_counts.get(mount, 0) + 1
@@ -301,11 +272,16 @@ class DiskPlugin(DomainPlugin):
                             precollected_logs=sim_logs,
                         )
                     )
+            elif metrics.get("error"):
+                log.warning("Disk collector error on %s: %s", mount, metrics["error"])
+                failed_targets.add(mount)
+                continue
             else:
                 if self._failure_counts.pop(mount, 0) > 0:
                     log.info("Disk mount %s returned below threshold", mount)
 
-        poll_ok = not (items and len(failed_targets) == len(items))
+        polled_targets = {m for m, _metrics, _logs in items}
+        poll_ok = not (polled_targets and polled_targets <= failed_targets)
         return HealthCheckResult(
             triggered_candidates=candidates,
             anomalous_targets=anomalous_targets,

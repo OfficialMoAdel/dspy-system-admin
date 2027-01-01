@@ -236,11 +236,19 @@ class TargetStateCoordinator:
         entry = (data.get("targets") or {}).get(make_target_key(domain, target))
         self._apply_external_ack_entry(domain, target, tracker, entry)
 
-    def sync_all_external_acks(self, domain: str | None = None) -> set[str]:
+    def sync_all_external_acks(
+        self,
+        domain: str | None = None,
+        *,
+        state_data: dict[str, Any] | None = None,
+    ) -> set[str]:
         """Sync external acks for trackers in ``domain`` (or all domains when ``None``) and return still-halted targets."""
         halted_targets: set[str] = set()
         all_keys = set(self._trackers.keys()) | set(self._last_action_ts.keys())
-        data = self._state_store.load() if (self._state_store is not None and all_keys) else None
+        if state_data is not None:
+            data: dict[str, Any] | None = state_data
+        else:
+            data = self._state_store.load() if (self._state_store is not None and all_keys) else None
         for dom, tgt in sorted(all_keys):
             if domain is not None and dom != domain:
                 continue

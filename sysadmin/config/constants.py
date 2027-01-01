@@ -128,6 +128,7 @@ ACTION_SPECS: dict[str, ActionSpec] = {
             CommandTemplate("nmcli", "/usr/bin/nmcli", "device connect {iface}"),
         ),
         allowed_targets=(DEFAULT_INTERFACE,),
+        timeout_sec=90,
     ),
     "driver_reload": ActionSpec(
         name="driver_reload",
@@ -142,6 +143,7 @@ ACTION_SPECS: dict[str, ActionSpec] = {
             CommandTemplate("modprobe", "/usr/sbin/modprobe", "{driver}"),
         ),
         allowed_targets=(DEFAULT_INTERFACE,),
+        timeout_sec=60,
     ),
     "wifi_down": ActionSpec(
         name="wifi_down",

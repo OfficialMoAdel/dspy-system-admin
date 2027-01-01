@@ -222,6 +222,9 @@ class MultiDomainOrchestrator:
             runtime_config=cfg,
             stop_event=self._stop_event,
             clock=self._now,
+            watchdog_ping=self._ping_watchdog,
+            watchdog_enabled=self._sd_notify_enabled,
+            sleep_fn=self._sleep_with_watchdog,
         )
 
         if self.config_drift_gate is not None and "systemd" in self.plugins:
@@ -922,6 +925,10 @@ class MultiDomainOrchestrator:
         failed_by_domain: dict[str, set[str]] = {}
 
         # Step 1: Cheap check_health_detailed() across ALL plugins first so cross-domain correlation sees every domain
+        # Sync external acks once before checking halted recovery across plugins (avoids N redundant state.json loads)
+        if not self._stop_event.is_set() and self.chatops is not None:
+            self._state_coordinator.sync_all_external_acks()
+
         for plugin in self.plugins.values():
             if self._stop_event.is_set():
                 break
@@ -940,9 +947,6 @@ class MultiDomainOrchestrator:
                 polled_ok_domains.add(plugin.name)
             anomalous_by_domain[plugin.name] = unhealthy_targets
             failed_by_domain[plugin.name] = failed_targets
-
-            # Sync external acks BEFORE checking halted recovery so CLI acks are never clobbered or double-cleared
-            self._state_coordinator.sync_all_external_acks(plugin.name)
 
             self._state_coordinator.check_halted_recovered(
                 plugin,
@@ -1008,7 +1012,7 @@ class MultiDomainOrchestrator:
         ready_b, held_b, buffering_b = self.correlator.evaluate_downstream(
             phase_b_raw,
             self._now(),
-            polled_healthy_domains=polled_ok_domains,
+            polled_ok_domains=polled_ok_domains,
             anomalous_by_domain=anomalous_by_domain,
             failed_targets_by_domain=failed_by_domain,
         )

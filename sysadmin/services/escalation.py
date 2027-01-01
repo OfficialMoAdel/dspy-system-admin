@@ -137,7 +137,7 @@ class RemediationTracker:
 
     @ack_seq.setter
     def ack_seq(self, value: int) -> None:
-        self._ack_seq = max(0, int(value))
+        self._ack_seq = parse_non_negative_int(value, self._ack_seq)
 
     def is_escalated(self, now: float | None = None) -> bool:
         ts = time.time() if now is None else now

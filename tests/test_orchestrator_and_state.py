@@ -2355,4 +2355,132 @@ class TestP23SystemdNotifyAndHeartbeatSafeExecutor:
             assert "WatchdogSec=180" in content, f"Missing WatchdogSec=180 in {rel}"
             assert "Type=simple" not in content, f"Stale Type=simple in {rel}"
 
+    def test_chatops_approval_emits_watchdog_heartbeats_during_exec_sleep_and_verify(self, tmp_path):
+        from sysadmin.clients.chatops import OperatorAction
+        from sysadmin.services.chatops_service import ChatOpsManager
+
+        audit = AuditLogger(str(tmp_path / "audit.jsonl"), mode="enforce")
+        exe = SecureExecutor(audit, dry_run=True, allowed_services=["nginx.service"], automated=True)
+        chatops = ChatOpsManager(telegram_bot_token="tok", telegram_chat_id="55501")
+        ticket = chatops.create_ticket(
+            incident_id="inc-wd-1",
+            domain="systemd",
+            target="nginx.service",
+            diagnosis={"issue_detected": True, "issue_type": "service_crash", "severity": "critical"},
+            proposed_action="service_restart",
+            reason="crashed",
+        )
+
+        # 1. With sd_notify enabled: forwards heartbeat_cb, emits WATCHDOG=1 around execute, chunked sleep, and verify
+        seen_heartbeats: list[object] = []
+        orig_execute_detailed = exe.execute_detailed
+
+        def spy_execute_detailed(*args, **kwargs):
+            seen_heartbeats.append(kwargs.get("heartbeat_cb"))
+            cb = kwargs.get("heartbeat_cb")
+            if callable(cb):
+                cb()
+            return orig_execute_detailed(*args, **kwargs)
+
+        events: list[str] = []
+        plugin = _StubServicePlugin(verify_recovered=True, logs="segfault")
+        orch = MultiDomainOrchestrator(
+            plugins=[plugin],
+            executor=exe,
+            audit=audit,
+            diagnoser=MagicMock(),
+            chatops=chatops,
+            interval=0.0,
+            cooldown=0.0,
+            post_reset_sleep=0.14,
+            dry_run=False,
+            sd_notify_fn=lambda s: (events.append(s), True)[1],
+            watchdog_slice_sec=0.05,
+        )
+
+        with patch.object(exe, "execute_detailed", side_effect=spy_execute_detailed):
+            outcome = orch.process_chatops_action(
+                OperatorAction(verb="approve", token=ticket.token, actor="telegram:42")
+            )
+
+        assert outcome.ok is True
+        assert outcome.executed is True
+        assert outcome.recovered is True
+        assert len(seen_heartbeats) == 1 and callable(seen_heartbeats[0])
+        # Pre-exec + heartbeat_cb + post-exec + >=2 chunked sleep slices + post-verify
+        assert events.count("WATCHDOG=1") >= 6
+
+        # 2. Without sd_notify enabled: does NOT pass heartbeat_cb (preserves subprocess.run path for existing mocks)
+        ticket2 = chatops.create_ticket(
+            incident_id="inc-wd-2",
+            domain="systemd",
+            target="nginx.service",
+            diagnosis={"issue_detected": True, "issue_type": "service_crash", "severity": "critical"},
+            proposed_action="service_restart",
+            reason="crashed again",
+        )
+        seen_no_sd: list[object] = []
+
+        def spy_no_sd(*args, **kwargs):
+            seen_no_sd.append(kwargs.get("heartbeat_cb"))
+            return orig_execute_detailed(*args, **kwargs)
+
+        orch_no_sd = MultiDomainOrchestrator(
+            plugins=[plugin],
+            executor=exe,
+            audit=audit,
+            diagnoser=MagicMock(),
+            chatops=chatops,
+            interval=0.0,
+            cooldown=0.0,
+            post_reset_sleep=0.0,
+            dry_run=False,
+        )
+        with (
+            patch.dict("os.environ", {"NOTIFY_SOCKET": ""}),
+            patch.object(exe, "execute_detailed", side_effect=spy_no_sd),
+        ):
+            outcome2 = orch_no_sd.process_chatops_action(
+                OperatorAction(verb="approve", token=ticket2.token, actor="telegram:42")
+            )
+
+        assert outcome2.ok is True
+        assert seen_no_sd == [None]
+
+    def test_executor_forwards_heartbeat_cb_and_terminates_posix_process_group(self, tmp_path):
+        from sysadmin.clients.executor import _terminate_popen
+
+        # 1. F41: execute_for_target() and execute() forward heartbeat_cb to execute_detailed()
+        audit = AuditLogger(str(tmp_path / "audit.jsonl"), mode="enforce")
+        exe = SecureExecutor(audit, dry_run=True, allowed_services=["nginx.service"], allowed_interfaces=["wlP9s9"])
+        hb = lambda: None  # noqa: E731
+        seen: list[object] = []
+        orig = exe.execute_detailed
+
+        def spy(*args, **kwargs):
+            seen.append(kwargs.get("heartbeat_cb"))
+            return orig(*args, **kwargs)
+
+        with patch.object(exe, "execute_detailed", side_effect=spy):
+            assert exe.execute_for_target("service_restart", "nginx.service", "manual", heartbeat_cb=hb) is True
+            assert exe.execute("wifi_up", "wlP9s9", "manual", heartbeat_cb=hb) is True
+        assert seen == [hb, hb]
+
+        # 2. F42: _terminate_popen kills process group on POSIX and falls back to proc.kill() cleanly
+        fake_proc = MagicMock()
+        fake_proc.pid = 4242
+        fake_proc.poll.side_effect = [None, None, None]
+        fake_proc.communicate.return_value = ("", "")
+        with (
+            patch("sysadmin.clients.executor.os.name", "posix"),
+            patch("sysadmin.clients.executor.signal.SIGKILL", 9, create=True),
+            patch("sysadmin.clients.executor.os.getpgid", return_value=4242, create=True) as mock_getpgid,
+            patch("sysadmin.clients.executor.os.killpg", side_effect=PermissionError("setuid sudo"), create=True) as mock_killpg,
+        ):
+            _terminate_popen(fake_proc)
+        mock_getpgid.assert_called_once_with(4242)
+        mock_killpg.assert_called_once()
+        fake_proc.kill.assert_called_once()
+        fake_proc.communicate.assert_called_once_with(timeout=5)
+
 

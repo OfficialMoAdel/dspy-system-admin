@@ -198,7 +198,8 @@ class SystemdPlugin(DomainPlugin):
         try:
             return True, int(raw)
         except ValueError:
-            return True, 0
+            log.warning("Unparseable NRestarts value for %s: %r", unit, out.strip())
+            return False, 0
 
     def get_unit_n_restarts(self, unit: str) -> int:
         """Read only NRestarts for a candidate auto-restart unit."""

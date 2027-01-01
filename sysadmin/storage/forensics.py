@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from ..shared.atomic_io import safe_filename, sanitize_utf8, write_text_atomic
+from ..shared.disk_io import extract_unreadable_du_paths
 
 log = logging.getLogger(__name__)
 
@@ -96,32 +97,39 @@ class ForensicCollector:
             out = (proc.stdout or "").strip()
             err = (proc.stderr or "").strip()
             if not out and err:
+                if cmd and cmd[0] == "du":
+                    du_summary = self._summarize_probe_stderr(cmd, err, max_chars=self.max_section_chars)
+                    if du_summary:
+                        return du_summary[: self.max_section_chars]
                 return err[: self.max_section_chars]
             if out and err:
-                err_summary = self._summarize_probe_stderr(cmd, err)
+                err_budget = min(300, max(64, self.max_section_chars // 2))
+                err_summary = self._summarize_probe_stderr(cmd, err, max_chars=err_budget)
                 if err_summary:
-                    header = f"\n{err_summary}"
+                    header = f"\n{err_summary}"[: max(1, self.max_section_chars // 2)]
                     if len(out) + len(header) <= self.max_section_chars:
                         return out + header
                     out_budget = max(0, self.max_section_chars - len(header))
                     if out_budget > 0:
                         return (out[:out_budget] + header)[: self.max_section_chars]
+                    return header.lstrip("\n")[: self.max_section_chars]
             return out[: self.max_section_chars]
         except Exception as e:
             return f"<probe unavailable: {e}>"[: self.max_section_chars]
 
     @staticmethod
-    def _summarize_probe_stderr(cmd: list[str], err: str) -> str:
+    def _summarize_probe_stderr(cmd: list[str], err: str, *, max_chars: int = 300) -> str:
+        budget = max(32, int(max_chars))
         if cmd and cmd[0] == "du":
-            from ..plugins.disk_plugin import _extract_unreadable_du_paths
-
-            unreadable = _extract_unreadable_du_paths(err)
+            unreadable = extract_unreadable_du_paths(err)
             if unreadable:
-                return "[unreadable-dirs (likely root/service data)]\n" + "\n".join(unreadable)
+                summary = "[unreadable-dirs (likely root/service data)]\n" + "\n".join(unreadable)
+                return summary[:budget]
         err_lines = [ln.strip() for ln in err.splitlines() if ln.strip()][:5]
         if not err_lines:
             return ""
-        return "[stderr]\n" + "\n".join(err_lines)[:300]
+        summary = "[stderr]\n" + "\n".join(err_lines)
+        return summary[:budget]
 
     def _collect_probes(self, domain: str, target: str) -> dict[str, str]:
         if self.simulate:

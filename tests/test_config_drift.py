@@ -867,3 +867,215 @@ class TestP03ConfigDriftHardening:
         )
         assert str(custom_dir) in gate._initialized_roots
         assert str(wild_dir) in gate._initialized_roots
+
+    def test_symlinked_directory_root_walks_children_and_detects_edits_and_retarget_mocked(self, tmp_path):
+        root_dir = tmp_path / "nginx_link"
+        root_dir.mkdir()
+        conf = root_dir / "nginx.conf"
+        conf.write_text("worker_processes 1;", encoding="utf-8")
+
+        clock = [1_700_000_000.0]
+        old_ts = clock[0] - 7200.0
+        _set_mtime(conf, old_ts)
+        old_ns = int(old_ts * 1e9)
+        link_lstat = SimpleNamespace(st_mode=stat.S_IFLNK | 0o777, st_mtime_ns=old_ns, st_size=18, st_ino=501)
+        real_lstat = os.lstat
+
+        def fake_lstat(p):
+            if str(p) == str(root_dir):
+                return link_lstat
+            return real_lstat(p)
+
+        link_target = ["/opt/releases/v1/nginx"]
+        with (
+            patch("sysadmin.services.config_drift.os.lstat", side_effect=fake_lstat),
+            patch("sysadmin.services.config_drift.os.readlink", side_effect=lambda _p: link_target[0]),
+        ):
+            gate = ConfigDriftGate(
+                {"nginx.service": [str(root_dir)]},
+                window_sec=900.0,
+                include_defaults=False,
+                clock=lambda: clock[0],
+            )
+            gate.prime(["nginx.service"])
+            assert str(conf) in gate._root_files[str(root_dir)]
+            assert str(root_dir) in gate._root_files[str(root_dir)]
+            assert gate.check("nginx.service").drifted is False
+
+            # 1. Edit child file inside symlinked directory root -> triggers modified drift
+            clock[0] += 10.0
+            conf.write_text("worker_processes 4;", encoding="utf-8")
+            res_edit = gate.check("nginx.service")
+            assert res_edit.drifted is True
+            assert any(f.path == str(conf) and f.change_type == "modified" for f in res_edit.changed_files)
+
+            # Expire drift
+            clock[0] += 905.0
+            assert gate.check("nginx.service").drifted is False
+
+            # 2. Repoint root symlink target -> triggers modified drift on the root link
+            clock[0] += 10.0
+            link_target[0] = "/opt/releases/v2/nginx"
+            res_retarget = gate.check("nginx.service")
+            assert res_retarget.drifted is True
+            assert any(f.path == str(root_dir) and f.change_type == "modified" for f in res_retarget.changed_files)
+
+    def test_real_symlinked_directory_root_walks_children_without_recursing_nested_dir_symlinks(self, tmp_path):
+        target_v1 = tmp_path / "release_v1"
+        target_v2 = tmp_path / "release_v2"
+        outside_dir = tmp_path / "outside_dir"
+        target_v1.mkdir()
+        target_v2.mkdir()
+        outside_dir.mkdir()
+
+        conf_v1 = target_v1 / "nginx.conf"
+        conf_v2 = target_v2 / "nginx.conf"
+        nested_outside = outside_dir / "secret.conf"
+        conf_v1.write_text("worker_processes 1;", encoding="utf-8")
+        conf_v2.write_text("worker_processes 2;", encoding="utf-8")
+        nested_outside.write_text("do not walk", encoding="utf-8")
+
+        clock = [1_700_000_000.0]
+        old_ts = clock[0] - 7200.0
+        for p in (conf_v1, conf_v2, nested_outside):
+            _set_mtime(p, old_ts)
+
+        root_link = tmp_path / "etc_nginx"
+        nested_link = target_v1 / "linked_sub"
+        try:
+            os.symlink(target_v1, root_link, target_is_directory=True)
+            os.symlink(outside_dir, nested_link, target_is_directory=True)
+        except OSError:
+            pytest.skip("OS does not permit unprivileged symlink creation (e.g. Windows without Developer Mode)")
+
+        gate = ConfigDriftGate(
+            {"nginx.service": [str(root_link)]},
+            window_sec=900.0,
+            include_defaults=False,
+            clock=lambda: clock[0],
+        )
+        gate.prime(["nginx.service"])
+        tracked = gate._root_files[str(root_link)]
+        assert str(root_link / "nginx.conf") in tracked
+        # Nested symlinked subdirectory inside symlinked root must still NOT be recursed
+        assert str(root_link / "linked_sub" / "secret.conf") not in tracked
+
+        # Editing file inside symlinked root triggers drift
+        clock[0] += 10.0
+        conf_v1.write_text("worker_processes 8;", encoding="utf-8")
+        res_edit = gate.check("nginx.service")
+        assert res_edit.drifted is True
+        assert any(
+            f.path == str(root_link / "nginx.conf") and f.change_type == "modified"
+            for f in res_edit.changed_files
+        )
+
+        # Switching symlinked root to release_v2 triggers drift
+        clock[0] += 905.0
+        assert gate.check("nginx.service").drifted is False
+        clock[0] += 10.0
+        root_link.unlink()
+        os.symlink(target_v2, root_link, target_is_directory=True)
+        res_swap = gate.check("nginx.service")
+        assert res_swap.drifted is True
+        assert any(f.path == str(root_link) and f.change_type == "modified" for f in res_swap.changed_files)
+
+    def test_permission_error_on_subtree_or_symlink_target_does_not_fabricate_drift(self, tmp_path):
+        # 1. F51: Transient PermissionError on a subdirectory suppresses false `deleted` events for files
+        #    inside that unreadable subtree, while STILL detecting real deletions of readable sibling files.
+        root = tmp_path / "nginx"
+        sub = root / "private"
+        root.mkdir()
+        sub.mkdir()
+        main_conf = root / "nginx.conf"
+        sub_conf = sub / "tls.conf"
+        main_conf.write_text("worker_processes 1;", encoding="utf-8")
+        sub_conf.write_text("ssl_protocols TLSv1.3;", encoding="utf-8")
+
+        clock = [1_700_000_000.0]
+        old_ts = clock[0] - 7200.0
+        _set_mtime(main_conf, old_ts)
+        _set_mtime(sub_conf, old_ts)
+
+        gate = ConfigDriftGate(
+            {"nginx.service": [str(root)]},
+            window_sec=900.0,
+            include_defaults=False,
+            clock=lambda: clock[0],
+        )
+        gate.prime(["nginx.service"])
+        assert gate.check("nginx.service").drifted is False
+
+        real_walk = os.walk
+
+        def walk_with_denied_private(top, followlinks=False, onerror=None):
+            for dirpath, dirnames, filenames in real_walk(top, followlinks=followlinks, onerror=onerror):
+                if Path(dirpath) == root and "private" in dirnames:
+                    dirnames.remove("private")
+                    if onerror is not None:
+                        onerror(PermissionError(errno.EACCES, "Permission denied", str(sub)))
+                yield dirpath, dirnames, filenames
+
+        # Subdir becomes unreadable -> NO fabricated `deleted` drift for sub_conf, and baseline is preserved
+        clock[0] += 10.0
+        with patch("sysadmin.services.config_drift.os.walk", side_effect=walk_with_denied_private):
+            res_denied = gate.check("nginx.service")
+        assert res_denied.drifted is False
+        assert str(sub_conf) in gate._root_files[str(root)]
+
+        # Meanwhile, deleting readable sibling main_conf while `private/` is unreadable IS still detected!
+        clock[0] += 10.0
+        main_conf.unlink()
+        with patch("sysadmin.services.config_drift.os.walk", side_effect=walk_with_denied_private):
+            res_real_del = gate.check("nginx.service")
+        assert res_real_del.drifted is True
+        assert [f.path for f in res_real_del.changed_files] == [str(main_conf)]
+        assert res_real_del.changed_files[0].change_type == "deleted"
+
+        # 2. F56: Transient PermissionError on symlink target stat preserves previous target fingerprint
+        #    and does NOT fabricate a `modified` drift event.
+        link_dir = tmp_path / "sites"
+        link_dir.mkdir()
+        link_file = link_dir / "app.conf"
+        link_file.write_text("server { listen 80; }", encoding="utf-8")
+        _set_mtime(link_file, old_ts)
+        old_ns = int(old_ts * 1e9)
+        link_lstat = SimpleNamespace(st_mode=stat.S_IFLNK | 0o777, st_mtime_ns=old_ns - 1000, st_size=12, st_ino=701)
+        target_stat = SimpleNamespace(st_mode=stat.S_IFREG | 0o644, st_mtime_ns=old_ns, st_size=21, st_ino=702)
+        real_lstat = os.lstat
+
+        def fake_lstat(p):
+            if str(p) == str(link_file):
+                return link_lstat
+            return real_lstat(p)
+
+        real_path_stat = Path.stat
+        deny_target = [False]
+
+        def fake_path_stat(self, *args, **kwargs):
+            if str(self) == str(link_file):
+                if deny_target[0]:
+                    raise PermissionError(errno.EACCES, "Permission denied", str(self))
+                return target_stat
+            return real_path_stat(self, *args, **kwargs)
+
+        with (
+            patch("sysadmin.services.config_drift.os.lstat", side_effect=fake_lstat),
+            patch("sysadmin.services.config_drift.os.readlink", return_value="../sites-available/app.conf"),
+            patch.object(Path, "stat", fake_path_stat),
+        ):
+            gate_sym = ConfigDriftGate(
+                {"nginx.service": [str(link_dir)]},
+                window_sec=900.0,
+                include_defaults=False,
+                clock=lambda: clock[0],
+            )
+            gate_sym.prime(["nginx.service"])
+            prev_sha = gate_sym._root_files[str(link_dir)][str(link_file)].sha256
+            assert prev_sha is not None
+
+            deny_target[0] = True
+            clock[0] += 10.0
+            res_sym = gate_sym.check("nginx.service")
+            assert res_sym.drifted is False
+            assert gate_sym._root_files[str(link_dir)][str(link_file)].sha256 == prev_sha

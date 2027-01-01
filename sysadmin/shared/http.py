@@ -118,7 +118,15 @@ DEFAULT_JSON_MAX_BYTES = 262144  # 256 KiB cap for outbound JSON API responses
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Reject all HTTP redirects on outbound POST requests to prevent header/token leakage."""
 
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
         raise urllib.error.HTTPError(
             req.full_url,
             code,
@@ -129,9 +137,17 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 class _SameHostNoDowngradeRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Allow same-host/same-port GET redirects only; reject cross-host and HTTPS->HTTP downgrades."""
+    """Allow same-host/same-port GET redirects and standard http:80->https:443 upgrades only."""
 
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
         resolved = urllib.parse.urljoin(req.full_url, newurl)
         if not validate_http_url(resolved):
             raise urllib.error.HTTPError(
@@ -143,11 +159,19 @@ class _SameHostNoDowngradeRedirectHandler(urllib.request.HTTPRedirectHandler):
             )
         orig = urllib.parse.urlparse(req.full_url)
         dest = urllib.parse.urlparse(resolved)
+        orig_scheme = orig.scheme.lower()
+        dest_scheme = dest.scheme.lower()
         orig_host = (orig.hostname or "").lower()
         dest_host = (dest.hostname or "").lower()
-        orig_port = orig.port or (443 if orig.scheme.lower() == "https" else 80)
-        dest_port = dest.port or (443 if dest.scheme.lower() == "https" else 80)
-        if orig_host != dest_host or orig_port != dest_port:
+        orig_port = orig.port or (443 if orig_scheme == "https" else 80)
+        dest_port = dest.port or (443 if dest_scheme == "https" else 80)
+        is_standard_https_upgrade = (
+            orig_scheme == "http"
+            and orig_port == 80
+            and dest_scheme == "https"
+            and dest_port == 443
+        )
+        if orig_host != dest_host or (orig_port != dest_port and not is_standard_https_upgrade):
             raise urllib.error.HTTPError(
                 req.full_url,
                 code,
@@ -155,7 +179,7 @@ class _SameHostNoDowngradeRedirectHandler(urllib.request.HTTPRedirectHandler):
                 headers,
                 fp,
             )
-        if orig.scheme.lower() == "https" and dest.scheme.lower() != "https":
+        if orig_scheme == "https" and dest_scheme != "https":
             raise urllib.error.HTTPError(
                 req.full_url,
                 code,
@@ -175,7 +199,7 @@ def _open_http(
     *,
     timeout: float,
     allow_safe_redirects: bool = False,
-):
+) -> Any:
     """Open an outbound HTTP(S) request using a redirect-hardened urllib opener."""
     opener = _SAFE_GET_OPENER if allow_safe_redirects else _NO_REDIRECT_OPENER
     return opener.open(req, timeout=timeout)

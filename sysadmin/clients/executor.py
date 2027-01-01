@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import os
 import shlex
+import signal
 import subprocess
 import time
 from collections.abc import Callable, Iterable
@@ -50,6 +52,29 @@ def _is_sudo_permission_error(rc: int, stderr: str) -> bool:
         return False
     low = (stderr or "").lower()
     return any(marker in low for marker in _SUDO_PERMISSION_MARKERS)
+
+
+def _terminate_popen(proc: subprocess.Popen[str]) -> None:
+    """Forcefully terminate a subprocess (and its POSIX process group) and reap/close pipes cleanly."""
+    if proc.poll() is None:
+        sigkill = getattr(signal, "SIGKILL", None)
+        getpgid = getattr(os, "getpgid", None)
+        killpg = getattr(os, "killpg", None)
+        if os.name == "posix" and sigkill is not None and callable(getpgid) and callable(killpg):
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                killpg(getpgid(proc.pid), sigkill)
+        if proc.poll() is None:
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                proc.kill()
+    try:
+        proc.communicate(timeout=5)
+    except Exception:
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                with contextlib.suppress(Exception):
+                    stream.close()
+        with contextlib.suppress(Exception):
+            proc.wait(timeout=1)
 
 
 class SecureExecutor:
@@ -176,15 +201,14 @@ class SecureExecutor:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
+                start_new_session=(os.name == "posix"),
             )
             deadline = time.monotonic() + max(0.001, float(timeout))
             slice_sec = max(0.05, float(heartbeat_interval))
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0.0:
-                    proc.kill()
-                    with contextlib.suppress(Exception):
-                        proc.communicate(timeout=5)
+                    _terminate_popen(proc)
                     return False, -1, f"Command timed out after {timeout}s"
                 try:
                     _stdout, stderr = proc.communicate(timeout=min(slice_sec, remaining))
@@ -199,9 +223,7 @@ class SecureExecutor:
             return False, int(proc.returncode or 1), (stderr or "").strip()
         except Exception as e:
             if proc is not None and proc.poll() is None:
-                with contextlib.suppress(Exception):
-                    proc.kill()
-                    proc.communicate(timeout=5)
+                _terminate_popen(proc)
             return False, -1, str(e)
 
     def execute_detailed(
@@ -269,7 +291,7 @@ class SecureExecutor:
             return result
 
         is_paired = bool(spec and spec.paired) and len(cmds) > 1
-        cmd_timeout = int(spec.timeout_sec) if spec is not None else 30
+        cmd_timeout = float(spec.timeout_sec) if spec is not None else 30.0
         recovered_step1 = False
 
         for idx, cmd in enumerate(cmds):
@@ -356,6 +378,7 @@ class SecureExecutor:
         *,
         automated: bool | None = None,
         incident_id: str | None = None,
+        heartbeat_cb: Callable[[], None] | None = None,
     ) -> bool:
         """Execute a whitelisted action for any domain target (iface, systemd unit, or mount)."""
         return self.execute_detailed(
@@ -364,6 +387,7 @@ class SecureExecutor:
             reason,
             automated=automated,
             incident_id=incident_id,
+            heartbeat_cb=heartbeat_cb,
         ).success
 
     def execute(
@@ -373,6 +397,13 @@ class SecureExecutor:
         reason: str = "",
         *,
         incident_id: str | None = None,
+        heartbeat_cb: Callable[[], None] | None = None,
     ) -> bool:
         """Backward-compatible WiFi execution wrapper."""
-        return self.execute_for_target(action, iface, reason, incident_id=incident_id)
+        return self.execute_for_target(
+            action,
+            iface,
+            reason,
+            incident_id=incident_id,
+            heartbeat_cb=heartbeat_cb,
+        )

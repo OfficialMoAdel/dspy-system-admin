@@ -126,10 +126,18 @@ class NetworkMonitor:
         return rx, tx, sig
 
     def collect_detailed(self) -> tuple[Metrics, bool]:
-        """Collect WiFi metrics alongside ``poll_ok`` indicating whether operstate and ``iw`` succeeded."""
+        """Collect WiFi metrics alongside ``poll_ok``.
+
+        ``operstate`` must succeed for a valid poll; when the interface is ``up``,
+        ``iw dev <iface> link`` must also succeed so missing/timed-out ``iw`` does
+        not fabricate a 0.0/0.0 Mbps anomaly. When ``operstate != "up"`` (e.g.
+        ``down`` or ``dormant``), ``iw`` routinely exits non-zero and must not
+        suppress ``interface_down`` detection.
+        """
         state, state_ok = self._get_state_checked()
         rx, tx, sig, link_ok = self._get_link_info_checked()
-        return Metrics(self.iface, state, rx, tx, sig), (state_ok and link_ok)
+        poll_ok = state_ok and (state != "up" or link_ok)
+        return Metrics(self.iface, state, rx, tx, sig), poll_ok
 
     def collect(self) -> Metrics:
         m, _ok = self.collect_detailed()

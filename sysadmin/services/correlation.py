@@ -313,11 +313,19 @@ class EventCorrelator:
         downstream_candidates: Sequence[HealthCandidate],
         now: float,
         *,
+        polled_ok_domains: set[str] | None = None,
         polled_healthy_domains: set[str] | None = None,
         anomalous_by_domain: dict[str, set[str]] | None = None,
         failed_targets_by_domain: dict[str, set[str]] | None = None,
     ) -> tuple[list[ScheduledCandidate], list[HeldCandidate], list[PendingCandidate]]:
         """Evaluate downstream candidates AFTER Phase A root-cause processing completes.
+
+        Parameters:
+        - `polled_ok_domains` (legacy alias `polled_healthy_domains`): domains whose health
+          poll succeeded (`poll_ok=True`). Callers with below-threshold anomalies or per-target
+          collector errors should also supply `anomalous_by_domain` and `failed_targets_by_domain`;
+          when those maps are omitted, any pending target absent from `downstream_candidates`
+          in a polled domain is treated as recovered and dropped.
 
         Returns `(ready, held, buffering)`:
         - `held`: upstream root-cause domain is currently active -> hold downstream restart.
@@ -345,13 +353,18 @@ class EventCorrelator:
                 existing.last_seen = now_f
 
         # Drop pending candidates that self-recovered on a clean poll of their domain
+        eff_polled_ok: set[str] = set()
+        if polled_ok_domains:
+            eff_polled_ok.update(polled_ok_domains)
         if polled_healthy_domains:
+            eff_polled_ok.update(polled_healthy_domains)
+        if eff_polled_ok:
             anom_map = anomalous_by_domain or {}
             fail_map = failed_targets_by_domain or {}
             for key in list(self._pending):
                 dom, tgt = key
                 if (
-                    dom in polled_healthy_domains
+                    dom in eff_polled_ok
                     and key not in incoming_keys
                     and tgt not in anom_map.get(dom, ())
                     and tgt not in fail_map.get(dom, ())

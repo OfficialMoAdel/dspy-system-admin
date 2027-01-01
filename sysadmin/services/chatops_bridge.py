@@ -38,6 +38,9 @@ class ChatOpsActionBridge:
         runtime_config: OrchestratorRuntimeConfig,
         stop_event: threading.Event,
         clock: Callable[[], float],
+        watchdog_ping: Callable[[], None] | None = None,
+        watchdog_enabled: Callable[[], bool] | None = None,
+        sleep_fn: Callable[[float], None] | None = None,
     ) -> None:
         self._chatops = chatops
         self._plugins = plugins
@@ -48,6 +51,20 @@ class ChatOpsActionBridge:
         self._config = runtime_config
         self._stop_event = stop_event
         self._clock = clock
+        self._watchdog_ping = watchdog_ping
+        self._watchdog_enabled = watchdog_enabled
+        self._sleep_fn = sleep_fn
+
+    def _is_watchdog_enabled(self) -> bool:
+        if self._watchdog_ping is None:
+            return False
+        if self._watchdog_enabled is not None:
+            return bool(self._watchdog_enabled())
+        return True
+
+    def _ping_watchdog(self) -> None:
+        if self._is_watchdog_enabled() and self._watchdog_ping is not None:
+            self._watchdog_ping()
 
     def suggest_hitl_action(
         self,
@@ -126,12 +143,17 @@ class ChatOpsActionBridge:
 
     def _approve_ticket(self, ticket: ChatOpsTicket, *, actor: str) -> tuple[bool, bool]:
         action_name = str(ticket.proposed_action or "")
+        self._ping_watchdog()
+        exec_kwargs: dict[str, Any] = {"incident_id": ticket.incident_id}
+        if self._is_watchdog_enabled():
+            exec_kwargs["heartbeat_cb"] = self._ping_watchdog
         executed = self._executor.execute_detailed(
             action_name,
             ticket.target,
             f"[ChatOps Approved by {actor}] {ticket.reason}",
-            incident_id=ticket.incident_id,
+            **exec_kwargs,
         ).success
+        self._ping_watchdog()
         exec_now = float(self._clock())
         self._state_coordinator.record_action(ticket.domain, ticket.target, exec_now)
 
@@ -142,7 +164,10 @@ class ChatOpsActionBridge:
                 recovered = True
             else:
                 if self._config.post_reset_sleep > 0 and not self._stop_event.is_set():
-                    self._stop_event.wait(timeout=self._config.post_reset_sleep)
+                    if self._sleep_fn is not None:
+                        self._sleep_fn(self._config.post_reset_sleep)
+                    else:
+                        self._stop_event.wait(timeout=self._config.post_reset_sleep)
                 try:
                     ver = plugin.verify(ticket.target)
                     recovered = bool(ver.recovered)
@@ -165,6 +190,8 @@ class ChatOpsActionBridge:
                         incident_id=ticket.incident_id,
                     )
                     recovered = False
+                finally:
+                    self._ping_watchdog()
 
         tracker = self._state_coordinator.get_tracker(ticket.domain, ticket.target)
         if recovered:
@@ -246,6 +273,8 @@ class ChatOpsActionBridge:
                 outcomes.append(self.process_action(op, _persist=False))
             except Exception:
                 log.exception("ChatOps action %s failed for token %s", op.verb, op.token)
+            finally:
+                self._ping_watchdog()
         if actions or self._chatops.telegram_client.offset != prev_offset:
             self._state_coordinator.sync_all_external_acks()
             self._state_coordinator.persist(float(self._clock()))
