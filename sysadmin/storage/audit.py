@@ -195,9 +195,9 @@ class AuditLogger:
     ):
         """Log intended command(s) prior to execution."""
         cmd_strings = (
-            [" ".join(cmds)]  # type: ignore[arg-type]
+            [" ".join(str(part) for part in cmds)]
             if cmds and isinstance(cmds[0], str)
-            else [" ".join(c) for c in cmds]  # type: ignore[arg-type]
+            else [" ".join(c) for c in cmds]
         )
 
         record: dict[str, Any] = {
@@ -260,7 +260,7 @@ class AuditLogger:
         llm_latency_ms: float | None = None,
         correlation_id: str | None = None,
     ):
-        record = {
+        record: dict[str, Any] = {
             "event": "decision",
             "diag": diag,
             "decision": decision,

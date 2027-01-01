@@ -67,7 +67,8 @@ def parse_slack_interaction(payload: dict[str, Any] | str) -> OperatorAction | N
     else:
         return None
 
-    user_info = data.get("user") if isinstance(data.get("user"), dict) else {}
+    raw_user = data.get("user")
+    user_info: dict[str, Any] = raw_user if isinstance(raw_user, dict) else {}
     user_id = str(user_info.get("id") or user_info.get("username") or "unknown")
     actor = f"slack:{user_id}"
 

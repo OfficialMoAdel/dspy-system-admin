@@ -180,7 +180,8 @@ def _load_forensic_snapshot(
             "error": "invalid_snapshot_structure",
         }
 
-    probes_raw = data.get("probes") if isinstance(data.get("probes"), dict) else {}
+    raw_probes = data.get("probes")
+    probes_raw: dict[str, Any] = raw_probes if isinstance(raw_probes, dict) else {}
     probe_keys = sorted(str(k) for k in probes_raw)
     probe_budget = max(200, max_excerpt_chars // max(1, len(probe_keys)))
     probes_excerpt = {
@@ -207,8 +208,10 @@ def _summarize_timeline_step(rec: dict[str, Any]) -> dict[str, Any]:
         "event": event,
     }
     if event == "decision":
-        diag = rec.get("diag") if isinstance(rec.get("diag"), dict) else {}
-        dec = rec.get("decision") if isinstance(rec.get("decision"), dict) else {}
+        raw_diag = rec.get("diag")
+        diag: dict[str, Any] = raw_diag if isinstance(raw_diag, dict) else {}
+        raw_dec = rec.get("decision")
+        dec: dict[str, Any] = raw_dec if isinstance(raw_dec, dict) else {}
         step["issue_detected"] = bool(diag.get("issue_detected", False))
         step["issue_type"] = diag.get("issue_type")
         step["severity"] = diag.get("severity")
@@ -320,8 +323,10 @@ def _build_incident_record(
         if ev == "decision":
             if decision_dt is None and ts is not None:
                 decision_dt = ts
-            diag = rec.get("diag") if isinstance(rec.get("diag"), dict) else {}
-            dec = rec.get("decision") if isinstance(rec.get("decision"), dict) else {}
+            raw_diag = rec.get("diag")
+            diag: dict[str, Any] = raw_diag if isinstance(raw_diag, dict) else {}
+            raw_dec = rec.get("decision")
+            dec: dict[str, Any] = raw_dec if isinstance(raw_dec, dict) else {}
             diagnosis = {
                 "issue_detected": bool(diag.get("issue_detected", False)),
                 "issue_type": diag.get("issue_type"),

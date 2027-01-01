@@ -26,9 +26,10 @@ def parse_env_file(env_path: str | Path | None = None) -> tuple[Path | None, dic
         candidates = [Path.cwd() / ".env"]
         if _PACKAGE_ROOT != _DEFAULT_REPO_ROOT or (_PACKAGE_ROOT / "pyproject.toml").is_file():
             candidates.append(_PACKAGE_ROOT / ".env")
-        target = next((p for p in candidates if p.is_file()), None)
-        if target is None:
+        found = next((p for p in candidates if p.is_file()), None)
+        if found is None:
             return None, {}
+        target = found
 
     values: dict[str, str] = {}
     for raw_line in target.read_text(encoding="utf-8").splitlines():
