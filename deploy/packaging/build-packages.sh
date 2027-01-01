@@ -10,7 +10,7 @@ TARGET="${1:-all}"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 DIST_DIR="${REPO_ROOT}/dist/packages"
 PKG_NAME="dspy-system-admin"
-VERSION="$(python3 -c 'import tomllib, pathlib; print(tomllib.loads(pathlib.Path("pyproject.toml").read_text())["project"]["version"])' 2>/dev/null || grep -m1 '^version' "${REPO_ROOT}/pyproject.toml" | cut -d'"' -f2)"
+VERSION="$(python3 -c 'import pathlib, sys, tomllib; print(tomllib.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))["project"]["version"])' "${REPO_ROOT}/pyproject.toml" 2>/dev/null || grep -m1 '^version' "${REPO_ROOT}/pyproject.toml" | cut -d'"' -f2)"
 
 mkdir -p "${DIST_DIR}"
 

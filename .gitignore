@@ -25,4 +25,5 @@ artifacts/*.json
 artifacts/*.jsonl
 artifacts/forensics/
 state.json
-PLAN.md
+*PLAN.md
+scratch/

@@ -8,8 +8,13 @@ URL:            https://github.com/OfficialMoAdel/dspy-system-admin
 Source0:        %{name}-%{version}.tar.gz
 BuildArch:      noarch
 
+%if 0%{?rhel} == 9
+Requires:       python3.11
+Requires:       python3.11-pip
+%else
 Requires:       python3 >= 3.10
 Requires:       python3-pip
+%endif
 Requires:       sudo
 Requires:       systemd
 Recommends:     policycoreutils-python-utils
@@ -58,13 +63,20 @@ if [ ! -f "${APP_DIR}/.env" ] && [ -f "${APP_DIR}/.env.example" ]; then
     chmod 0600 "${APP_DIR}/.env"
 fi
 
+%if 0%{?rhel} == 9
+PYTHON_BIN="python3.11"
+%else
+PYTHON_BIN="python3"
+%endif
+
 if [ ! -x "${VENV_DIR}/bin/python" ]; then
-    su -s /bin/sh sysadmin-agent -c "python3 -m venv '${VENV_DIR}'"
+    su -s /bin/sh sysadmin-agent -c "${PYTHON_BIN} -m venv '${VENV_DIR}'"
 fi
 su -s /bin/sh sysadmin-agent -c "'${VENV_DIR}/bin/pip' install --no-cache-dir -e '${APP_DIR}'"
 
 if [ ! -f /etc/sudoers.d/sysadmin ]; then
     TMP_SUDOERS="$(mktemp /tmp/sysadmin.sudoers.XXXXXX)"
+    trap 'rm -f "${TMP_SUDOERS}"' EXIT
     "${VENV_DIR}/bin/sysadmin" generate-sudoers \
         --user sysadmin-agent \
         --domains systemd,disk \
@@ -73,6 +85,7 @@ if [ ! -f /etc/sudoers.d/sysadmin ]; then
     visudo -cf "${TMP_SUDOERS}"
     install -m 0440 -o root -g root "${TMP_SUDOERS}" /etc/sudoers.d/sysadmin
     rm -f "${TMP_SUDOERS}"
+    trap - EXIT
 fi
 
 if command -v getenforce >/dev/null 2>&1 && [ "$(getenforce)" != "Disabled" ]; then

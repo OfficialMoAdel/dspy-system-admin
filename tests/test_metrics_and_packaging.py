@@ -8,6 +8,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 try:
     import tomllib
 except ModuleNotFoundError:  # pragma: no cover - Python 3.10 fallback
@@ -328,3 +330,437 @@ class TestAnsibleRoleAndLinuxPackagingManifests:
         # Builder script supports deb, rpm, and all
         assert "dpkg-deb --build" in build_sh
         assert "rpmbuild" in build_sh
+
+
+class TestP07DeploymentAndPackagingHardening:
+    def test_deb_prerm_guards_disable_on_remove_and_postinst_try_restarts(self):
+        pkg_dir = REPO_ROOT / "deploy" / "packaging" / "deb"
+        prerm = (pkg_dir / "prerm").read_text(encoding="utf-8")
+        postinst = (pkg_dir / "postinst").read_text(encoding="utf-8")
+
+        assert '[ "${1:-}" = "remove" ]' in prerm
+        assert "systemctl disable sysadmin.service" in prerm
+        assert "systemctl try-restart sysadmin.service || true" in postinst
+
+    def test_build_packages_sh_reads_repo_root_pyproject_not_cwd(self, tmp_path):
+        import re
+        import subprocess
+
+        build_sh = (REPO_ROOT / "deploy" / "packaging" / "build-packages.sh").read_text(encoding="utf-8")
+        assert 'sys.argv[1]' in build_sh
+        assert '"${REPO_ROOT}/pyproject.toml"' in build_sh
+        assert 'Path("pyproject.toml")' not in build_sh
+
+        # Verify executing the exact Python snippet from a directory with a different pyproject.toml
+        m = re.search(r"python3 -c '([^']+)'", build_sh)
+        assert m is not None
+        snippet = m.group(1)
+        (tmp_path / "pyproject.toml").write_text('[project]\nversion = "9.9.9"\n', encoding="utf-8")
+        proc = subprocess.run(
+            [sys.executable, "-c", snippet, str(REPO_ROOT / "pyproject.toml")],
+            cwd=str(tmp_path),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert proc.stdout.strip() == "2.0.0"
+
+    def test_ansible_and_rpm_el9_python311_git_wifi_and_shadow_defaults(self):
+        role_dir = REPO_ROOT / "deploy" / "ansible" / "roles" / "sysadmin_agent"
+        tasks = (role_dir / "tasks" / "main.yml").read_text(encoding="utf-8")
+        defaults = (role_dir / "defaults" / "main.yml").read_text(encoding="utf-8")
+        env_j2 = (role_dir / "templates" / "env.j2").read_text(encoding="utf-8")
+        service_j2 = (role_dir / "templates" / "sysadmin.service.j2").read_text(encoding="utf-8")
+        unit_file = (REPO_ROOT / "deploy" / "sysadmin.service").read_text(encoding="utf-8")
+        rpm_spec = (REPO_ROOT / "deploy" / "packaging" / "rpm" / "dspy-system-admin.spec").read_text(
+            encoding="utf-8"
+        )
+        env_example = (REPO_ROOT / ".env.example").read_text(encoding="utf-8")
+
+        # EL9 Python 3.11 + python3.11-pip gating without breaking Fedora/EL10+
+        assert "python3.11" in tasks and "python3.11-pip" in tasks
+        assert 'ansible_distribution != "Fedora"' in tasks
+        assert "git" in tasks and "_sysadmin_needs_git" in tasks
+        assert "sysadmin_agent_metrics_dir_manage_owner: false" in defaults
+        assert "else omit" in tasks
+
+        # WiFi Ansible variables + allowed_interfaces parity
+        assert "sysadmin_agent_wifi_interface:" in defaults
+        assert "sysadmin_agent_allowed_interfaces:" in defaults
+        assert "sysadmin_agent_wifi_driver:" in defaults
+        assert "SYSADMIN_WIFI_INTERFACE=" in env_j2
+        assert "SYSADMIN_ALLOWED_INTERFACES=" in env_j2
+        assert "SYSADMIN_WIFI_DRIVER=" in env_j2
+        assert "--interface {{ sysadmin_agent_wifi_interface }}" in tasks
+        assert "--wifi-driver {{ sysadmin_agent_wifi_driver }}" in tasks
+
+        # RPM spec EL9 branching + trap cleanup
+        assert "%if 0%{?rhel} == 9" in rpm_spec
+        assert "Requires:       python3.11" in rpm_spec
+        assert "Requires:       python3.11-pip" in rpm_spec
+        assert "Requires:       python3 >= 3.10" in rpm_spec
+        assert 'PYTHON_BIN="python3.11"' in rpm_spec
+        assert "trap 'rm -f \"${TMP_SUDOERS}\"' EXIT" in rpm_spec
+
+        # Shadow-first systemd unit without hardcoded --domains + aligned .env.example
+        assert "--shadow" in unit_file
+        assert "--domains" not in unit_file
+        assert "--domains" not in service_j2
+        assert "LLM_MODEL=ollama_chat/qwen3:1.7b" in env_example
+        assert "SYSADMIN_DOMAINS=systemd,disk" in env_example
+
+
+class TestP14PrometheusCacheCooldownsAndCliSiblingPaths:
+    def test_idle_daemon_ticks_zero_audit_reparses_and_external_ack_rewrites_immediately(self, tmp_path):
+        from sysadmin.services import metrics as metrics_mod
+
+        audit_path = tmp_path / "audit.jsonl"
+        state_path = tmp_path / "state.json"
+        prom_path = tmp_path / "sysadmin.prom"
+
+        audit = AuditLogger(str(audit_path), mode="enforce")
+        audit.log_decision(
+            diag={"issue_detected": True, "issue_type": "service_crash", "severity": "critical"},
+            decision={"action": "service_restart", "confidence": 0.9},
+            reason="crashed",
+            domain="systemd",
+            target="nginx.service",
+            incident_id="inc-cache-1",
+        )
+        store = StateStore(state_path)
+        store.save(
+            {
+                "version": 1,
+                "mode": "enforce",
+                "targets": {
+                    "systemd:nginx.service": {
+                        "domain": "systemd",
+                        "target": "nginx.service",
+                        "halted": True,
+                        "escalated_until": 9999.0,
+                        "last_action_ts": 1000.0,
+                    }
+                },
+            }
+        )
+
+        clock = [1000.0]
+        exporter = PrometheusTextfileExporter(
+            output_path=prom_path,
+            audit_path=audit_path,
+            state_store=store,
+            cooldown=300.0,
+            clock=lambda: clock[0],
+        )
+
+        with (
+            patch.object(metrics_mod, "generate_report", wraps=metrics_mod.generate_report) as spy_report,
+            patch.object(metrics_mod, "write_textfile_atomic", wraps=metrics_mod.write_textfile_atomic) as spy_write,
+        ):
+            # Initial export parses audit once and writes .prom
+            assert exporter.export() is True
+            assert spy_report.call_count == 1
+            assert spy_write.call_count == 1
+            assert "sysadmin_active_halts 1" in prom_path.read_text(encoding="utf-8")
+
+            # 10 idle daemon ticks (5s apart = 50s < 60s) -> 0 audit reparses AND 0 .prom rewrites
+            for _ in range(10):
+                clock[0] += 5.0
+                assert exporter.export() is True
+            assert spy_report.call_count == 1
+            assert spy_write.call_count == 1
+
+            # External CLI `sysadmin ack` modifies state.json ONLY -> immediate .prom rewrite, STILL 0 audit reparses!
+            ok, _msg = store.ack("systemd:nginx.service")
+            assert ok is True
+            clock[0] += 1.0
+            assert exporter.export() is True
+            assert spy_report.call_count == 1
+            assert spy_write.call_count == 2
+            assert "sysadmin_active_halts 0" in prom_path.read_text(encoding="utf-8")
+
+            # After >= 60s idle, timestamp refreshes with STILL 0 audit reparses
+            clock[0] += 65.0
+            assert exporter.export() is True
+            assert spy_report.call_count == 1
+            assert spy_write.call_count == 3
+
+    def test_window_days_emits_gauge_type_and_ages_out_after_cache_ttl(self, tmp_path):
+        audit_path = tmp_path / "audit.jsonl"
+        prom_path = tmp_path / "window.prom"
+
+        t0 = datetime(2026, 6, 1, 12, 0, 0, tzinfo=timezone.utc)
+        audit_path.write_text(
+            json.dumps(
+                {
+                    "ts": t0.isoformat(),
+                    "event": "error",
+                    "domain": "systemd",
+                    "target": "nginx.service",
+                    "stage": "poll:systemd",
+                    "error": "boom",
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        # Within 1-day window -> error counted and typed as gauge
+        clock = [t0.timestamp() + 3600.0]
+        exporter = PrometheusTextfileExporter(
+            output_path=prom_path,
+            audit_path=audit_path,
+            window_days=1.0,
+            clock=lambda: clock[0],
+        )
+        prom1 = exporter.render()
+        assert "# TYPE sysadmin_errors_total gauge" in prom1
+        assert "sysadmin_errors_total 1" in prom1
+
+        # Advance 2 days past window -> TTL expired -> rolling gauge ages out to 0 even though audit file did not change
+        clock[0] = t0.timestamp() + (2 * 86400.0) + 120.0
+        prom2 = exporter.render()
+        assert "# TYPE sysadmin_errors_total gauge" in prom2
+        assert "sysadmin_errors_total 0" in prom2
+
+    def test_active_cooldowns_supports_last_action_ts_and_corrupt_state_safely(self):
+        now_ts = 5000.0
+        state = {
+            "mode": "enforce",
+            "targets": {
+                # Non-halted target in action cooldown under halt_until_ack=True
+                "systemd:nginx.service": {
+                    "domain": "systemd",
+                    "target": "nginx.service",
+                    "halted": False,
+                    "escalated_until": 0.0,
+                    "last_action_ts": now_ts - 60.0,
+                },
+                # Non-halted target in escalation cooldown
+                "wifi:wlP9s9": {
+                    "domain": "wifi",
+                    "target": "wlP9s9",
+                    "halted": False,
+                    "escalated_until": now_ts + 200.0,
+                    "last_action_ts": 0.0,
+                },
+                # Corrupt values must NOT crash with ValueError
+                "disk:/": {
+                    "domain": "disk",
+                    "target": "/",
+                    "halted": False,
+                    "escalated_until": "corrupt-float",
+                    "last_action_ts": "NaN",
+                },
+            },
+        }
+        prom = render_prometheus_metrics({}, state, now=now_ts, cooldown=300.0)
+        assert "sysadmin_active_cooldowns 2" in prom
+        assert "sysadmin_active_halts 0" in prom
+
+    def test_cli_sibling_artifact_paths_and_list_actions_env_flags(self, tmp_path, capsys):
+        work_dir = tmp_path / "run_artifacts"
+        work_dir.mkdir()
+        audit_path = work_dir / "test_audit.jsonl"
+        sibling_state = work_dir / "state.json"
+        sibling_forensics = work_dir / "forensics"
+        sibling_forensics.mkdir()
+
+        audit = AuditLogger(str(audit_path), mode="enforce")
+        audit.log_decision(
+            diag={"issue_detected": True, "issue_type": "service_crash", "severity": "critical"},
+            decision={"action": "service_restart", "confidence": 0.9},
+            reason="crashed",
+            domain="systemd",
+            target="nginx.service",
+            incident_id="inc-sib-1",
+        )
+        (sibling_forensics / "inc-sib-1.json").write_text(
+            json.dumps({"incident_id": "inc-sib-1", "probes": {"uptime": "up 10 days"}}),
+            encoding="utf-8",
+        )
+        store = StateStore(sibling_state)
+        store.save(
+            {
+                "version": 1,
+                "mode": "enforce",
+                "targets": {
+                    "systemd:nginx.service": {
+                        "domain": "systemd",
+                        "target": "nginx.service",
+                        "halted": True,
+                        "halt_reason": "exhausted",
+                        "halted_at": 100.0,
+                        "escalated_until": 5000.0,
+                        "last_action_ts": 100.0,
+                    }
+                },
+            }
+        )
+
+        # 1. `sysadmin status --audit-path X` reads sibling state.json
+        with patch.object(sys, "argv", ["sysadmin", "status", "--audit-path", str(audit_path), "--json"]):
+            cli.main()
+        status_out = json.loads(capsys.readouterr().out)
+        assert Path(status_out["state_path"]) == sibling_state
+        assert len(status_out["active_halts"]) == 1
+
+        # 2. `sysadmin incidents --audit-path X --with-forensics` reads sibling forensics/
+        with patch.object(
+            sys,
+            "argv",
+            ["sysadmin", "incidents", "--audit-path", str(audit_path), "--days", "0", "--with-forensics", "--json"],
+        ):
+            cli.main()
+        inc_out = json.loads(capsys.readouterr().out)
+        assert inc_out["incidents"][0]["forensics"]["available"] is True
+        assert "up 10 days" in inc_out["incidents"][0]["forensics"]["probes_excerpt"]["uptime"]
+
+        # 3. `sysadmin metrics --audit-path X` reads sibling state.json
+        with patch.object(sys, "argv", ["sysadmin", "metrics", "--audit-path", str(audit_path)]):
+            cli.main()
+        metrics_out = capsys.readouterr().out
+        assert "sysadmin_active_halts 1" in metrics_out
+
+        # 4. `sysadmin ack systemd:nginx.service --audit-path X` clears halt in sibling state.json
+        with (
+            patch.object(
+                sys,
+                "argv",
+                ["sysadmin", "ack", "systemd:nginx.service", "--audit-path", str(audit_path)],
+            ),
+            pytest.raises(SystemExit) as exc,
+        ):
+            cli.main()
+        assert exc.value.code == 0
+        capsys.readouterr()
+        assert store.load()["targets"]["systemd:nginx.service"]["halted"] is False
+
+        # 5. `sysadmin list-actions --env-file ... --pkg-manager dnf` respects AppConfig & pkg_manager
+        env_file = tmp_path / "list.env"
+        env_file.write_text("SYSADMIN_ALLOWED_SERVICES=caddy.service\n", encoding="utf-8")
+        with patch.object(
+            sys,
+            "argv",
+            ["sysadmin", "list-actions", "--env-file", str(env_file), "--pkg-manager", "dnf"],
+        ):
+            cli.main()
+        list_out = capsys.readouterr().out
+        assert "/var/cache/dnf" in list_out
+        assert "caddy.service" in list_out
+
+
+class TestP25LinuxCIHardeningAndStateContention:
+    def test_ci_workflow_validates_doctor_json_ansible_packaging_and_multiprocess_state(self):
+        ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+
+        # doctor --json must NOT swallow crashes with `|| true`
+        assert "doctor --json || true" not in ci_text
+        for key in (
+            "service_user_journal_group",
+            "journalctl_kernel_access",
+            "env_file_permissions",
+            "sudoers_rules",
+            "llm_endpoint",
+            "package_manager",
+            "selinux_context",
+        ):
+            assert key in ci_text, f"CI doctor assertion missing check key: {key}"
+
+        # Ansible syntax check & native packaging / EL9-EL10-Fedora macro verification
+        assert "ansible-playbook --syntax-check" in ci_text
+        assert "build-packages.sh" in ci_text
+        assert "dpkg-deb --info" in ci_text
+        assert "rpmspec -P --define 'rhel 9'" in ci_text
+        assert "rpmspec -P --define 'rhel 10'" in ci_text
+        assert "rpmspec -P --define 'fedora 41'" in ci_text
+        # Multi-process state.json contention test in Linux containers
+        assert "resolve_incident_manually" in ci_text
+        assert "multiprocessing" in ci_text
+
+    def test_concurrent_state_json_ack_and_resolve_contention_preserves_all_updates(self, tmp_path):
+        import concurrent.futures
+
+        from sysadmin.services.chatops_service import ChatOpsManager
+        from sysadmin.services.resolution_service import resolve_incident_manually
+
+        state_path = tmp_path / "state.json"
+        audit_path = tmp_path / "audit.jsonl"
+        audit = AuditLogger(str(audit_path), mode="enforce")
+        audit.log_decision(
+            diag={"issue_detected": True, "issue_type": "service_crash", "severity": "critical"},
+            decision={"action": "escalate", "confidence": 0.9},
+            reason="crashed",
+            domain="systemd",
+            target="svc-res.service",
+            incident_id="inc-conc-1",
+        )
+        chatops = ChatOpsManager(telegram_bot_token="tok", telegram_chat_id="55501")
+        ticket = chatops.create_ticket(
+            incident_id="inc-conc-1",
+            domain="systemd",
+            target="svc-res.service",
+            diagnosis={"issue_detected": True, "issue_type": "service_crash", "severity": "critical"},
+            proposed_action="service_restart",
+            reason="crashed",
+            mode="enforce",
+            simulated=False,
+        )
+        store = StateStore(state_path)
+        targets = {
+            f"systemd:svc-{i}.service": {
+                "domain": "systemd",
+                "target": f"svc-{i}.service",
+                "halted": True,
+                "halt_reason": "exhausted",
+                "halted_at": 100.0,
+                "escalated_until": 5000.0,
+                "last_action_ts": 100.0,
+                "ack_seq": 0,
+            }
+            for i in range(6)
+        }
+        targets["systemd:svc-res.service"] = {
+            "domain": "systemd",
+            "target": "svc-res.service",
+            "halted": True,
+            "halt_reason": "exhausted",
+            "halted_at": 100.0,
+            "escalated_until": 5000.0,
+            "last_action_ts": 100.0,
+            "ack_seq": 0,
+        }
+        store.save({"version": 1, "mode": "enforce", "targets": targets, "chatops": chatops.to_state_dict()})
+
+        def _ack(idx: int) -> bool:
+            ok, _ = StateStore(state_path).ack(f"systemd:svc-{idx}.service")
+            return ok
+
+        def _resolve() -> bool:
+            res = resolve_incident_manually(
+                ref=ticket.token,
+                reason="concurrent thread resolution",
+                actor="ops",
+                audit_path=audit_path,
+                state_path=state_path,
+                issue_type="service_config_error",
+                severity="critical",
+            )
+            return res.halt_cleared
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=7) as pool:
+            futs = [pool.submit(_ack, i) for i in range(6)]
+            futs.append(pool.submit(_resolve))
+            assert all(f.result(timeout=10) is True for f in futs)
+
+        final = store.load()
+        for i in range(6):
+            entry = final["targets"][f"systemd:svc-{i}.service"]
+            assert entry["halted"] is False
+            assert entry["ack_seq"] == 1
+            assert entry["last_action_ts"] == 0.0
+        res_entry = final["targets"]["systemd:svc-res.service"]
+        assert res_entry["halted"] is False
+        assert res_entry["ack_seq"] == 1
+        assert final["chatops"]["tickets"][ticket.token]["status"] == "resolved"
+        assert final["chatops"]["tickets"][ticket.token]["verified_issue_type"] == "service_config_error"

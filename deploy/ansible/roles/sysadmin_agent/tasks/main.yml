@@ -1,11 +1,39 @@
 ---
+- name: Determine distro-specific Python binary and package requirements
+  ansible.builtin.set_fact:
+    _sysadmin_is_el9: >-
+      {{
+        ansible_os_family == "RedHat"
+        and ansible_distribution != "Fedora"
+        and ((ansible_distribution_major_version | int) == 9)
+      }}
+    _sysadmin_effective_python_bin: >-
+      {{
+        sysadmin_agent_python_bin
+        if (sysadmin_agent_python_bin | default('') | length) > 0
+        else (
+          'python3.11'
+          if (
+            ansible_os_family == "RedHat"
+            and ansible_distribution != "Fedora"
+            and ((ansible_distribution_major_version | int) == 9)
+          )
+          else 'python3'
+        )
+      }}
+    _sysadmin_needs_git: >-
+      {{
+        sysadmin_agent_install_method == 'pip'
+        and (sysadmin_agent_pip_spec is search('^git\+'))
+      }}
+
 - name: Ensure prerequisite packages are installed (Debian/Ubuntu)
   ansible.builtin.apt:
-    name:
-      - python3
-      - python3-venv
-      - python3-pip
-      - sudo
+    name: >-
+      {{
+        ['python3', 'python3-venv', 'python3-pip', 'sudo']
+        + (['git'] if (_sysadmin_needs_git | bool) else [])
+      }}
     state: present
     update_cache: true
     cache_valid_time: 3600
@@ -13,11 +41,12 @@
 
 - name: Ensure prerequisite packages are installed (RHEL/Rocky/Alma/Fedora)
   ansible.builtin.dnf:
-    name:
-      - python3
-      - python3-pip
-      - sudo
-      - policycoreutils-python-utils
+    name: >-
+      {{
+        (['python3.11', 'python3.11-pip'] if (_sysadmin_is_el9 | bool) else ['python3', 'python3-pip'])
+        + ['sudo', 'policycoreutils-python-utils']
+        + (['git'] if (_sysadmin_needs_git | bool) else [])
+      }}
     state: present
   when: ansible_os_family == "RedHat"
 
@@ -56,9 +85,9 @@
   ansible.builtin.file:
     path: "{{ sysadmin_agent_metrics_dir }}"
     state: directory
-    owner: "{{ sysadmin_agent_user }}"
-    group: "{{ sysadmin_agent_group }}"
-    mode: "0755"
+    owner: "{{ sysadmin_agent_user if (sysadmin_agent_metrics_dir_manage_owner | bool) else omit }}"
+    group: "{{ sysadmin_agent_group if (sysadmin_agent_metrics_dir_manage_owner | bool) else omit }}"
+    mode: "{{ '0755' if (sysadmin_agent_metrics_dir_manage_owner | bool) else omit }}"
   when: sysadmin_agent_prometheus_enabled | bool
 
 - name: Copy local project source when install_method is local_copy
@@ -72,7 +101,7 @@
 
 - name: Create isolated Python virtual environment
   ansible.builtin.command:
-    cmd: "{{ sysadmin_agent_python_bin }} -m venv {{ sysadmin_agent_venv_dir }}"
+    cmd: "{{ _sysadmin_effective_python_bin }} -m venv {{ sysadmin_agent_venv_dir }}"
     creates: "{{ sysadmin_agent_venv_dir }}/bin/python"
   become: true
   become_user: "{{ sysadmin_agent_user }}"
@@ -101,31 +130,26 @@
   no_log: true
   notify: Restart sysadmin service
 
-- name: Generate distro-aware least-privilege sudoers staging file
+- name: Generate distro-aware least-privilege sudoers rules
   ansible.builtin.command:
     cmd: >-
       {{ sysadmin_agent_venv_dir }}/bin/sysadmin generate-sudoers
       --user {{ sysadmin_agent_user }}
       --domains {{ sysadmin_agent_domains | join(',') }}
       --allowed-services {{ sysadmin_agent_allowed_services | join(',') }}
+      {% if 'wifi' in sysadmin_agent_domains %}--interface {{ sysadmin_agent_wifi_interface }} --wifi-driver {{ sysadmin_agent_wifi_driver }}{% endif %}
       {% if sysadmin_agent_pkg_manager %}--pkg-manager {{ sysadmin_agent_pkg_manager }}{% endif %}
-      --output /tmp/sysadmin-agent.sudoers.staging
+  register: _sudoers_out
   changed_when: false
 
 - name: Validate and install least-privilege sudoers file via visudo
   ansible.builtin.copy:
-    src: /tmp/sysadmin-agent.sudoers.staging
+    content: "{{ _sudoers_out.stdout }}"
     dest: "{{ sysadmin_agent_sudoers_file }}"
-    remote_src: true
     owner: root
     group: root
     mode: "0440"
     validate: "/usr/sbin/visudo -cf %s"
-
-- name: Remove temporary sudoers staging file
-  ansible.builtin.file:
-    path: /tmp/sysadmin-agent.sudoers.staging
-    state: absent
 
 - name: Label virtualenv binaries with SELinux bin_t when SELinux is enabled
   when:

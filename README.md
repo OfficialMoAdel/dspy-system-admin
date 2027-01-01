@@ -8,7 +8,7 @@ By default (`v2.0.0`), the agent monitors **`systemd` services** and **disk spac
 
 ## Key Features
 
-* **Single-LLM Diagnosis + Deterministic `PolicyEngine`:** Runs a single structured DSPy call (`IncidentDiagnoser`) per sustained anomaly, then delegates action selection, whitelist checks, tier progression, and escalation strictly to deterministic Python (`sysadmin/policy.py`). Cross-domain hallucinations are structurally impossible.
+* **Single-LLM Diagnosis + Deterministic `PolicyEngine`:** Runs a single structured DSPy call (`IncidentDiagnoser`) per sustained anomaly, then delegates action selection, whitelist checks, tier progression, and escalation strictly to deterministic Python (`sysadmin/services/policy.py`). Cross-domain hallucinations are structurally impossible.
 * **Persistent State (`state.json`) & Operator Control:** Atomically persists attempt history, cooldowns, and escalation halts across daemon restarts. Halted targets stay halted past 30 minutes (sending exponential-backoff reminders without re-executing failed actions) until the target recovers or an operator runs `sysadmin ack <domain>:<target>`.
 * **Shadow Mode (`--shadow`) & Audit Reports (`sysadmin report`):** Run safely on production servers collecting real telemetry and logging `"would have executed <action>"` (`mode="shadow"`) with **zero `sudo` invocations**, then summarize accuracy and activity with `sysadmin report --days 7`.
 * **Preflight Self-Diagnostics (`sysadmin doctor`):** Read-only host check verifying the service user & `systemd-journal` group, `journalctl -k` access, `.env` `0600` permissions, `sudo -n -l` alignment, Ollama/LLM endpoint reachability, detected package manager, and SELinux `bin_t` labels — printing copy-paste fix commands for every `[FAIL]` or `[WARN]`.
@@ -16,7 +16,7 @@ By default (`v2.0.0`), the agent monitors **`systemd` services** and **disk spac
 * **Pre-Action Forensic Snapshots:** Before live remediation, captures a fast, bounded, `ENOSPC`-safe read-only snapshot under `artifacts/forensics/<incident_id>.json` (`0600`, retention-capped at 50 files) linked by `incident_id` in `audit.jsonl`.
 * **Config-Drift Gate:** Tracks SHA-256 checksums and mtimes of watched service config paths (e.g., `/etc/nginx`, `/etc/postgresql`). If a watched config file changed within the recent window (default 15 minutes) before a service failure, `PolicyEngine` deterministically blocks auto-restart and escalates immediately as a likely config/deployment regression.
 * **Cross-Domain Event Correlation:** Aggregates simultaneous or near-simultaneous incidents over a short configurable window (default `12s`) and enforces causal domain priority (`disk` remediation before `systemd` restarts), holding downstream service restarts while an upstream root-cause domain remains active or halted and linking related events via `correlation_id`.
-* **Human-in-the-Loop ChatOps Escalation:** Zero-port outbound Telegram & Slack interactive escalation alerts displaying diagnosis, sanitized forensic snapshot excerpt, and action buttons (**Approve & Execute**, **Snooze 1h**, **Resolved Manually + Reason**), plus `sysadmin resolve` CLI — feeding verified human resolution labels directly back into `audit_dataset.py` as clean ground truth for DSPy optimization.
+* **Human-in-the-Loop ChatOps Escalation:** Zero-port outbound two-way **Telegram** interactive escalation alerts displaying diagnosis, sanitized forensic snapshot excerpt, and action buttons (**Approve & Execute**, **Snooze 1h**, **Resolved Manually + Reason**), plus one-way **Slack** Block Kit escalation alerts with copy-paste `sysadmin resolve` commands (preserving HMAC-verified Slack interaction hooks as programmatic opt-in) and `sysadmin resolve` CLI — feeding verified human resolution labels directly back into `sysadmin/services/audit_dataset.py` as clean ground truth for DSPy optimization.
 * **Production Packaging, Ansible Role & Prometheus Textfile Metrics:** Ships a multi-host Ansible role (`deploy/ansible/`) handling `sysadmin-agent`, `0600` `.env`, `visudo`-validated `sudoers`, SELinux `bin_t`, and `systemd`, native `.deb`/`.rpm` packaging (`deploy/packaging/`), and zero-port Prometheus `.prom` textfile export (`sysadmin metrics` / `--metrics-path`).
 * **Prompt-Injection Hardening:** Strips ANSI/control characters from collected logs and wraps `recent_logs` inside explicit untrusted-data boundaries (`<<<BEGIN_UNTRUSTED_SYSTEM_LOGS ...>>>`).
 * **Multi-Distro Least-Privilege `sudoers`:** `sysadmin generate-sudoers` resolves absolute binary paths and detects `apt`, `dnf`, `yum`, `zypper`, or `pacman` automatically.
@@ -41,7 +41,7 @@ flowchart TD
     G -- Remediate --> J[ForensicCollector: pre-action snapshot]
     J --> K[SecureExecutor: whitelisted sudo -n]
     K --> L[Closed-Loop Plugin Verification + AuditLogger]
-    L --> M[audit_dataset.py -> sysadmin optimize]
+    L --> M[sysadmin/services/audit_dataset.py -> sysadmin optimize]
 ```
 
 ---
@@ -113,17 +113,18 @@ sudo chmod 600 /opt/dspy-system-admin/.env
 ### 3. Generate & Validate Least-Privilege `sudoers`
 
 ```bash
+TMP="$(mktemp)" && trap 'rm -f "$TMP"' EXIT
 sudo -u sysadmin-agent /opt/dspy-system-admin/.venv/bin/sysadmin generate-sudoers \
   --user sysadmin-agent \
   --domains systemd,disk \
   --allowed-services nginx.service,postgresql.service,docker.service \
-  --output /opt/dspy-system-admin/deploy/sysadmin.sudoers
+  --output "$TMP"
 
-sudo visudo -cf /opt/dspy-system-admin/deploy/sysadmin.sudoers
-sudo install -m 440 /opt/dspy-system-admin/deploy/sysadmin.sudoers /etc/sudoers.d/sysadmin
+sudo visudo -cf "$TMP"
+sudo install -m 440 -o root -g root "$TMP" /etc/sudoers.d/sysadmin
 ```
 
-*(Add `--domains systemd,disk,wifi` if deploying on a WiFi-managed Linux host.)*
+*(Add `--domains systemd,disk,wifi` if deploying on a WiFi-managed Linux host, or `--include-reload` to enable manual `sysadmin action service_reload`. See `deploy/sysadmin.sudoers` for the generator pointer.)*
 
 > **RHEL / Rocky / Alma / Fedora (SELinux Enforcing):**
 > ```bash
@@ -149,7 +150,7 @@ After validating decisions with `sysadmin report --mode shadow --days 7`, enable
 | `sysadmin daemon [options]` | Run the monitor daemon (default `--domains systemd,disk`; supports `--shadow`, `--dry-run`, `--simulate`, `--state-path`, `--forensics-dir`, `--deterministic-fallback`). |
 | `sysadmin status [--json]` | Show active plugins, cooldowns, active escalation halts, and recent incidents. |
 | `sysadmin ack <domain>:<target>\|all` | Acknowledge and clear an active escalation halt in `state.json`. |
-| `sysadmin resolve <ref> --reason "..."` | Record a verified human manual resolution label (feeds `audit_dataset.py` for DSPy optimization) and clear any active halt. |
+| `sysadmin resolve <ref> --reason "..."` | Record a verified human manual resolution label (feeds `sysadmin/services/audit_dataset.py` for DSPy optimization) and clear any active halt. |
 | `sysadmin report [--days 7] [--mode shadow]` | Summarize diagnoses, shadow would-have-executed actions, verifications, MTTR, LLM latency (`p95`), and escalations. |
 | `sysadmin incidents [--domain ...] [--json]` | Read-only constrained query over correlated `audit.jsonl` incident timelines and optional forensic snapshots (`--with-forensics`). |
 | `sysadmin metrics [--output <file.prom>]` | Export zero-port Prometheus `node_exporter` textfile collector metrics from `audit.jsonl` and `state.json`. |
@@ -181,7 +182,7 @@ After validating decisions with `sysadmin report --mode shadow --days 7`, enable
 │   ├── ansible/               # Multi-host Ansible role (`sysadmin_agent`) + example playbook
 │   ├── packaging/             # Native `.deb` & `.rpm` packaging specs + build script
 │   ├── sysadmin.service
-│   └── sysadmin.sudoers
+│   └── sysadmin.sudoers       # Pointer to `sysadmin generate-sudoers` (no stale static rules)
 ├── tests/                     # Comprehensive offline pytest suite
 ├── pyproject.toml             # PEP 621 project metadata (v2.0.0)
 └── README.md

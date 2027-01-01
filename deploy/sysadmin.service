@@ -4,16 +4,21 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-Type=simple
+Type=notify
+WatchdogSec=180
 User=sysadmin-agent
 Group=sysadmin-agent
 WorkingDirectory=/opt/dspy-system-admin
-ExecStart=/opt/dspy-system-admin/.venv/bin/sysadmin daemon --domains systemd,disk --env-file /opt/dspy-system-admin/.env --audit-path /opt/dspy-system-admin/artifacts/audit.jsonl
+ExecStart=/opt/dspy-system-admin/.venv/bin/sysadmin daemon --shadow --env-file /opt/dspy-system-admin/.env --audit-path /opt/dspy-system-admin/artifacts/audit.jsonl
 Restart=on-failure
 RestartSec=10
 # Do NOT set NoNewPrivileges=yes, because sudo -n requires privilege elevation for whitelisted commands.
 PrivateTmp=yes
 ProtectHome=yes
+# Optional extra hardening (verify on target Linux systemd host with `sudo -n` / `wifi` before enabling):
+# ProtectControlGroups=yes
+# RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+# ProtectKernelTunables=yes
 
 [Install]
 WantedBy=multi-user.target

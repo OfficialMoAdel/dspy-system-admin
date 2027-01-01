@@ -17,3 +17,10 @@ ansible-playbook -i inventory.ini deploy/ansible/playbook.yml \
   -e "sysadmin_agent_shadow_mode=true" \
   -e "sysadmin_agent_prometheus_enabled=true"
 ```
+
+## Multi-Host Telegram Fleet Notes
+
+* **Group/Supergroup Chats (`chat_id < 0`):** Always set `sysadmin_agent_telegram_allowed_users` to an explicit list of authorized Telegram numeric user IDs. When `SYSADMIN_TELEGRAM_ALLOWED_USERS` is empty in a group chat, interactive actions (`approve`, `snooze`, `/resolve`) fail closed.
+* **Two-Way HITL vs. Shared Send-Only Channel:** Telegram allows only one `getUpdates` poller per bot token (`409 Conflict` otherwise).
+  * For **two-way interactive approvals** across a fleet, assign a dedicated BotFather token per host in `host_vars/<host>.yml`.
+  * For a **shared fleet alert channel** using one bot token across multiple hosts, set `sysadmin_agent_telegram_poll: false` (`SYSADMIN_TELEGRAM_POLL=false`) so hosts skip `getUpdates` and emit one-way alerts with copy-paste `sysadmin resolve` commands.
