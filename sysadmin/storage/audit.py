@@ -11,6 +11,7 @@ import weakref
 from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 from ..shared.atomic_io import exclusive_file_lock, is_posix, sanitize_utf8_with_bytes
 
@@ -188,6 +189,8 @@ class AuditLogger:
         cmds: Sequence[Sequence[str]] | Sequence[str],
         reason: str,
         *,
+        domain: str | None = None,
+        target: str | None = None,
         incident_id: str | None = None,
     ):
         """Log intended command(s) prior to execution."""
@@ -197,17 +200,19 @@ class AuditLogger:
             else [" ".join(c) for c in cmds]  # type: ignore[arg-type]
         )
 
-        self._write(
-            {
-                "event": "intent",
-                "action": action,
-                "params": params,
-                "cmds": cmd_strings,
-                "cmd": cmd_strings[0] if cmd_strings else "",
-                "reason": reason,
-            },
-            incident_id=incident_id,
-        )
+        record: dict[str, Any] = {
+            "event": "intent",
+            "action": action,
+            "params": params,
+            "cmds": cmd_strings,
+            "cmd": cmd_strings[0] if cmd_strings else "",
+            "reason": reason,
+        }
+        if domain is not None:
+            record["domain"] = domain
+        if target is not None:
+            record["target"] = target
+        self._write(record, incident_id=incident_id)
 
     def log_action(
         self,
@@ -366,12 +371,26 @@ class AuditLogger:
             record["correlation_id"] = correlation_id
         self._write(record, incident_id=incident_id)
 
-    def log_error(self, stage: str, error: str, *, incident_id: str | None = None):
+    def log_error(
+        self,
+        stage: str,
+        error: str,
+        *,
+        domain: str | None = None,
+        target: str | None = None,
+        incident_id: str | None = None,
+    ):
         """Log runtime errors without crashing the daemon."""
-        self._write(
-            {"event": "error", "stage": stage, "error": error[:MAX_STDERR_LEN]},
-            incident_id=incident_id,
-        )
+        record: dict[str, Any] = {
+            "event": "error",
+            "stage": stage,
+            "error": error[:MAX_STDERR_LEN],
+        }
+        if domain is not None:
+            record["domain"] = domain
+        if target is not None:
+            record["target"] = target
+        self._write(record, incident_id=incident_id)
 
     def log_shadow_action(
         self,

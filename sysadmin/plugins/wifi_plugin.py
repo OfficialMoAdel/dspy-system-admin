@@ -11,7 +11,7 @@ from ..config.constants import (
     REMEDIATION_TIERS,
 )
 from ..shared.log_collector import LogCollector, SimulatedLogCollector
-from .base import DomainPlugin, HealthCandidate, IncidentEvent, PluginVerification
+from .base import DomainPlugin, HealthCandidate, HealthCheckResult, IncidentEvent, PluginVerification
 from .monitor import NetworkMonitor, SimulatedNetworkMonitor
 from .verifier import NetworkVerifier, SimulatedNetworkVerifier
 
@@ -53,18 +53,40 @@ class WiFiPlugin(DomainPlugin):
             self.log_collector = LogCollector(iface=iface)
             self.verifier = NetworkVerifier(monitor=self.monitor, gateway=gateway)
 
-    def check_health(self) -> list[HealthCandidate]:
-        m = self.monitor.collect()
-        if not self.monitor.check_sample(m):
-            return []
-        return [
-            HealthCandidate(
-                domain=self.name,
-                target=m.interface,
-                metrics=m.to_dict(),
-                auto_remediate_allowed=True,
+    def check_health_detailed(self) -> HealthCheckResult:
+        m, poll_ok = self.monitor.collect_detailed()
+        if not poll_ok:
+            return HealthCheckResult(
+                triggered_candidates=[],
+                anomalous_targets=set(),
+                poll_ok=False,
+                failed_targets={self.iface},
             )
-        ]
+        anomalous, triggered = self.monitor.check_sample_detailed(m)
+        anomalous_targets = {m.interface} if anomalous else set()
+        if not triggered:
+            return HealthCheckResult(
+                triggered_candidates=[],
+                anomalous_targets=anomalous_targets,
+                poll_ok=True,
+                failed_targets=set(),
+            )
+        return HealthCheckResult(
+            triggered_candidates=[
+                HealthCandidate(
+                    domain=self.name,
+                    target=m.interface,
+                    metrics=m.to_dict(),
+                    auto_remediate_allowed=True,
+                )
+            ],
+            anomalous_targets=anomalous_targets,
+            poll_ok=True,
+            failed_targets=set(),
+        )
+
+    def check_health(self) -> list[HealthCandidate]:
+        return self.check_health_detailed().triggered_candidates
 
     def collect_context(self, candidate: HealthCandidate) -> IncidentEvent:
         logs = candidate.precollected_logs if candidate.precollected_logs is not None else self.log_collector.collect()

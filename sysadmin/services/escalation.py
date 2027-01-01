@@ -15,7 +15,7 @@ from ..config.constants import (
     DEFAULT_MAX_ESCALATION_ATTEMPTS,
     REMEDIATION_TIERS,
 )
-from ..shared.audit_io import parse_non_negative_float
+from ..shared.audit_io import parse_non_negative_float, parse_non_negative_int
 from ..shared.http import validate_http_url
 
 log = logging.getLogger(__name__)
@@ -23,15 +23,6 @@ log = logging.getLogger(__name__)
 MAX_REMINDER_INTERVAL = 86400.0  # Cap exponential reminder backoff at 24h
 MAX_REMINDER_COUNT = 1_000_000  # Upper bound for loaded reminder_count against tampered state
 _MAX_BACKOFF_SHIFT = 30  # 2**30 > MAX_REMINDER_INTERVAL for all valid cooldowns; prevents float OverflowError
-
-
-def _safe_non_negative_int(raw: Any) -> int:
-    if raw is None or isinstance(raw, bool):
-        return 0
-    try:
-        return max(0, int(raw))
-    except (TypeError, ValueError, OverflowError):
-        return 0
 
 
 @dataclass
@@ -89,6 +80,7 @@ class RemediationTracker:
         self._halt_reason: str = ""
         self._halted_at: float = 0.0
         self._reminder_count: int = 0
+        self._ack_seq: int = 0
 
     def _prune(self, now: float) -> None:
         cutoff = now - self.window_seconds
@@ -138,6 +130,14 @@ class RemediationTracker:
     @property
     def reminder_count(self) -> int:
         return self._reminder_count
+
+    @property
+    def ack_seq(self) -> int:
+        return self._ack_seq
+
+    @ack_seq.setter
+    def ack_seq(self, value: int) -> None:
+        self._ack_seq = max(0, int(value))
 
     def is_escalated(self, now: float | None = None) -> bool:
         ts = time.time() if now is None else now
@@ -253,6 +253,7 @@ class RemediationTracker:
             "halted_at": float(self._halted_at),
             "escalated_until": float(self._escalated_until),
             "reminder_count": int(self._reminder_count),
+            "ack_seq": int(self._ack_seq),
         }
 
     def load_state_dict(self, data: dict[str, Any]) -> None:
@@ -267,7 +268,11 @@ class RemediationTracker:
         self._halt_reason = str(data.get("halt_reason", "") or "")
         self._halted_at = parse_non_negative_float(data.get("halted_at")) or 0.0
         self._escalated_until = parse_non_negative_float(data.get("escalated_until")) or 0.0
-        self._reminder_count = min(_safe_non_negative_int(data.get("reminder_count")), MAX_REMINDER_COUNT)
+        self._reminder_count = min(
+            parse_non_negative_int(data.get("reminder_count"), 0),
+            MAX_REMINDER_COUNT,
+        )
+        self._ack_seq = parse_non_negative_int(data.get("ack_seq"), 0)
 
 
 def validate_webhook_url(url: str) -> bool:

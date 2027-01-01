@@ -205,6 +205,9 @@ class EventCorrelator:
         unhealthy_targets: set[str],
         halted_targets: set[str],
         now: float,
+        *,
+        poll_ok: bool = True,
+        failed_targets: set[str] | None = None,
     ) -> None:
         """Synchronize root-cause domain state with latest health poll & persisted escalation halts."""
         if not self.is_root_cause_domain(domain):
@@ -220,11 +223,16 @@ class EventCorrelator:
                     reason="active escalation halt",
                 )
 
-        # Any previously active root-cause target that is neither unhealthy nor halted is now resolved
+        # Do not resolve active root causes if the domain collector failed
+        if not poll_ok:
+            return
+
+        failed = failed_targets or set()
+        # Any previously active root-cause target that is healthy (not anomalous, halted, or failed) is resolved
         for dom, tgt in list(self._active_roots):
             if dom != domain:
                 continue
-            if tgt not in unhealthy_targets and tgt not in halted_targets:
+            if tgt not in unhealthy_targets and tgt not in halted_targets and tgt not in failed:
                 self.mark_root_resolved(dom, tgt, now)
 
     def partition_and_prioritize(
@@ -306,6 +314,8 @@ class EventCorrelator:
         now: float,
         *,
         polled_healthy_domains: set[str] | None = None,
+        anomalous_by_domain: dict[str, set[str]] | None = None,
+        failed_targets_by_domain: dict[str, set[str]] | None = None,
     ) -> tuple[list[ScheduledCandidate], list[HeldCandidate], list[PendingCandidate]]:
         """Evaluate downstream candidates AFTER Phase A root-cause processing completes.
 
@@ -336,9 +346,16 @@ class EventCorrelator:
 
         # Drop pending candidates that self-recovered on a clean poll of their domain
         if polled_healthy_domains:
+            anom_map = anomalous_by_domain or {}
+            fail_map = failed_targets_by_domain or {}
             for key in list(self._pending):
-                dom, _tgt = key
-                if dom in polled_healthy_domains and key not in incoming_keys:
+                dom, tgt = key
+                if (
+                    dom in polled_healthy_domains
+                    and key not in incoming_keys
+                    and tgt not in anom_map.get(dom, ())
+                    and tgt not in fail_map.get(dom, ())
+                ):
                     self._pending.pop(key, None)
                     self._hold_log_state.pop(key, None)
 

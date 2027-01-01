@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -428,7 +430,7 @@ class TestPhase1SecurityHardening:
     def test_http_helpers_reject_non_http_schemes_and_strip_whitespace(self):
         from sysadmin.shared import http
 
-        with patch("sysadmin.shared.http.urllib.request.urlopen") as mock_open:
+        with patch("sysadmin.shared.http._open_http") as mock_open:
             status, detail = http.http_get_text("file:///etc/passwd")
             assert status == 0
             assert "invalid url" in detail
@@ -458,11 +460,11 @@ class TestPhase1SecurityHardening:
 
         captured_urls: list[str] = []
 
-        def fake_urlopen(req, timeout=None):
+        def fake_urlopen(req, timeout=None, allow_safe_redirects=False):
             captured_urls.append(req.full_url)
             return _FakeResp()
 
-        with patch("sysadmin.shared.http.urllib.request.urlopen", side_effect=fake_urlopen):
+        with patch("sysadmin.shared.http._open_http", side_effect=fake_urlopen):
             assert http.http_get_text("  https://example.test/api/tags  ") == (200, '{"ok": true}')
             assert http.http_post_status("  https://example.test/hook  ", {"k": "v"}) == 200
             assert http.http_json_post("  https://example.test/json  ", {"k": "v"}) == (200, {"ok": True})
@@ -741,7 +743,7 @@ class TestPhase2CorrectnessAndResilience:
         # http_get_text redacts exception details containing secrets or query strings
         get_url = "https://ollama.example.test/api/tags?api_key=TOP_SECRET_KEY"
         with patch(
-            "sysadmin.shared.http.urllib.request.urlopen",
+            "sysadmin.shared.http._open_http",
             side_effect=RuntimeError(f"connection reset for {get_url}\x1b[32m"),
         ):
             status, detail = http.http_get_text(get_url)
@@ -891,5 +893,243 @@ class TestPhase2CorrectnessAndResilience:
         ):
             pass
         assert events == ["close", "callback"]
+
+
+class TestP06AtomicSudoersAndNoPredictableTmpPaths:
+    def test_no_predictable_tmp_sysadmin_sudoers_paths_in_deploy_or_sysadmin(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        ansible_tasks = (
+            repo_root / "deploy" / "ansible" / "roles" / "sysadmin_agent" / "tasks" / "main.yml"
+        ).read_text(encoding="utf-8")
+        assert "/tmp/sysadmin-agent.sudoers" not in ansible_tasks
+        assert 'content: "{{ _sudoers_out.stdout }}"' in ansible_tasks
+        assert 'validate: "/usr/sbin/visudo -cf %s"' in ansible_tasks
+
+        doctor_src = (repo_root / "sysadmin" / "services" / "doctor.py").read_text(encoding="utf-8")
+        assert "/tmp/sysadmin.sudoers" not in doctor_src
+        assert "mktemp" in doctor_src
+        assert "trap" in doctor_src
+
+        # No predictable /tmp/sysadmin* file paths anywhere under sysadmin/ or deploy/ansible/
+        for base_dir in (repo_root / "sysadmin", repo_root / "deploy" / "ansible"):
+            for path in base_dir.rglob("*"):
+                if path.is_file() and path.suffix in (".py", ".yml", ".yaml", ".j2", ".sh"):
+                    text = path.read_text(encoding="utf-8")
+                    assert "/tmp/sysadmin.sudoers" not in text, f"Predictable /tmp path found in {path}"
+                    assert "/tmp/sysadmin-agent.sudoers" not in text, f"Predictable /tmp path found in {path}"
+
+    def test_cli_generate_sudoers_output_uses_atomic_0600_write_on_mktemp_file(self, tmp_path):
+        import tempfile
+
+        from sysadmin.shared import atomic_io
+
+        fd, mktemp_path_str = tempfile.mkstemp(prefix="sudoers_test_", dir=str(tmp_path))
+        os.close(fd)
+        mktemp_path = Path(mktemp_path_str)
+
+        with (
+            patch.object(atomic_io, "write_text_atomic", wraps=atomic_io.write_text_atomic) as spy_write,
+            patch.object(
+                sys,
+                "argv",
+                [
+                    "sysadmin",
+                    "generate-sudoers",
+                    "--user",
+                    "sysadmin-agent",
+                    "--domains",
+                    "disk",
+                    "--output",
+                    str(mktemp_path),
+                ],
+            ),
+        ):
+            cli.main()
+
+        spy_write.assert_called_once()
+        _args, kwargs = spy_write.call_args
+        assert kwargs["mode"] == 0o600
+        assert kwargs["restrictive_create"] is True
+        assert kwargs["newline"] == "\n"
+        written = mktemp_path.read_text(encoding="utf-8")
+        assert "SYSADMIN_DISK" in written
+        assert "sysadmin-agent" in written
+
+        # Symlink target must NOT be followed (os.replace replaces the symlink itself)
+        victim = tmp_path / "victim.txt"
+        victim.write_text("UNTOUCHED", encoding="utf-8")
+        link_out = tmp_path / "sudoers_link"
+        try:
+            os.symlink(victim, link_out)
+        except OSError:
+            return
+        with patch.object(
+            sys,
+            "argv",
+            [
+                "sysadmin",
+                "generate-sudoers",
+                "--user",
+                "sysadmin-agent",
+                "--domains",
+                "disk",
+                "--output",
+                str(link_out),
+            ],
+        ):
+            cli.main()
+        assert victim.read_text(encoding="utf-8") == "UNTOUCHED"
+        assert not link_out.is_symlink()
+        assert "SYSADMIN_DISK" in link_out.read_text(encoding="utf-8")
+
+
+class TestP110AndP111HttpHardeningAndTargetRegexes:
+    def test_http_json_post_enforces_max_bytes_without_partial_json_parsing(self):
+        from sysadmin.shared import http
+
+        class _OversizedResp:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def read(self, n=-1):
+                data = b'{"ok": true, "blob": "' + (b"x" * 200) + b'"}'
+                return data if n < 0 else data[:n]
+
+        with (
+            patch("sysadmin.shared.http._open_http", return_value=_OversizedResp()),
+            pytest.raises(ValueError, match="Response exceeded max_bytes"),
+        ):
+            http.http_json_post("https://example.test/api", {"a": 1}, max_bytes=64)
+
+        # Exactly max_bytes succeeds cleanly
+        exact_payload = b'{"ok":true}'
+
+        class _ExactResp:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def read(self, n=-1):
+                return exact_payload if n < 0 else exact_payload[:n]
+
+        with patch("sysadmin.shared.http._open_http", return_value=_ExactResp()):
+            status, body = http.http_json_post(
+                "https://example.test/api", {"a": 1}, max_bytes=len(exact_payload)
+            )
+        assert status == 200
+        assert body == {"ok": True}
+
+    @pytest.mark.parametrize("status_code", [301, 302, 303, 307, 308])
+    def test_http_post_rejects_redirects_without_leaking_headers_or_bot_token(self, status_code):
+        import io
+        import urllib.error
+        import urllib.request
+
+        from sysadmin.shared import http
+
+        handler = http._NoRedirectHandler()
+        req = urllib.request.Request(
+            "https://api.telegram.org/bot12345:SECRET_BOT_TOKEN/sendMessage",
+            data=b'{"chat_id":"1"}',
+            headers={"Authorization": "Bearer SUPER_SECRET_TOKEN"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            handler.redirect_request(
+                req,
+                io.BytesIO(b""),
+                status_code,
+                "Redirect",
+                {"Location": "https://evil.example.test/steal"},
+                "https://evil.example.test/steal",
+            )
+        assert exc.value.code == status_code
+        redacted = http.redact_exception(
+            exc.value,
+            req.full_url,
+            secrets=("12345:SECRET_BOT_TOKEN", "SUPER_SECRET_TOKEN"),
+        )
+        assert "SECRET_BOT_TOKEN" not in redacted
+        assert "SUPER_SECRET_TOKEN" not in redacted
+        assert f"HTTP {status_code}" in redacted
+
+    def test_http_get_redirect_handler_blocks_cross_host_and_https_downgrade_but_allows_same_host(self):
+        import io
+        import urllib.error
+        import urllib.request
+
+        from sysadmin.shared import http
+
+        handler = http._SameHostNoDowngradeRedirectHandler()
+        https_req = urllib.request.Request("https://ollama.local/api/tags", method="GET")
+
+        # Cross-host redirect -> rejected
+        with pytest.raises(urllib.error.HTTPError) as exc_cross:
+            handler.redirect_request(
+                https_req,
+                io.BytesIO(b""),
+                302,
+                "Found",
+                {"Location": "https://evil.test/api/tags"},
+                "https://evil.test/api/tags",
+            )
+        assert exc_cross.value.code == 302
+
+        # HTTPS -> HTTP downgrade on same host -> rejected
+        with pytest.raises(urllib.error.HTTPError) as exc_down:
+            handler.redirect_request(
+                https_req,
+                io.BytesIO(b""),
+                301,
+                "Moved",
+                {"Location": "http://ollama.local/api/tags"},
+                "http://ollama.local/api/tags",
+            )
+        assert exc_down.value.code == 301
+
+        # Same-host HTTPS redirect -> allowed
+        new_req = handler.redirect_request(
+            https_req,
+            io.BytesIO(b""),
+            302,
+            "Found",
+            {"Location": "/v2/api/tags"},
+            "/v2/api/tags",
+        )
+        assert new_req is not None
+        assert new_req.full_url == "https://ollama.local/v2/api/tags"
+
+    def test_target_validation_regexes_reject_leading_hyphens_and_traversal_and_accept_valid_targets(self):
+        from sysadmin.plugins.monitor import NetworkMonitor
+        from sysadmin.shared.validation import SAFE_DRIVER_RE, SAFE_IFACE_RE, SAFE_SERVICE_RE
+
+        # Rejected leading hyphens and path traversal
+        for bad_iface in ("-foo", "--help", "..", "../etc", "eth0..1", ".eth0", ":0"):
+            assert SAFE_IFACE_RE.match(bad_iface) is None, f"Should reject iface {bad_iface!r}"
+            with pytest.raises(ValueError, match="Invalid WiFi interface"):
+                NetworkMonitor(bad_iface)
+
+        for bad_driver in ("-foo", "--remove", "_drv", ".."):
+            assert SAFE_DRIVER_RE.match(bad_driver) is None, f"Should reject driver {bad_driver!r}"
+
+        for bad_service in ("-foo.service", "--help.service", "..service", "a..b.service", "../etc.service"):
+            assert SAFE_SERVICE_RE.match(bad_service) is None, f"Should reject service {bad_service!r}"
+
+        # Accepted valid VLANs, aliases, drivers, and instanced units
+        for good_iface in ("wlP9s9", "eth0.100", "eth0:0", "br-lan0"):
+            assert SAFE_IFACE_RE.match(good_iface) is not None, f"Should accept iface {good_iface!r}"
+        for good_driver in ("mt7925e", "iwlwifi", "ath11k_pci", "rtw89-core"):
+            assert SAFE_DRIVER_RE.match(good_driver) is not None, f"Should accept driver {good_driver!r}"
+        for good_service in ("nginx.service", "nginx@site.service", "nginx@site.com.service", "pg-16.service"):
+            assert SAFE_SERVICE_RE.match(good_service) is not None, f"Should accept service {good_service!r}"
 
 

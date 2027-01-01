@@ -130,14 +130,59 @@ class LlmHealthGuard:
         self._fallback_diagnoser = fallback_diagnoser or FallbackDiagnoser()
         self._consecutive_failures: int = 0
         self._last_alert_ts: float = 0.0
+        self._backoff_until: float = 0.0
 
     @property
     def consecutive_failures(self) -> int:
         return self._consecutive_failures
 
+    @property
+    def backoff_until(self) -> float:
+        return self._backoff_until
+
+    def is_in_backoff(self, now: float | None = None) -> bool:
+        """Return True while the LLM circuit-breaker backoff window is open."""
+        ts = float(self._clock()) if now is None else float(now)
+        return self._backoff_until > 0.0 and ts < self._backoff_until
+
+    def backoff_remaining(self, now: float | None = None) -> float:
+        ts = float(self._clock()) if now is None else float(now)
+        return max(0.0, self._backoff_until - ts)
+
     def record_success(self) -> None:
-        """Reset consecutive LLM failure counter after a healthy diagnosis call."""
+        """Reset consecutive LLM failure counter and circuit-breaker backoff after a healthy call."""
         self._consecutive_failures = 0
+        self._backoff_until = 0.0
+
+    def try_fallback_plan(
+        self,
+        event: IncidentEvent,
+        plugin: DomainPlugin,
+        tracker: RemediationTracker,
+        *,
+        config_drift: ConfigDriftResult | None = None,
+        now: float | None = None,
+    ) -> tuple[DiagnosisResult, ActionDecision, str, bool] | None:
+        """Run opt-in deterministic fallback + PolicyEngine without calling the LLM."""
+        if not self._config.deterministic_fallback:
+            return None
+        ts = float(self._clock()) if now is None else float(now)
+        fallback_diag = self._fallback_diagnoser.diagnose(event)
+        if fallback_diag is None:
+            return None
+        fallback_plan = self._policy_engine.decide(
+            domain=event.domain,
+            target=event.target,
+            diagnosis=fallback_diag,
+            auto_remediate_allowed=event.auto_remediate_allowed,
+            attempt_history=tracker.failed_attempts(ts),
+            tiers=list(plugin.remediation_tiers),
+            max_attempts=self._config.max_escalation_attempts,
+            policy_note=event.policy_note,
+            config_drift=config_drift,
+        )
+        reason = f"[Deterministic Fallback - LLM unavailable] {fallback_plan.reason}"
+        return fallback_diag, fallback_plan.to_action_decision(), reason, True
 
     def handle_failure(
         self,
@@ -149,30 +194,35 @@ class LlmHealthGuard:
         *,
         config_drift: ConfigDriftResult | None = None,
     ) -> tuple[DiagnosisResult, ActionDecision, str, bool] | None:
-        """Track consecutive LLM errors, emit rate-limited ``llm_unavailable`` alert, and run opt-in fallback."""
+        """Track consecutive LLM errors, open threshold-gated backoff, emit alerts, and run opt-in fallback."""
         now = float(self._clock())
         self._consecutive_failures += 1
         err_text = str(error)
-        self._audit.log_error(f"agent:{event.domain}", err_text, incident_id=incident_id)
-
-        fallback_diag = (
-            self._fallback_diagnoser.diagnose(event) if self._config.deterministic_fallback else None
+        self._audit.log_error(
+            f"agent:{event.domain}",
+            err_text,
+            domain=event.domain,
+            target=event.target,
+            incident_id=incident_id,
         )
-        fallback_plan = None
-        if fallback_diag is not None:
-            fallback_plan = self._policy_engine.decide(
-                domain=event.domain,
-                target=event.target,
-                diagnosis=fallback_diag,
-                auto_remediate_allowed=event.auto_remediate_allowed,
-                attempt_history=tracker.failed_attempts(now),
-                tiers=list(plugin.remediation_tiers),
-                max_attempts=self._config.max_escalation_attempts,
-                policy_note=event.policy_note,
-                config_drift=config_drift,
-            )
+
+        fallback_result = self.try_fallback_plan(
+            event,
+            plugin,
+            tracker,
+            config_drift=config_drift,
+            now=now,
+        )
 
         if self._consecutive_failures >= self._config.llm_failure_threshold:
+            if self._config.llm_backoff_base > 0.0 and self._config.llm_backoff_max > 0.0:
+                exponent = min(self._consecutive_failures - self._config.llm_failure_threshold, 10)
+                delay = min(
+                    self._config.llm_backoff_base * (2**exponent),
+                    self._config.llm_backoff_max,
+                )
+                self._backoff_until = now + delay
+
             cooldown_elapsed = (
                 self._last_alert_ts <= 0.0
                 or (now - self._last_alert_ts) >= self._config.llm_alert_cooldown
@@ -195,11 +245,8 @@ class LlmHealthGuard:
                     consecutive_failures=self._consecutive_failures,
                     error=err_text,
                     notified=alert.notified,
-                    fallback_action=fallback_plan.action if fallback_plan is not None else None,
+                    fallback_action=fallback_result[1].action if fallback_result is not None else None,
                     incident_id=incident_id,
                 )
 
-        if fallback_diag is not None and fallback_plan is not None:
-            reason = f"[Deterministic Fallback - LLM unavailable] {fallback_plan.reason}"
-            return fallback_diag, fallback_plan.to_action_decision(), reason, True
-        return None
+        return fallback_result

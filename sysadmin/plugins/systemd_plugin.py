@@ -18,7 +18,7 @@ from ..config.constants import (
 from ..shared.log_collector import sanitize_untrusted_logs
 from ..shared.units import KNOWN_UNIT_SUFFIXES as KNOWN_UNIT_SUFFIXES
 from ..shared.units import normalize_unit_name as normalize_unit_name
-from .base import DomainPlugin, HealthCandidate, IncidentEvent, PluginVerification
+from .base import DomainPlugin, HealthCandidate, HealthCheckResult, IncidentEvent, PluginVerification
 
 log = logging.getLogger(__name__)
 
@@ -128,8 +128,8 @@ class SystemdPlugin(DomainPlugin):
             log.debug("systemd command %s unavailable: %s", cmd[0], e)
             return -1, ""
 
-    def list_failed_units(self) -> list[str]:
-        """Return all failed systemd service unit names (excluding ignored_units)."""
+    def _list_failed_units_checked(self) -> tuple[bool, list[str]]:
+        """Return ``(poll_ok, failed_units)`` for all failed systemd services (excluding ignored_units)."""
         rc, out = self._run_cmd(
             [
                 "systemctl",
@@ -141,7 +141,7 @@ class SystemdPlugin(DomainPlugin):
             ]
         )
         if rc != 0:
-            return []
+            return False, []
         units: list[str] = []
         for line in out.splitlines():
             parts = line.split()
@@ -150,10 +150,15 @@ class SystemdPlugin(DomainPlugin):
             unit = normalize_unit_name(parts[0])
             if unit not in self.ignored_units:
                 units.append(unit)
+        return True, units
+
+    def list_failed_units(self) -> list[str]:
+        """Return all failed systemd service unit names (excluding ignored_units)."""
+        _ok, units = self._list_failed_units_checked()
         return units
 
-    def list_auto_restart_units(self) -> list[str]:
-        """Return systemd services currently in activating/auto-restart state (potential crash loops)."""
+    def _list_auto_restart_units_checked(self) -> tuple[bool, list[str]]:
+        """Return ``(poll_ok, auto_restart_units)`` for services in activating/auto-restart state."""
         rc, out = self._run_cmd(
             [
                 "systemctl",
@@ -165,7 +170,7 @@ class SystemdPlugin(DomainPlugin):
             ]
         )
         if rc != 0:
-            return []
+            return False, []
         units: list[str] = []
         for line in out.splitlines():
             parts = line.split()
@@ -175,20 +180,30 @@ class SystemdPlugin(DomainPlugin):
             sub_state = parts[3].strip().lower()
             if sub_state == "auto-restart" and unit not in self.ignored_units:
                 units.append(unit)
+        return True, units
+
+    def list_auto_restart_units(self) -> list[str]:
+        """Return systemd services currently in activating/auto-restart state (potential crash loops)."""
+        _ok, units = self._list_auto_restart_units_checked()
         return units
 
-    def get_unit_n_restarts(self, unit: str) -> int:
-        """Read only NRestarts for a candidate auto-restart unit."""
+    def _get_unit_n_restarts_checked(self, unit: str) -> tuple[bool, int]:
+        """Read ``NRestarts`` for an auto-restart unit, returning ``(ok, n_restarts)``."""
         rc, out = self._run_cmd(["systemctl", "show", unit, "-p", "NRestarts", "--value"])
         if rc != 0:
-            return 0
+            return False, 0
         raw = out.strip()
         if raw.startswith("NRestarts="):
             raw = raw.split("=", 1)[1].strip()
         try:
-            return int(raw)
+            return True, int(raw)
         except ValueError:
-            return 0
+            return True, 0
+
+    def get_unit_n_restarts(self, unit: str) -> int:
+        """Read only NRestarts for a candidate auto-restart unit."""
+        _ok, val = self._get_unit_n_restarts_checked(unit)
+        return val
 
     def inspect_unit(self, unit: str) -> dict:
         """Collect read-only systemctl properties for a single unit."""
@@ -274,10 +289,11 @@ class SystemdPlugin(DomainPlugin):
         self._last_n_restarts[unit] = n_restarts
         return prev is not None and n_restarts > prev
 
-    def check_health(self) -> list[HealthCandidate]:
-        """Cheap per-tick check: detects failed and crash-looping units without invoking journalctl."""
+    def check_health_detailed(self) -> HealthCheckResult:
+        """Cheap per-tick check preserving below-threshold anomalies and collector failures."""
         unhealthy_entries: list[dict] = []
         active_tracked: set[str] = set()
+        failed_targets: set[str] = set()
 
         if self.simulate:
             scenario = self._sim_scenarios[self._sim_index % len(self._sim_scenarios)]
@@ -301,7 +317,21 @@ class SystemdPlugin(DomainPlugin):
                     entry["unit"] = unit
                     unhealthy_entries.append(entry)
         else:
-            failed_units = self.list_failed_units()
+            failed_ok, failed_units = self._list_failed_units_checked()
+            auto_ok, auto_units = self._list_auto_restart_units_checked()
+            if not failed_ok or not auto_ok:
+                log.warning(
+                    "systemd collector error (failed_ok=%s, auto_restart_ok=%s); preserving failure counters",
+                    failed_ok,
+                    auto_ok,
+                )
+                return HealthCheckResult(
+                    triggered_candidates=[],
+                    anomalous_targets=set(),
+                    poll_ok=False,
+                    failed_targets=set(),
+                )
+
             seen: set[str] = set()
             for unit in failed_units:
                 seen.add(unit)
@@ -315,11 +345,15 @@ class SystemdPlugin(DomainPlugin):
                     }
                 )
 
-            for unit in self.list_auto_restart_units():
+            for unit in auto_units:
                 if unit in seen:
                     continue
                 active_tracked.add(unit)
-                n_restarts = self.get_unit_n_restarts(unit)
+                nr_ok, n_restarts = self._get_unit_n_restarts_checked(unit)
+                if not nr_ok:
+                    log.warning("systemctl show NRestarts failed for %s; preserving counters", unit)
+                    failed_targets.add(unit)
+                    continue
                 if self._evaluate_crash_loop_tick(unit, n_restarts):
                     unhealthy_entries.append(
                         {
@@ -341,8 +375,10 @@ class SystemdPlugin(DomainPlugin):
                 self._last_n_restarts.pop(tracked, None)
 
         candidates: list[HealthCandidate] = []
+        anomalous_targets: set[str] = set()
         for entry in unhealthy_entries:
             unit = normalize_unit_name(entry["unit"])
+            anomalous_targets.add(unit)
             count = self._failure_counts.get(unit, 0) + 1
             self._failure_counts[unit] = count
             log.warning(
@@ -370,7 +406,15 @@ class SystemdPlugin(DomainPlugin):
                     )
                 )
 
-        return candidates
+        return HealthCheckResult(
+            triggered_candidates=candidates,
+            anomalous_targets=anomalous_targets,
+            poll_ok=True,
+            failed_targets=failed_targets,
+        )
+
+    def check_health(self) -> list[HealthCandidate]:
+        return self.check_health_detailed().triggered_candidates
 
     def collect_context(self, candidate: HealthCandidate) -> IncidentEvent:
         """Lazily run `systemctl show` and `journalctl` ONLY for non-cooled-down triggered units."""

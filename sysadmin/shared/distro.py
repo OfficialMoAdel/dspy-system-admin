@@ -189,6 +189,7 @@ def generate_sudoers(
     pkg_manager: str | None = None,
     wifi_driver: str = "mt7925e",
     which_fn: Callable[[str], str | None] | None = None,
+    include_reload: bool = False,
 ) -> str:
     """Generate a least-privilege sudoers file with distro-accurate absolute binary paths."""
     clean_user = user.strip()
@@ -206,11 +207,13 @@ def generate_sudoers(
     if "wifi" in domain_set:
         if not clean_iface or not SAFE_IFACE_RE.match(clean_iface):
             raise ValueError(
-                f"Invalid WiFi interface '{iface}': must match ^[A-Za-z0-9_.:-]{{1,15}}$."
+                f"Invalid WiFi interface '{iface}': must start with an alphanumeric character, "
+                "contain no '..', and match ^(?!.*\\.\\.)[A-Za-z0-9][A-Za-z0-9_.:-]{0,14}$."
             )
         if not clean_driver or not SAFE_DRIVER_RE.match(clean_driver):
             raise ValueError(
-                f"Invalid WiFi kernel driver '{wifi_driver}': must match ^[A-Za-z0-9_-]{{1,64}}$."
+                f"Invalid WiFi kernel driver '{wifi_driver}': must start with an alphanumeric character "
+                "and match ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$."
             )
 
     validated_services: list[str] = []
@@ -258,6 +261,8 @@ def generate_sudoers(
         svc_cmds: list[str] = []
         for unit in validated_services:
             svc_cmds.append(f"{systemctl_bin} restart {unit}")
+            if include_reload:
+                svc_cmds.append(f"{systemctl_bin} reload {unit}")
         lines.extend(
             [
                 "# --- Systemd Domain (Hybrid: explicit service whitelist ONLY - NEVER use wildcards) ---",

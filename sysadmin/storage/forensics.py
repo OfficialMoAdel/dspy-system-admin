@@ -94,11 +94,34 @@ class ForensicCollector:
                 timeout=self.timeout,
             )
             out = (proc.stdout or "").strip()
-            if not out and proc.stderr:
-                out = proc.stderr.strip()
+            err = (proc.stderr or "").strip()
+            if not out and err:
+                return err[: self.max_section_chars]
+            if out and err:
+                err_summary = self._summarize_probe_stderr(cmd, err)
+                if err_summary:
+                    header = f"\n{err_summary}"
+                    if len(out) + len(header) <= self.max_section_chars:
+                        return out + header
+                    out_budget = max(0, self.max_section_chars - len(header))
+                    if out_budget > 0:
+                        return (out[:out_budget] + header)[: self.max_section_chars]
             return out[: self.max_section_chars]
         except Exception as e:
             return f"<probe unavailable: {e}>"[: self.max_section_chars]
+
+    @staticmethod
+    def _summarize_probe_stderr(cmd: list[str], err: str) -> str:
+        if cmd and cmd[0] == "du":
+            from ..plugins.disk_plugin import _extract_unreadable_du_paths
+
+            unreadable = _extract_unreadable_du_paths(err)
+            if unreadable:
+                return "[unreadable-dirs (likely root/service data)]\n" + "\n".join(unreadable)
+        err_lines = [ln.strip() for ln in err.splitlines() if ln.strip()][:5]
+        if not err_lines:
+            return ""
+        return "[stderr]\n" + "\n".join(err_lines)[:300]
 
     def _collect_probes(self, domain: str, target: str) -> dict[str, str]:
         if self.simulate:

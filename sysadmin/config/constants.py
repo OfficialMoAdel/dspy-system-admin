@@ -18,6 +18,9 @@ DEFAULT_OPENROUTER_BASE = "https://openrouter.ai/api/v1"
 DEFAULT_OLLAMA_HOST = "http://localhost:11434"
 DEFAULT_TEMPERATURE = 0.0
 DEFAULT_MAX_TOKENS = 4096
+DEFAULT_LLM_TIMEOUT = 30.0
+DEFAULT_LLM_MAX_RETRIES = 1
+GEPA_MIN_LLM_TIMEOUT = 120.0
 DEFAULT_COMPILED_AGENT_PATH = ""
 
 # Monitor, verification & escalation defaults
@@ -41,6 +44,8 @@ DEFAULT_ESCALATION_COOLDOWN = 1800.0
 DEFAULT_ESCALATION_WEBHOOK = ""
 DEFAULT_LLM_FAILURE_THRESHOLD = 3
 DEFAULT_LLM_ALERT_COOLDOWN = 900.0
+DEFAULT_LLM_BACKOFF_BASE = 30.0
+DEFAULT_LLM_BACKOFF_MAX = 300.0
 
 # Server-first default domains (v2.0.0); wifi is explicit opt-in via --domains wifi
 VALID_DOMAINS: tuple[str, ...] = ("systemd", "disk", "wifi")
@@ -91,6 +96,7 @@ class ActionSpec:
     auto_remediate: bool = True
     paired: bool = False
     dynamic_pkg_desc: bool = False
+    timeout_sec: int = 30
 
 
 ACTION_SPECS: dict[str, ActionSpec] = {
@@ -166,6 +172,7 @@ ACTION_SPECS: dict[str, ActionSpec] = {
         desc="Level 1: Restart a whitelisted systemd service",
         commands=(CommandTemplate("systemctl", "/usr/bin/systemctl", "restart {service}"),),
         allowed_targets=tuple(DEFAULT_ALLOWED_SERVICES),
+        timeout_sec=90,
     ),
     "service_reload": ActionSpec(
         name="service_reload",
@@ -176,6 +183,7 @@ ACTION_SPECS: dict[str, ActionSpec] = {
         desc="Manual CLI only: Reload configuration of a whitelisted systemd service",
         commands=(CommandTemplate("systemctl", "/usr/bin/systemctl", "reload {service}"),),
         allowed_targets=tuple(DEFAULT_ALLOWED_SERVICES),
+        timeout_sec=60,
     ),
     # --- Disk Domain (Safe bounded cleanup only) ---
     "journal_vacuum": ActionSpec(
@@ -186,6 +194,7 @@ ACTION_SPECS: dict[str, ActionSpec] = {
         desc="Level 1: Vacuum systemd journal logs down to 500M",
         commands=(CommandTemplate("journalctl", "/usr/bin/journalctl", "--vacuum-size=500M"),),
         allowed_targets=("/", "/var", "/var/log"),
+        timeout_sec=60,
     ),
     "pkg_cache_clean": ActionSpec(
         name="pkg_cache_clean",
@@ -196,6 +205,7 @@ ACTION_SPECS: dict[str, ActionSpec] = {
         commands=(CommandTemplate("", "", "", use_pkg_clean=True),),
         allowed_targets=("/", "/var", "/var/log"),
         dynamic_pkg_desc=True,
+        timeout_sec=90,
     ),
     "apt_clean": ActionSpec(
         name="apt_clean",
@@ -206,6 +216,7 @@ ACTION_SPECS: dict[str, ActionSpec] = {
         desc="Level 2 (legacy manual alias): Clean cached apt package archives (/var/cache/apt/archives)",
         commands=(CommandTemplate("apt-get", "/usr/bin/apt-get", "clean"),),
         allowed_targets=("/", "/var", "/var/log"),
+        timeout_sec=90,
     ),
 }
 

@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import logging
+import os
+import socket
 import threading
 import time
 import uuid
@@ -19,6 +21,8 @@ from ..config.constants import (
     DEFAULT_ESCALATION_WEBHOOK,
     DEFAULT_ESCALATION_WINDOW,
     DEFAULT_LLM_ALERT_COOLDOWN,
+    DEFAULT_LLM_BACKOFF_BASE,
+    DEFAULT_LLM_BACKOFF_MAX,
     DEFAULT_LLM_FAILURE_THRESHOLD,
     DEFAULT_MAX_ESCALATION_ATTEMPTS,
     DEFAULT_POLL_INTERVAL,
@@ -45,6 +49,27 @@ from .signatures import ActionDecision, DiagnosisResult
 from .target_state import OrchestratorRuntimeConfig, TargetStateCoordinator
 
 log = logging.getLogger(__name__)
+
+DEFAULT_WATCHDOG_SLICE_SEC = 5.0
+
+
+def sd_notify(state: str, *, socket_path: str | None = None) -> bool:
+    """Send a zero-dependency ``sd_notify`` datagram (e.g. ``READY=1``, ``WATCHDOG=1``) to ``NOTIFY_SOCKET``.
+
+    Returns ``True`` when a datagram was sent, or ``False`` when ``NOTIFY_SOCKET`` is unset,
+    ``AF_UNIX`` is unavailable, or the send fails (never raises).
+    """
+    addr = (socket_path if socket_path is not None else os.environ.get("NOTIFY_SOCKET", "")).strip()
+    if not addr or not state or not hasattr(socket, "AF_UNIX"):
+        return False
+    target: str = "\0" + addr[1:] if addr.startswith("@") else addr
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+            sock.sendto(state.encode("utf-8"), target)
+        return True
+    except OSError as exc:
+        log.debug("sd_notify(%r) failed on %s: %s", state, addr, exc)
+        return False
 
 ESCALATE_ONLY_ISSUE_TYPES: frozenset[str] = frozenset(
     issue_type
@@ -87,6 +112,8 @@ class MultiDomainOrchestrator:
         forensics: ForensicCollector | None = None,
         llm_failure_threshold: int = DEFAULT_LLM_FAILURE_THRESHOLD,
         llm_alert_cooldown: float = DEFAULT_LLM_ALERT_COOLDOWN,
+        llm_backoff_base: float = DEFAULT_LLM_BACKOFF_BASE,
+        llm_backoff_max: float = DEFAULT_LLM_BACKOFF_MAX,
         deterministic_fallback: bool = False,
         config_drift_gate: ConfigDriftGate | None = None,
         correlator: EventCorrelator | None = None,
@@ -97,6 +124,8 @@ class MultiDomainOrchestrator:
         clock: Callable[[], float] | None = None,
         runtime_config: OrchestratorRuntimeConfig | None = None,
         notifier: EscalationNotifier | None = None,
+        sd_notify_fn: Callable[[str], bool] | None = None,
+        watchdog_slice_sec: float = DEFAULT_WATCHDOG_SLICE_SEC,
     ) -> None:
         cfg = runtime_config or OrchestratorRuntimeConfig(
             interval=max(0.0, float(interval)),
@@ -112,6 +141,8 @@ class MultiDomainOrchestrator:
             halt_until_ack=bool(halt_until_ack),
             llm_failure_threshold=max(1, int(llm_failure_threshold)),
             llm_alert_cooldown=max(0.0, float(llm_alert_cooldown)),
+            llm_backoff_base=max(0.0, float(llm_backoff_base)),
+            llm_backoff_max=max(0.0, float(llm_backoff_max)),
             deterministic_fallback=bool(deterministic_fallback),
             correlation_window=correlation_window,
             enable_correlation=enable_correlation,
@@ -179,6 +210,8 @@ class MultiDomainOrchestrator:
         )
         self._running = False
         self._stop_event = threading.Event()
+        self._sd_notify_fn = sd_notify_fn
+        self._watchdog_slice_sec = max(0.05, float(watchdog_slice_sec))
         self._chatops_bridge = ChatOpsActionBridge(
             chatops=self.chatops,
             plugins=self.plugins,
@@ -193,7 +226,9 @@ class MultiDomainOrchestrator:
 
         if self.config_drift_gate is not None and "systemd" in self.plugins:
             systemd_plugin = self.plugins["systemd"]
-            watched_svcs = sorted(getattr(systemd_plugin, "allowed_services", ()) or ())
+            allowed_svcs = set(getattr(systemd_plugin, "allowed_services", ()) or ())
+            custom_svcs = set(getattr(self.config_drift_gate, "custom_services", ()) or ())
+            watched_svcs = sorted(allowed_svcs | custom_svcs)
             try:
                 self.config_drift_gate.prime(watched_svcs or None)
             except Exception as e:
@@ -207,6 +242,40 @@ class MultiDomainOrchestrator:
 
     def _now(self) -> float:
         return float(self._clock())
+
+    def _sd_notify_enabled(self) -> bool:
+        return self._sd_notify_fn is not None or bool(os.environ.get("NOTIFY_SOCKET", "").strip())
+
+    def _notify_systemd(self, state: str) -> bool:
+        if self._sd_notify_fn is not None:
+            try:
+                return bool(self._sd_notify_fn(state))
+            except Exception as exc:
+                log.debug("Custom sd_notify(%r) callback failed: %s", state, exc)
+                return False
+        return sd_notify(state)
+
+    def _ping_watchdog(self) -> None:
+        if self._sd_notify_enabled():
+            self._notify_systemd("WATCHDOG=1")
+
+    def _sleep_with_watchdog(self, seconds: float) -> None:
+        total = max(0.0, float(seconds))
+        if total <= 0.0 or self._stop_event.is_set():
+            return
+        if not self._sd_notify_enabled() or total <= self._watchdog_slice_sec:
+            self._stop_event.wait(timeout=total)
+            if not self._stop_event.is_set():
+                self._ping_watchdog()
+            return
+        deadline = time.monotonic() + total
+        while not self._stop_event.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                break
+            self._stop_event.wait(timeout=min(self._watchdog_slice_sec, remaining))
+            if not self._stop_event.is_set():
+                self._ping_watchdog()
 
     def _get_tracker(self, domain: str, target: str) -> RemediationTracker:
         return self._state_coordinator.get_tracker(domain, target)
@@ -476,12 +545,17 @@ class MultiDomainOrchestrator:
             event.target,
             dec.confidence,
         )
+        self._ping_watchdog()
+        exec_kwargs: dict[str, Any] = {"incident_id": incident_id}
+        if self._sd_notify_enabled():
+            exec_kwargs["heartbeat_cb"] = self._ping_watchdog
         exec_result = self.executor.execute_detailed(
             resolved_action,
             event.target,
             reason,
-            incident_id=incident_id,
+            **exec_kwargs,
         )
+        self._ping_watchdog()
         executed = exec_result.success
         post_exec_now = self._now()
         self._state_coordinator.record_action(event.domain, event.target, post_exec_now)
@@ -514,11 +588,29 @@ class MultiDomainOrchestrator:
             return "escalated"
 
         if executed and self.post_reset_sleep > 0 and not self._stop_event.is_set():
-            self._stop_event.wait(timeout=self.post_reset_sleep)
+            self._sleep_with_watchdog(self.post_reset_sleep)
 
         if self.skip_verify:
             tracker.record(resolved_action, executed=executed, recovered=executed, now=post_exec_now)
             self._persist_state(post_exec_now)
+            if not executed and tracker.should_escalate(post_exec_now):
+                esc_now = self._now()
+                esc_reason = (
+                    f"Exhausted {self.max_escalation_attempts} failed remediation attempts "
+                    f"for {event.domain}:{event.target} (--skip-verify)"
+                )
+                self._escalate_target(
+                    event,
+                    tracker,
+                    esc_reason,
+                    esc_now,
+                    incident_id,
+                    correlation_id=correlation_id,
+                    diag=diag,
+                    forensic_path=snap_path,
+                    proposed_action=resolved_action,
+                )
+                return "escalated"
             return "recovered" if executed else "unrecovered"
 
         ver = None
@@ -527,8 +619,16 @@ class MultiDomainOrchestrator:
                 ver = plugin.verify(event.target)
             except Exception as e:
                 log.exception("Verification failed for %s:%s", event.domain, event.target)
-                self.audit.log_error(f"verify:{event.domain}", str(e), incident_id=incident_id)
+                self.audit.log_error(
+                    f"verify:{event.domain}",
+                    str(e),
+                    domain=event.domain,
+                    target=event.target,
+                    incident_id=incident_id,
+                )
                 ver = None
+            finally:
+                self._ping_watchdog()
 
         recovered = bool(ver.recovered) if ver is not None else False
         verify_now = self._now()
@@ -674,21 +774,47 @@ class MultiDomainOrchestrator:
         config_drift = self._check_config_drift(event, incident_id)
 
         llm_latency_ms: float | None = None
-        diag_start = time.perf_counter()
-        try:
-            diag, dec, reason, used_policy = self._diagnose_and_plan(
-                event=event, plugin=plugin, tracker=tracker, prev_summary=prev_summary, config_drift=config_drift
-            )
-            llm_latency_ms = round((time.perf_counter() - diag_start) * 1000.0, 2)
-            self._llm_health_guard.record_success()
-        except Exception as e:
-            log.exception("Agent failed during %s:%s diagnosis", event.domain, event.target)
-            fallback_result = self._llm_health_guard.handle_failure(
-                event, plugin, tracker, e, incident_id, config_drift=config_drift
+        if self._llm_health_guard.is_in_backoff(now):
+            fallback_result = self._llm_health_guard.try_fallback_plan(
+                event,
+                plugin,
+                tracker,
+                config_drift=config_drift,
+                now=now,
             )
             if fallback_result is None:
-                return "llm_failed"
+                log.info(
+                    "Skipping LLM diagnosis for %s:%s during circuit-breaker backoff (%.0fs remaining)",
+                    event.domain,
+                    event.target,
+                    self._llm_health_guard.backoff_remaining(now),
+                )
+                return "llm_backoff"
             diag, dec, reason, used_policy = fallback_result
+        else:
+            self._ping_watchdog()
+            diag_start = time.perf_counter()
+            try:
+                diag, dec, reason, used_policy = self._diagnose_and_plan(
+                    event=event,
+                    plugin=plugin,
+                    tracker=tracker,
+                    prev_summary=prev_summary,
+                    config_drift=config_drift,
+                )
+                llm_latency_ms = round((time.perf_counter() - diag_start) * 1000.0, 2)
+                self._llm_health_guard.record_success()
+            except Exception as e:
+                log.exception("Agent failed during %s:%s diagnosis", event.domain, event.target)
+                fallback_result = self._llm_health_guard.handle_failure(
+                    event, plugin, tracker, e, incident_id, config_drift=config_drift
+                )
+                if fallback_result is None:
+                    self._ping_watchdog()
+                    return "llm_failed"
+                diag, dec, reason, used_policy = fallback_result
+            finally:
+                self._ping_watchdog()
 
         post_llm_now = self._now()
         self.audit.log_decision(
@@ -757,7 +883,12 @@ class MultiDomainOrchestrator:
                 plugin.name,
                 candidate.target,
             )
-            self.audit.log_error(f"collect:{plugin.name}", str(e))
+            self.audit.log_error(
+                f"collect:{plugin.name}",
+                str(e),
+                domain=plugin.name,
+                target=candidate.target,
+            )
             return False, "collect_error"
 
         outcome = self.handle_event(event, correlation_id=scheduled.correlation_id)
@@ -765,6 +896,10 @@ class MultiDomainOrchestrator:
 
     def run_once(self) -> int:
         handled = 0
+        # Sync external CLI acks/resolutions across all domains BEFORE Step 0 ChatOps polling/persistence
+        if not self._stop_event.is_set():
+            self._state_coordinator.sync_all_external_acks()
+
         # Step 0: Process any pending two-way ChatOps operator actions (Approve / Snooze / Resolve)
         if not self._stop_event.is_set() and self.chatops is not None:
             try:
@@ -772,28 +907,64 @@ class MultiDomainOrchestrator:
             except Exception as e:
                 log.warning("ChatOps poll failed (%s); continuing monitoring cycle", e)
 
+        if self._stop_event.is_set():
+            return handled
+
+        if self.config_drift_gate is not None:
+            try:
+                self.config_drift_gate.refresh_if_due(self._now())
+            except Exception as e:
+                log.warning("ConfigDriftGate periodic refresh failed (%s); continuing", e)
+
         all_candidates: list[HealthCandidate] = []
         polled_ok_domains: set[str] = set()
+        anomalous_by_domain: dict[str, set[str]] = {}
+        failed_by_domain: dict[str, set[str]] = {}
 
-        # Step 1: Cheap check_health() across ALL plugins first so cross-domain correlation sees every domain
+        # Step 1: Cheap check_health_detailed() across ALL plugins first so cross-domain correlation sees every domain
         for plugin in self.plugins.values():
             if self._stop_event.is_set():
                 break
             try:
-                candidates: list[HealthCandidate] = plugin.check_health()
+                health = plugin.check_health_detailed()
             except Exception as e:
                 log.exception("Plugin '%s' failed during health check", plugin.name)
-                self.audit.log_error(f"poll:{plugin.name}", str(e))
+                self.audit.log_error(f"poll:{plugin.name}", str(e), domain=plugin.name)
                 continue
 
-            polled_ok_domains.add(plugin.name)
-            unhealthy_targets = {c.target for c in candidates}
-            self._state_coordinator.check_halted_recovered(plugin, unhealthy_targets)
+            candidates = list(health.triggered_candidates)
+            unhealthy_targets = set(health.anomalous_targets) | {c.target for c in candidates}
+            failed_targets = set(health.failed_targets)
 
-            # Sync external acks for halted root-cause targets before checking root-cause health
-            halted_targets = self._state_coordinator.sync_all_external_acks(plugin.name)
+            if health.poll_ok:
+                polled_ok_domains.add(plugin.name)
+            anomalous_by_domain[plugin.name] = unhealthy_targets
+            failed_by_domain[plugin.name] = failed_targets
 
-            self.correlator.sync_root_health(plugin.name, unhealthy_targets, halted_targets, self._now())
+            # Sync external acks BEFORE checking halted recovery so CLI acks are never clobbered or double-cleared
+            self._state_coordinator.sync_all_external_acks(plugin.name)
+
+            self._state_coordinator.check_halted_recovered(
+                plugin,
+                unhealthy_targets,
+                poll_ok=health.poll_ok,
+                failed_targets=failed_targets,
+            )
+
+            halted_targets = {
+                tgt
+                for (dom, tgt), tr in self._state_coordinator.iter_trackers()
+                if dom == plugin.name and tr.halted
+            }
+
+            self.correlator.sync_root_health(
+                plugin.name,
+                unhealthy_targets,
+                halted_targets,
+                self._now(),
+                poll_ok=health.poll_ok,
+                failed_targets=failed_targets,
+            )
             all_candidates.extend(candidates)
 
         if self._stop_event.is_set():
@@ -831,12 +1002,15 @@ class MultiDomainOrchestrator:
 
         if self._stop_event.is_set():
             return handled
+        self._ping_watchdog()
 
         # Step 4: Phase B — Evaluate downstream candidates (hold while root cause active, or buffer in window)
         ready_b, held_b, buffering_b = self.correlator.evaluate_downstream(
             phase_b_raw,
             self._now(),
             polled_healthy_domains=polled_ok_domains,
+            anomalous_by_domain=anomalous_by_domain,
+            failed_targets_by_domain=failed_by_domain,
         )
 
         for pending in buffering_b:
@@ -872,6 +1046,7 @@ class MultiDomainOrchestrator:
         if self.metrics_exporter is not None:
             self.metrics_exporter.export()
 
+        self._ping_watchdog()
         return handled
 
     def run_loop(self, max_cycles: int = 0) -> None:
@@ -884,14 +1059,17 @@ class MultiDomainOrchestrator:
             self.runtime_config.mode_name,
             self.interval,
         )
+        if self._sd_notify_enabled():
+            self._notify_systemd("READY=1")
         while self._running and not self._stop_event.is_set():
+            self._ping_watchdog()
             self.run_once()
             cycles += 1
             if max_cycles > 0 and cycles >= max_cycles:
                 log.info("Reached max_cycles=%d, stopping multi-domain monitor", max_cycles)
                 break
             if self._running and self.interval > 0:
-                self._stop_event.wait(timeout=self.interval)
+                self._sleep_with_watchdog(self.interval)
 
     def stop(self) -> None:
         self._running = False

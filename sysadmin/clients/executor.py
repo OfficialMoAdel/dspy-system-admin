@@ -1,11 +1,12 @@
 """Secure executor for whitelisted tiered sudo commands across domains."""
 from __future__ import annotations
 
+import contextlib
 import logging
 import shlex
 import subprocess
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
 from ..config.constants import (
@@ -149,15 +150,58 @@ class SecureExecutor:
         built = self._build_cmds_for_target(action, iface)
         return built[1] if built is not None else None
 
-    def _run_single_cmd(self, cmd: list[str]) -> tuple[bool, int, str]:
+    def _run_single_cmd(
+        self,
+        cmd: list[str],
+        *,
+        timeout: float = 30.0,
+        heartbeat_cb: Callable[[], None] | None = None,
+        heartbeat_interval: float = 5.0,
+    ) -> tuple[bool, int, str]:
+        if heartbeat_cb is None:
+            try:
+                r = subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=timeout)
+                if r.returncode == 0:
+                    return True, 0, ""
+                return False, r.returncode, (r.stderr or "").strip()
+            except subprocess.TimeoutExpired as e:
+                return False, -1, f"Command timed out after {e.timeout}s"
+            except Exception as e:
+                return False, -1, str(e)
+
+        proc: subprocess.Popen[str] | None = None
         try:
-            r = subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=30)
-            if r.returncode == 0:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            deadline = time.monotonic() + max(0.001, float(timeout))
+            slice_sec = max(0.05, float(heartbeat_interval))
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    proc.kill()
+                    with contextlib.suppress(Exception):
+                        proc.communicate(timeout=5)
+                    return False, -1, f"Command timed out after {timeout}s"
+                try:
+                    _stdout, stderr = proc.communicate(timeout=min(slice_sec, remaining))
+                    break
+                except subprocess.TimeoutExpired:
+                    with contextlib.suppress(Exception):
+                        heartbeat_cb()
+            with contextlib.suppress(Exception):
+                heartbeat_cb()
+            if proc.returncode == 0:
                 return True, 0, ""
-            return False, r.returncode, (r.stderr or "").strip()
-        except subprocess.TimeoutExpired as e:
-            return False, -1, f"Command timed out after {e.timeout}s"
+            return False, int(proc.returncode or 1), (stderr or "").strip()
         except Exception as e:
+            if proc is not None and proc.poll() is None:
+                with contextlib.suppress(Exception):
+                    proc.kill()
+                    proc.communicate(timeout=5)
             return False, -1, str(e)
 
     def execute_detailed(
@@ -168,6 +212,7 @@ class SecureExecutor:
         *,
         automated: bool | None = None,
         incident_id: str | None = None,
+        heartbeat_cb: Callable[[], None] | None = None,
     ) -> ExecutionResult:
         """Execute a whitelisted action and return the structured ``ExecutionResult`` directly."""
         spec = get_action_spec(action)
@@ -195,7 +240,15 @@ class SecureExecutor:
             return result
 
         param_key, cmds = built
-        self.audit.log_intent(action, {param_key: target}, cmds, reason, incident_id=incident_id)
+        self.audit.log_intent(
+            action,
+            {param_key: target},
+            cmds,
+            reason,
+            domain=domain,
+            target=target,
+            incident_id=incident_id,
+        )
 
         if self.dry_run:
             for cmd in cmds:
@@ -216,13 +269,14 @@ class SecureExecutor:
             return result
 
         is_paired = bool(spec and spec.paired) and len(cmds) > 1
+        cmd_timeout = int(spec.timeout_sec) if spec is not None else 30
         recovered_step1 = False
 
         for idx, cmd in enumerate(cmds):
             if idx > 0 and self.step_delay > 0:
                 time.sleep(self.step_delay)
 
-            ok, rc, stderr = self._run_single_cmd(cmd)
+            ok, rc, stderr = self._run_single_cmd(cmd, timeout=cmd_timeout, heartbeat_cb=heartbeat_cb)
             if not ok and is_paired and idx > 0 and self.recovery_retries > 0:
                 log.warning(
                     "Paired recovery step %d failed for %s (%s); retrying up to %d time(s) to avoid leaving target degraded",
@@ -234,7 +288,7 @@ class SecureExecutor:
                 for _attempt in range(self.recovery_retries):
                     if self.step_delay > 0:
                         time.sleep(self.step_delay)
-                    ok, rc, stderr = self._run_single_cmd(cmd)
+                    ok, rc, stderr = self._run_single_cmd(cmd, timeout=cmd_timeout, heartbeat_cb=heartbeat_cb)
                     if ok:
                         recovered_step1 = True
                         log.info("Paired recovery step %d succeeded on retry for %s", idx, action)

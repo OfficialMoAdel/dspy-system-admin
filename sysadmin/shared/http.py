@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Iterable
@@ -111,6 +112,75 @@ def redact_exception(
     return f"{header}: {safe_msg}" if safe_msg else header
 
 
+DEFAULT_JSON_MAX_BYTES = 262144  # 256 KiB cap for outbound JSON API responses
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject all HTTP redirects on outbound POST requests to prevent header/token leakage."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"HTTP redirect ({code}) rejected",
+            headers,
+            fp,
+        )
+
+
+class _SameHostNoDowngradeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Allow same-host/same-port GET redirects only; reject cross-host and HTTPS->HTTP downgrades."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        if not validate_http_url(resolved):
+            raise urllib.error.HTTPError(
+                req.full_url,
+                code,
+                f"Unsafe HTTP redirect ({code}) to invalid URL rejected",
+                headers,
+                fp,
+            )
+        orig = urllib.parse.urlparse(req.full_url)
+        dest = urllib.parse.urlparse(resolved)
+        orig_host = (orig.hostname or "").lower()
+        dest_host = (dest.hostname or "").lower()
+        orig_port = orig.port or (443 if orig.scheme.lower() == "https" else 80)
+        dest_port = dest.port or (443 if dest.scheme.lower() == "https" else 80)
+        if orig_host != dest_host or orig_port != dest_port:
+            raise urllib.error.HTTPError(
+                req.full_url,
+                code,
+                f"Cross-host HTTP redirect ({code}) rejected",
+                headers,
+                fp,
+            )
+        if orig.scheme.lower() == "https" and dest.scheme.lower() != "https":
+            raise urllib.error.HTTPError(
+                req.full_url,
+                code,
+                f"HTTPS-to-HTTP downgrade redirect ({code}) rejected",
+                headers,
+                fp,
+            )
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+_SAFE_GET_OPENER = urllib.request.build_opener(_SameHostNoDowngradeRedirectHandler())
+
+
+def _open_http(
+    req: urllib.request.Request,
+    *,
+    timeout: float,
+    allow_safe_redirects: bool = False,
+):
+    """Open an outbound HTTP(S) request using a redirect-hardened urllib opener."""
+    opener = _SAFE_GET_OPENER if allow_safe_redirects else _NO_REDIRECT_OPENER
+    return opener.open(req, timeout=timeout)
+
+
 def http_post_status(
     url: str,
     payload: dict[str, Any],
@@ -119,8 +189,9 @@ def http_post_status(
 ) -> int:
     """POST JSON ``payload`` and return the HTTP status code without reading the response body.
 
+    Rejects all HTTP redirects (301/302/303/307/308) to prevent credential/token leakage.
     Raises ``ValueError`` for non-HTTP(S) URLs and ``urllib.error.HTTPError`` /
-    ``urllib.error.URLError`` on non-2xx or transport errors.
+    ``urllib.error.URLError`` on non-2xx, redirects, or transport errors.
     """
     if not validate_http_url(url):
         raise ValueError(f"Invalid or unsupported HTTP(S) URL: {redact_url(url)}")
@@ -129,7 +200,7 @@ def http_post_status(
         req_headers.update(headers)
     encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(url.strip(), data=encoded, headers=req_headers, method="POST")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with _open_http(req, timeout=timeout, allow_safe_redirects=False) as resp:
         return int(resp.status)
 
 
@@ -138,21 +209,26 @@ def http_json_post(
     payload: dict[str, Any],
     headers: dict[str, str] | None = None,
     timeout: float = 5.0,
+    max_bytes: int = DEFAULT_JSON_MAX_BYTES,
 ) -> tuple[int, dict[str, Any]]:
-    """POST JSON ``payload`` and return ``(status, parsed_json_dict)``.
+    """POST JSON ``payload`` and return ``(status, parsed_json_dict)`` with bounded response reads.
 
-    Raises ``ValueError`` for non-HTTP(S) URLs and ``urllib.error.HTTPError`` /
-    ``urllib.error.URLError`` on non-2xx or transport errors.
+    Rejects all HTTP redirects (301/302/303/307/308) and raises ``ValueError`` if the response
+    exceeds ``max_bytes`` (avoiding truncated JSON parsing or unbounded memory growth).
     """
     if not validate_http_url(url):
         raise ValueError(f"Invalid or unsupported HTTP(S) URL: {redact_url(url)}")
+    limit = max(1, int(max_bytes))
     req_headers = {"Content-Type": "application/json"}
     if headers:
         req_headers.update(headers)
     encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(url.strip(), data=encoded, headers=req_headers, method="POST")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = resp.read().decode("utf-8", errors="replace")
+    with _open_http(req, timeout=timeout, allow_safe_redirects=False) as resp:
+        raw_bytes = resp.read(limit + 1)
+        if len(raw_bytes) > limit:
+            raise ValueError(f"Response exceeded max_bytes ({limit})")
+        raw = raw_bytes.decode("utf-8", errors="replace")
         try:
             body = json.loads(raw) if raw.strip() else {}
             if not isinstance(body, dict):
@@ -168,7 +244,7 @@ def http_get_text(url: str, timeout: float = 3.0, max_bytes: int = 32768) -> tup
         return 0, f"invalid url: {redact_url(url)}"
     try:
         req = urllib.request.Request(url.strip(), method="GET")
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _open_http(req, timeout=timeout, allow_safe_redirects=True) as resp:
             body = resp.read(max_bytes).decode("utf-8", errors="replace")
             return int(resp.status), body
     except Exception as e:

@@ -1,20 +1,26 @@
 """Deterministic Config-Drift Gate (P3-1) tracking config mtimes & SHA-256 checksums."""
 from __future__ import annotations
 
+import errno
 import hashlib
 import logging
 import os
+import stat
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ..shared.units import normalize_unit_name
+
+if TYPE_CHECKING:
+    from ..config.settings import AppConfig
 
 log = logging.getLogger(__name__)
 
 DEFAULT_CONFIG_DRIFT_WINDOW = 900.0  # 15 minutes
+DEFAULT_CONFIG_DRIFT_REFRESH_INTERVAL = 60.0  # periodic stat-first baseline refresh
 DEFAULT_MAX_FILES_PER_PATH = 500
 DEFAULT_MAX_FILE_BYTES = 2 * 1024 * 1024  # 2 MiB hashing cap
 _FUTURE_MTIME_TOLERANCE_SEC = 60.0
@@ -96,6 +102,8 @@ class _FileFingerprint:
     mtime_ns: int
     size: int
     sha256: str | None
+    ino: int = 0
+    link_target: str | None = None
 
 
 def parse_config_drift_paths(
@@ -156,9 +164,15 @@ def parse_config_drift_paths(
     return result
 
 
-def _hash_file_sha256(path: Path, max_bytes: int) -> str | None:
+def _hash_file_sha256(
+    path: Path,
+    max_bytes: int,
+    *,
+    known_size: int | None = None,
+    on_permission_error: Callable[[Path, PermissionError], None] | None = None,
+) -> str | None:
     try:
-        size = path.stat().st_size
+        size = known_size if known_size is not None else path.stat().st_size
         if size > max_bytes:
             return None
         h = hashlib.sha256()
@@ -169,6 +183,10 @@ def _hash_file_sha256(path: Path, max_bytes: int) -> str | None:
                     break
                 h.update(chunk)
         return h.hexdigest()
+    except PermissionError as exc:
+        if on_permission_error is not None:
+            on_permission_error(path, exc)
+        return None
     except OSError:
         return None
 
@@ -220,18 +238,55 @@ class ConfigDriftGate:
         self._service_paths: dict[str, tuple[str, ...]] = {
             svc: tuple(paths) for svc, paths in merged.items()
         }
+        self._custom_services: tuple[str, ...] = tuple(sorted(custom.keys()))
 
         # State per watched root path
         self._initialized_roots: set[str] = set()
         self._root_files: dict[str, dict[str, _FileFingerprint]] = {}
+        self._root_last_scan_ts: dict[str, float] = {}
+        self._last_periodic_refresh_ts: float = 0.0
         # Active drift events per file_path -> (changed_at_epoch, change_type, sha256)
         self._drift_events: dict[str, tuple[float, str, str | None]] = {}
+        # Permission-denied watched paths discovered during scans
+        self._unreadable_paths: set[str] = set()
+        self._warned_unreadable: set[str] = set()
+
+    @property
+    def custom_services(self) -> tuple[str, ...]:
+        """Return configured custom service keys (including ``"*"`` if present)."""
+        return self._custom_services
+
+    @property
+    def unreadable_paths(self) -> tuple[str, ...]:
+        """Return sorted watched paths that failed with ``PermissionError`` during scanning."""
+        return tuple(sorted(self._unreadable_paths))
+
+    def _record_unreadable(self, path: Path | str, exc: PermissionError) -> None:
+        key = str(path)
+        self._unreadable_paths.add(key)
+        log.debug("ConfigDriftGate permission denied on %s: %s", key, exc)
+
+    def _emit_unreadable_warning(self) -> None:
+        new_paths = sorted(self._unreadable_paths - self._warned_unreadable)
+        if not new_paths:
+            return
+        self._warned_unreadable.update(new_paths)
+        preview = ", ".join(new_paths[:5])
+        extra = f" (+{len(new_paths) - 5} more)" if len(new_paths) > 5 else ""
+        log.warning(
+            "ConfigDriftGate cannot read %d watched config path(s) (PermissionError): %s%s",
+            len(new_paths),
+            preview,
+            extra,
+        )
 
     def _now(self) -> float:
         return float(self._clock())
 
     def paths_for_service(self, service: str) -> tuple[str, ...]:
         """Resolve watched config paths for `service`, handling instanced units (`foo@bar.service`)."""
+        if service.strip() == "*":
+            return self._service_paths.get("*", ())
         unit = normalize_unit_name(service)
         collected: list[str] = []
 
@@ -255,39 +310,187 @@ class ConfigDriftGate:
 
         return tuple(collected)
 
-    def _scan_root(self, root_str: str) -> dict[str, _FileFingerprint]:
+    def _scan_root(
+        self,
+        root_str: str,
+        *,
+        previous: Mapping[str, _FileFingerprint] | None = None,
+        stat_first: bool = False,
+    ) -> dict[str, _FileFingerprint]:
         root = Path(root_str).expanduser()
         files: dict[str, _FileFingerprint] = {}
 
         try:
-            exists = root.exists()
-        except OSError:
+            root_lst = os.lstat(root)
+        except FileNotFoundError:
             return files
-        if not exists:
+        except PermissionError as exc:
+            self._record_unreadable(root, exc)
+            return files
+        except OSError as exc:
+            log.debug("ConfigDriftGate skipping root %s: %s", root, exc)
             return files
 
-        def _record_file(fp: Path) -> None:
-            try:
-                st = fp.stat()
-            except OSError as e:
-                log.debug("ConfigDriftGate skipping unreadable %s: %s", fp, e)
+        def _record_entry(fp: Path, lst: os.stat_result | None = None) -> None:
+            fpath_str = str(fp)
+            prev_fp = previous.get(fpath_str) if previous is not None else None
+            if lst is None:
+                try:
+                    lst = os.lstat(fp)
+                except FileNotFoundError:
+                    return
+                except PermissionError as exc:
+                    self._record_unreadable(fp, exc)
+                    return
+                except OSError as exc:
+                    log.debug("ConfigDriftGate skipping unreadable %s: %s", fp, exc)
+                    return
+
+            if stat.S_ISLNK(lst.st_mode):
+                try:
+                    link_target = os.readlink(fp)
+                except PermissionError as exc:
+                    self._record_unreadable(fp, exc)
+                    return
+                except OSError as exc:
+                    log.debug("ConfigDriftGate skipping unreadable symlink %s: %s", fp, exc)
+                    return
+
+                try:
+                    target_st = fp.stat()
+                except FileNotFoundError:
+                    # Dangling symlink: track link metadata without raising
+                    files[fpath_str] = _FileFingerprint(
+                        mtime_ns=lst.st_mtime_ns,
+                        size=lst.st_size,
+                        sha256=None,
+                        ino=lst.st_ino,
+                        link_target=link_target,
+                    )
+                    return
+                except PermissionError as exc:
+                    self._record_unreadable(fp, exc)
+                    files[fpath_str] = _FileFingerprint(
+                        mtime_ns=lst.st_mtime_ns,
+                        size=lst.st_size,
+                        sha256=None,
+                        ino=lst.st_ino,
+                        link_target=link_target,
+                    )
+                    return
+                except OSError as exc:
+                    if exc.errno == errno.ELOOP:
+                        files[fpath_str] = _FileFingerprint(
+                            mtime_ns=lst.st_mtime_ns,
+                            size=lst.st_size,
+                            sha256=None,
+                            ino=lst.st_ino,
+                            link_target=link_target,
+                        )
+                        return
+                    log.debug("ConfigDriftGate skipping symlink target %s: %s", fp, exc)
+                    return
+
+                if not stat.S_ISREG(target_st.st_mode):
+                    # Never open FIFOs, sockets, devices, or recurse symlinked directories
+                    files[fpath_str] = _FileFingerprint(
+                        mtime_ns=lst.st_mtime_ns,
+                        size=0,
+                        sha256=None,
+                        ino=lst.st_ino,
+                        link_target=link_target,
+                    )
+                    return
+
+                eff_mtime_ns = max(lst.st_mtime_ns, target_st.st_mtime_ns)
+                eff_size = target_st.st_size
+                eff_ino = target_st.st_ino
+                if (
+                    stat_first
+                    and prev_fp is not None
+                    and prev_fp.mtime_ns == eff_mtime_ns
+                    and prev_fp.size == eff_size
+                    and prev_fp.ino == eff_ino
+                    and prev_fp.link_target == link_target
+                ):
+                    sha = prev_fp.sha256
+                else:
+                    sha = _hash_file_sha256(
+                        fp,
+                        self.max_file_bytes,
+                        known_size=eff_size,
+                        on_permission_error=self._record_unreadable,
+                    )
+                files[fpath_str] = _FileFingerprint(
+                    mtime_ns=eff_mtime_ns,
+                    size=eff_size,
+                    sha256=sha,
+                    ino=eff_ino,
+                    link_target=link_target,
+                )
                 return
-            sha = _hash_file_sha256(fp, self.max_file_bytes)
-            files[str(fp)] = _FileFingerprint(
-                mtime_ns=st.st_mtime_ns,
-                size=st.st_size,
+
+            if not stat.S_ISREG(lst.st_mode):
+                return
+
+            eff_mtime_ns = lst.st_mtime_ns
+            eff_size = lst.st_size
+            eff_ino = lst.st_ino
+            if (
+                stat_first
+                and prev_fp is not None
+                and prev_fp.mtime_ns == eff_mtime_ns
+                and prev_fp.size == eff_size
+                and prev_fp.ino == eff_ino
+                and prev_fp.link_target is None
+            ):
+                sha = prev_fp.sha256
+            else:
+                sha = _hash_file_sha256(
+                    fp,
+                    self.max_file_bytes,
+                    known_size=eff_size,
+                    on_permission_error=self._record_unreadable,
+                )
+            files[fpath_str] = _FileFingerprint(
+                mtime_ns=eff_mtime_ns,
+                size=eff_size,
                 sha256=sha,
+                ino=eff_ino,
+                link_target=None,
             )
 
-        if root.is_file():
-            _record_file(root)
+        if stat.S_ISLNK(root_lst.st_mode) or stat.S_ISREG(root_lst.st_mode):
+            _record_entry(root, root_lst)
             return files
 
-        if root.is_dir():
+        if stat.S_ISDIR(root_lst.st_mode):
             count = 0
+
+            def _on_walk_error(exc: OSError) -> None:
+                if isinstance(exc, PermissionError):
+                    self._record_unreadable(exc.filename or root, exc)
+                else:
+                    log.debug("ConfigDriftGate walk error under %s: %s", root, exc)
+
             try:
-                for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-                    dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIR_NAMES)
+                for dirpath, dirnames, filenames in os.walk(
+                    root, followlinks=False, onerror=_on_walk_error
+                ):
+                    dir_path_obj = Path(dirpath)
+                    kept_dirs: list[str] = []
+                    for d in sorted(dirnames):
+                        if d in _SKIP_DIR_NAMES:
+                            continue
+                        sub_p = dir_path_obj / d
+                        # Never descend into symlinked directories; record link entry only if within file cap
+                        if sub_p.is_symlink():
+                            if count < self.max_files_per_path:
+                                _record_entry(sub_p)
+                                count += 1
+                            continue
+                        kept_dirs.append(d)
+                    dirnames[:] = kept_dirs
                     for fname in sorted(filenames):
                         if count >= self.max_files_per_path:
                             log.debug(
@@ -296,21 +499,36 @@ class ConfigDriftGate:
                                 root,
                             )
                             return files
-                        fp = Path(dirpath) / fname
-                        if fp.is_symlink():
-                            continue
-                        _record_file(fp)
+                        fp = dir_path_obj / fname
+                        _record_entry(fp)
                         count += 1
-            except OSError as e:
-                log.debug("ConfigDriftGate walk interrupted for %s: %s", root, e)
+            except PermissionError as exc:
+                self._record_unreadable(exc.filename or root, exc)
+            except OSError as exc:
+                log.debug("ConfigDriftGate walk interrupted for %s: %s", root, exc)
 
         return files
 
-    def _refresh_root(self, root_str: str, now: float) -> set[str]:
+    @staticmethod
+    def _resolve_change_ts(
+        mtime_ns: int,
+        *,
+        last_scan_ts: float,
+        now: float,
+        prev_mtime_ns: int | None = None,
+    ) -> float:
+        mtime_sec = mtime_ns / 1_000_000_000.0
+        if prev_mtime_ns is not None and mtime_ns <= prev_mtime_ns:
+            return now
+        if last_scan_ts <= mtime_sec <= now:
+            return mtime_sec
+        return now
+
+    def _refresh_root(self, root_str: str, now: float, *, stat_first: bool = False) -> set[str]:
         """Scan `root_str`, update baseline & drift events, and return all tracked file paths for this root."""
-        current = self._scan_root(root_str)
         initialized = root_str in self._initialized_roots
         previous = self._root_files.get(root_str, {})
+        current = self._scan_root(root_str, previous=previous if initialized else None, stat_first=stat_first)
         tracked_paths: set[str] = set(current.keys()) | set(previous.keys())
 
         if not initialized:
@@ -323,29 +541,47 @@ class ConfigDriftGate:
                         self._drift_events[fpath] = (min(mtime_sec, now), "recent_mtime", fp.sha256)
             self._initialized_roots.add(root_str)
             self._root_files[root_str] = current
+            self._root_last_scan_ts[root_str] = now
             return tracked_paths
+
+        last_scan_ts = self._root_last_scan_ts.get(root_str, now)
 
         # Subsequent live scan: diff against stored baseline
         for fpath, fp in current.items():
             prev_fp = previous.get(fpath)
             if prev_fp is None:
-                self._drift_events[fpath] = (now, "added", fp.sha256)
+                changed_at = self._resolve_change_ts(fp.mtime_ns, last_scan_ts=last_scan_ts, now=now)
+                self._drift_events[fpath] = (changed_at, "added", fp.sha256)
+                continue
+
+            if prev_fp.link_target != fp.link_target:
+                changed_at = self._resolve_change_ts(
+                    fp.mtime_ns, last_scan_ts=last_scan_ts, now=now, prev_mtime_ns=prev_fp.mtime_ns
+                )
+                self._drift_events[fpath] = (changed_at, "modified", fp.sha256)
                 continue
 
             if prev_fp.sha256 is not None and fp.sha256 is not None:
                 # Both hashed: content checksum is authoritative (ignores pure `touch` with no byte change)
                 if prev_fp.sha256 != fp.sha256:
-                    self._drift_events[fpath] = (now, "modified", fp.sha256)
+                    changed_at = self._resolve_change_ts(
+                        fp.mtime_ns, last_scan_ts=last_scan_ts, now=now, prev_mtime_ns=prev_fp.mtime_ns
+                    )
+                    self._drift_events[fpath] = (changed_at, "modified", fp.sha256)
             else:
-                # Oversized or unreadable fallback: compare (mtime_ns, size)
+                # Oversized, unreadable, or dangling symlink fallback: compare (mtime_ns, size)
                 if prev_fp.mtime_ns != fp.mtime_ns or prev_fp.size != fp.size:
-                    self._drift_events[fpath] = (now, "modified", fp.sha256)
+                    changed_at = self._resolve_change_ts(
+                        fp.mtime_ns, last_scan_ts=last_scan_ts, now=now, prev_mtime_ns=prev_fp.mtime_ns
+                    )
+                    self._drift_events[fpath] = (changed_at, "modified", fp.sha256)
 
         for fpath in previous:
             if fpath not in current:
                 self._drift_events[fpath] = (now, "deleted", None)
 
         self._root_files[root_str] = current
+        self._root_last_scan_ts[root_str] = now
         return tracked_paths
 
     def prime(self, services: Sequence[str] | None = None) -> None:
@@ -365,7 +601,36 @@ class ConfigDriftGate:
                     if p not in roots:
                         roots.append(p)
         for root_str in roots:
-            self._refresh_root(root_str, now)
+            self._refresh_root(root_str, now, stat_first=False)
+        self._last_periodic_refresh_ts = now
+        self._emit_unreadable_warning()
+
+    def refresh_if_due(
+        self,
+        now: float | None = None,
+        *,
+        interval: float = DEFAULT_CONFIG_DRIFT_REFRESH_INTERVAL,
+    ) -> bool:
+        """Run a lightweight stat-first baseline refresh across primed roots when ``interval`` has elapsed."""
+        if self.window_sec <= 0.0 or not self._initialized_roots:
+            return False
+        cur_now = self._now() if now is None else float(now)
+        if interval > 0.0 and self._last_periodic_refresh_ts > 0.0 and (
+            cur_now - self._last_periodic_refresh_ts
+        ) < interval:
+            return False
+        for root_str in sorted(self._initialized_roots):
+            self._refresh_root(root_str, cur_now, stat_first=True)
+        expired = [
+            fpath
+            for fpath, (changed_at, _ctype, _sha) in self._drift_events.items()
+            if max(0.0, cur_now - changed_at) > self.window_sec
+        ]
+        for fpath in expired:
+            self._drift_events.pop(fpath, None)
+        self._last_periodic_refresh_ts = cur_now
+        self._emit_unreadable_warning()
+        return True
 
     def check(self, service: str) -> ConfigDriftResult:
         """Check whether any watched config path for `service` changed within `window_sec`."""
@@ -416,3 +681,17 @@ class ConfigDriftGate:
             watched_paths=watched,
             changed_files=tuple(active),
         )
+
+
+def check_config_drift_readability(cfg: AppConfig) -> list[str]:
+    """Scan configured ``ConfigDriftGate`` paths for ``cfg`` and return sorted unreadable paths."""
+    if "systemd" not in cfg.domains or cfg.config_drift_window <= 0:
+        return []
+    gate = ConfigDriftGate(
+        service_paths=cfg.config_drift_paths or None,
+        window_sec=cfg.config_drift_window,
+        include_defaults=True,
+    )
+    services = sorted(set(cfg.allowed_services) | set(gate.custom_services))
+    gate.prime(services or None)
+    return list(gate.unreadable_paths)

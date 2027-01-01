@@ -19,6 +19,16 @@ class HealthCandidate:
 
 
 @dataclass
+class HealthCheckResult:
+    """Detailed per-tick health check result preserving below-threshold anomalies and collector errors."""
+
+    triggered_candidates: list[HealthCandidate] = field(default_factory=list)
+    anomalous_targets: set[str] = field(default_factory=set)
+    poll_ok: bool = True
+    failed_targets: set[str] = field(default_factory=set)
+
+
+@dataclass
 class IncidentEvent:
     """Normalized anomaly event with collected diagnostic context, ready for IncidentDiagnoser."""
 
@@ -64,6 +74,19 @@ class DomainPlugin(ABC):
             )
             for ev in self.poll()
         ]
+
+    def check_health_detailed(self) -> HealthCheckResult:
+        """Detailed per-tick check preserving below-threshold anomalies and collector failures.
+
+        Defaults to wrapping ``check_health()`` so custom and stub plugins remain compatible.
+        """
+        candidates = self.check_health()
+        return HealthCheckResult(
+            triggered_candidates=candidates,
+            anomalous_targets={c.target for c in candidates},
+            poll_ok=True,
+            failed_targets=set(),
+        )
 
     def collect_context(self, candidate: HealthCandidate) -> IncidentEvent:
         """Lazily gather diagnostic logs/properties for a triggered, non-cooled-down candidate."""

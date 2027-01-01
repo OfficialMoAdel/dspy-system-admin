@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -325,7 +326,7 @@ class TestEscalationAlertAndWebhookValidation:
     def test_invalid_webhook_schemes_rejected_without_urlopen(self, bad_url):
         assert validate_webhook_url(bad_url) is False
         with (
-            patch("sysadmin.shared.http.urllib.request.urlopen") as mock_open,
+            patch("sysadmin.shared.http._open_http") as mock_open,
             patch("sysadmin.clients.notifier.subprocess.run", side_effect=FileNotFoundError),
         ):
             res = send_escalation_alert_detailed("wlP9s9", "test", webhook_url=bad_url, dry_run=False)
@@ -344,7 +345,7 @@ class TestEscalationAlertAndWebhookValidation:
                 return False
 
         with (
-            patch("sysadmin.shared.http.urllib.request.urlopen", return_value=_FakeResp()),
+            patch("sysadmin.shared.http._open_http", return_value=_FakeResp()),
             patch("sysadmin.clients.notifier.subprocess.run", return_value=SimpleNamespace(returncode=1)),
         ):
             res = send_escalation_alert_detailed(
@@ -1130,11 +1131,11 @@ class TestLLMUnavailableResilience:
             orch.run_once()
             assert mock_alert.call_count == 1
             assert mock_alert.call_args.kwargs["domain"] == "llm"
-            # Failure 3 within 600s cooldown -> NO spam
-            now_box[0] = 120.0
+            # Failure 3 after 30s backoff expires (still within 600s alert cooldown) -> NO spam
+            now_box[0] = 145.0
             orch.run_once()
             assert mock_alert.call_count == 1
-            # Failure 4 after 600s cooldown -> sends second alert
+            # Failure 4 after 600s alert cooldown & backoff -> sends second alert
             now_box[0] = 750.0
             orch.run_once()
             assert mock_alert.call_count == 2
@@ -1144,6 +1145,131 @@ class TestLLMUnavailableResilience:
         assert len(unavail) == 2
         assert unavail[0]["consecutive_failures"] == 2
         assert unavail[1]["consecutive_failures"] == 4
+
+    def test_p19_llm_circuit_breaker_backoff_schedule_fallback_and_correlator_hold(self, tmp_path):
+        audit_path = tmp_path / "audit.jsonl"
+        audit = AuditLogger(str(audit_path))
+        exe = SecureExecutor(audit, dry_run=True, allowed_services=["nginx.service"], automated=True)
+        plugin = _StubServicePlugin(verify_recovered=True, logs="worker process exited on signal 11")
+        now_box = [1000.0]
+
+        failing_diag = MagicMock(side_effect=TimeoutError("Ollama read timeout"))
+        orch = MultiDomainOrchestrator(
+            plugins=[plugin],
+            executor=exe,
+            audit=audit,
+            diagnoser=failing_diag,
+            cooldown=0.0,
+            post_reset_sleep=0.0,
+            dry_run=True,
+            llm_failure_threshold=2,
+            llm_backoff_base=30.0,
+            llm_backoff_max=300.0,
+            deterministic_fallback=False,
+            clock=lambda: now_box[0],
+        )
+
+        # Failure 1 (< threshold 2): NO backoff yet
+        assert orch.handle_event(plugin.poll()[0]) == "llm_failed"
+        assert orch._llm_health_guard.is_in_backoff(now_box[0]) is False
+        assert failing_diag.call_count == 1
+
+        # Failure 2..6 (>= threshold 2): exponential backoff 30 -> 60 -> 120 -> 240 -> 300 (cap)
+        expected_delays = [30.0, 60.0, 120.0, 240.0, 300.0]
+        for expected_delay in expected_delays:
+            now_box[0] += 1.0
+            assert orch.handle_event(plugin.poll()[0]) == "llm_failed"
+            assert orch._llm_health_guard.is_in_backoff(now_box[0]) is True
+            assert orch._llm_health_guard.backoff_remaining(now_box[0]) == expected_delay
+
+            # Mid-backoff call is skipped with outcome "llm_backoff" and zero LLM calls
+            prev_calls = failing_diag.call_count
+            now_box[0] += expected_delay - 1.0
+            assert orch.handle_event(plugin.poll()[0]) == "llm_backoff"
+            assert failing_diag.call_count == prev_calls
+
+            # Advance past backoff window
+            now_box[0] += 1.0
+            assert orch._llm_health_guard.is_in_backoff(now_box[0]) is False
+
+        # Recovery resets consecutive_failures and backoff immediately
+        failing_diag.side_effect = None
+        failing_diag.return_value = DiagnosisResult(issue_detected=False, issue_type="none", severity="none")
+        assert orch.handle_event(plugin.poll()[0]) == "healthy"
+        assert orch._llm_health_guard.consecutive_failures == 0
+        assert orch._llm_health_guard.is_in_backoff(now_box[0]) is False
+
+        # With deterministic_fallback=True, open backoff still remediates immediately with ZERO LLM calls
+        audit_fb_path = tmp_path / "audit_fb.jsonl"
+        audit_fb = AuditLogger(str(audit_fb_path))
+        exe_fb = SecureExecutor(audit_fb, dry_run=True, allowed_services=["nginx.service"], automated=True)
+        fb_diag = MagicMock(side_effect=TimeoutError("Ollama down"))
+        now_fb = [2000.0]
+        orch_fb = MultiDomainOrchestrator(
+            plugins=[_StubServicePlugin(verify_recovered=True, logs="worker process exited on signal 11")],
+            executor=exe_fb,
+            audit=audit_fb,
+            diagnoser=fb_diag,
+            cooldown=0.0,
+            post_reset_sleep=0.0,
+            dry_run=True,
+            llm_failure_threshold=1,
+            llm_backoff_base=30.0,
+            deterministic_fallback=True,
+            clock=lambda: now_fb[0],
+        )
+        assert orch_fb.run_once() == 1  # triggers LLM failure #1 + fallback remediation + 30s backoff
+        assert fb_diag.call_count == 1
+        assert orch_fb._llm_health_guard.is_in_backoff(now_fb[0]) is True
+
+        now_fb[0] += 10.0  # still inside 30s backoff
+        assert orch_fb.run_once() == 1  # remediates via deterministic fallback WITHOUT calling LLM!
+        assert fb_diag.call_count == 1
+
+        # In correlation: root-cause disk returning "llm_backoff" keeps disk:/ active and holds systemd!
+        class _DiskStub(DomainPlugin):
+            name = "disk"
+            remediation_tiers = ("journal_vacuum",)
+
+            def poll(self):
+                return [
+                    IncidentEvent(
+                        domain="disk",
+                        target="/",
+                        metrics={"mount": "/", "space_pct": 95.0},
+                        recent_logs="disk full",
+                    )
+                ]
+
+            def verify(self, target: str) -> PluginVerification:
+                return PluginVerification(recovered=False)
+
+            def reset_target(self, target: str) -> None:
+                pass
+
+        now_corr = [3000.0]
+        audit_c = AuditLogger(str(tmp_path / "audit_corr.jsonl"))
+        exe_c = SecureExecutor(audit_c, dry_run=True, allowed_services=["nginx.service"], automated=True)
+        orch_c = MultiDomainOrchestrator(
+            plugins=[_DiskStub(), _StubServicePlugin(logs="segfault")],
+            executor=exe_c,
+            audit=audit_c,
+            diagnoser=MagicMock(side_effect=TimeoutError("Ollama down")),
+            cooldown=0.0,
+            post_reset_sleep=0.0,
+            dry_run=True,
+            llm_failure_threshold=1,
+            llm_backoff_base=60.0,
+            deterministic_fallback=False,
+            correlation_window=0.0,
+            clock=lambda: now_corr[0],
+        )
+        orch_c.run_once()  # opens backoff
+        now_corr[0] += 10.0
+        orch_c.run_once()  # disk returns "llm_backoff" -> stays active root, holds nginx.service
+        assert ("disk", "/") in orch_c.correlator._active_roots
+        corr_recs = [json.loads(ln) for ln in (tmp_path / "audit_corr.jsonl").read_text(encoding="utf-8").splitlines()]
+        assert not any(r["event"] == "action" and r["action"] == "service_restart" for r in corr_recs)
 
     def test_opt_in_deterministic_fallback_remediates_clear_crash_but_escalates_config_error(self, tmp_path):
         audit_path = tmp_path / "audit.jsonl"
@@ -1823,5 +1949,410 @@ class TestPhase2FallbackForensicsAndStateRobustness:
         assert store.load()["version"] == 2
         state_path.write_text('{"version": 0, "targets": {}}', encoding="utf-8")
         assert store.load()["version"] == 0
+
+
+class TestP04StateStoreAckSeqAndLostUpdateRaces:
+    def test_concurrent_external_ack_survives_sibling_persist_recovery_and_telegram_poll(self, tmp_path):
+        from sysadmin.services.chatops_service import ChatOpsManager
+
+        audit_path = tmp_path / "audit.jsonl"
+        state_path = tmp_path / "state.json"
+        store = StateStore(state_path)
+        audit = AuditLogger(str(audit_path), mode="enforce")
+        exe = SecureExecutor(
+            audit,
+            dry_run=True,
+            allowed_services=["svc-a.service", "svc-b.service"],
+            automated=True,
+        )
+
+        class _MultiSvcPlugin(DomainPlugin):
+            name = "systemd"
+            remediation_tiers = ("service_restart",)
+
+            def __init__(self):
+                self.recovered_targets: set[str] = set()
+
+            def poll(self):
+                return []
+
+            def verify(self, target: str) -> PluginVerification:
+                return PluginVerification(recovered=target in self.recovered_targets)
+
+            def reset_target(self, target: str) -> None:
+                pass
+
+        plugin = _MultiSvcPlugin()
+        tg_updates = [
+            {
+                "update_id": 500,
+                "message": {"chat": {"id": 55501}, "from": {"id": 9001}, "text": "status"},
+            }
+        ]
+
+        def fake_http(url: str, _payload: dict, _headers=None, _timeout=5.0):
+            if url.endswith("/getUpdates"):
+                batch = list(tg_updates)
+                tg_updates.clear()
+                return 200, {"ok": True, "result": batch}
+            return 200, {"ok": True, "result": {"message_id": 1}}
+
+        chatops = ChatOpsManager(
+            telegram_bot_token="tok",
+            telegram_chat_id="55501",
+            http_post=fake_http,
+        )
+        clock = [1000.0]
+        orch = MultiDomainOrchestrator(
+            plugins=[plugin],
+            executor=exe,
+            audit=audit,
+            diagnoser=MagicMock(),
+            state_store=store,
+            chatops=chatops,
+            cooldown=300.0,
+            post_reset_sleep=0.0,
+            dry_run=False,
+            clock=lambda: clock[0],
+        )
+
+        # Halt both A and B and record active cooldown timestamps on both
+        tr_a = orch._get_tracker("systemd", "svc-a.service")
+        tr_b = orch._get_tracker("systemd", "svc-b.service")
+        tr_a.mark_escalated(clock[0], reason="A failed")
+        tr_b.mark_escalated(clock[0], reason="B failed")
+        orch._state_coordinator.record_action("systemd", "svc-a.service", clock[0])
+        orch._state_coordinator.record_action("systemd", "svc-b.service", clock[0])
+        orch._state_coordinator.persist(clock[0])
+
+        # External CLI ack clears A (halted=False, last_action_ts=0.0, ack_seq=1)
+        ok, _msg = store.ack("systemd:svc-a.service")
+        assert ok is True
+        disk_after_ack = store.load()["targets"]["systemd:svc-a.service"]
+        assert disk_after_ack["halted"] is False
+        assert disk_after_ack["last_action_ts"] == 0.0
+        assert disk_after_ack["ack_seq"] == 1
+
+        # Daemon has NOT synced A yet: persists B, recovers B, and polls Telegram (offset advances -> persist)
+        clock[0] += 10.0
+        orch._state_coordinator.persist(clock[0])
+        plugin.recovered_targets.add("svc-b.service")
+        orch.run_once()
+
+        # Target A must remain unhalted and unthrottled on disk AND in memory
+        assert tr_a.halted is False
+        assert tr_a.ack_seq == 1
+        assert orch._is_throttled("systemd", "svc-a.service", clock[0]) is False
+        final_a = store.load()["targets"]["systemd:svc-a.service"]
+        assert final_a["halted"] is False
+        assert final_a["last_action_ts"] == 0.0
+        assert final_a["ack_seq"] == 1
+
+    def test_rehalt_after_external_ack_and_sync_survives_persist_and_daemon_restart(self, tmp_path):
+        audit_path = tmp_path / "audit.jsonl"
+        state_path = tmp_path / "state.json"
+        store = StateStore(state_path)
+        audit = AuditLogger(str(audit_path), mode="enforce")
+        exe = SecureExecutor(audit, dry_run=True, allowed_services=["nginx.service"], automated=True)
+
+        clock = [2000.0]
+        orch = MultiDomainOrchestrator(
+            plugins=[_StubServicePlugin()],
+            executor=exe,
+            audit=audit,
+            diagnoser=MagicMock(),
+            state_store=store,
+            cooldown=300.0,
+            post_reset_sleep=0.0,
+            dry_run=True,
+            clock=lambda: clock[0],
+        )
+
+        # 1. Halt nginx.service and persist
+        tr = orch._get_tracker("systemd", "nginx.service")
+        tr.mark_escalated(clock[0], reason="first failure")
+        orch._state_coordinator.record_action("systemd", "nginx.service", clock[0])
+        orch._state_coordinator.persist(clock[0])
+
+        # 2. External CLI ack increments disk ack_seq to 1
+        ok, _ = store.ack("systemd:nginx.service")
+        assert ok is True
+
+        # 3. Daemon syncs external ack -> adopts ack_seq=1, clears halt and cooldown
+        orch._state_coordinator.sync_external_ack("systemd", "nginx.service")
+        assert tr.halted is False
+        assert tr.ack_seq == 1
+        assert orch._is_throttled("systemd", "nginx.service", clock[0] + 5.0) is False
+
+        # 4. Target fails again and re-halts -> persist MUST keep the new halt on disk (no re-halt clobber!)
+        clock[0] += 20.0
+        tr.mark_escalated(clock[0], reason="second failure")
+        orch._state_coordinator.persist(clock[0])
+        saved = store.load()["targets"]["systemd:nginx.service"]
+        assert saved["halted"] is True
+        assert saved["halt_reason"] == "second failure"
+        assert saved["ack_seq"] == 1
+
+        # 5. Daemon restarts -> load() restores ack_seq=1 -> subsequent persist() preserves halt
+        orch2 = MultiDomainOrchestrator(
+            plugins=[_StubServicePlugin()],
+            executor=exe,
+            audit=audit,
+            diagnoser=MagicMock(),
+            state_store=store,
+            cooldown=300.0,
+            post_reset_sleep=0.0,
+            dry_run=True,
+            clock=lambda: clock[0],
+        )
+        tr2 = orch2._get_tracker("systemd", "nginx.service")
+        assert tr2.halted is True
+        assert tr2.ack_seq == 1
+        orch2._state_coordinator.persist(clock[0] + 5.0)
+        assert store.load()["targets"]["systemd:nginx.service"]["halted"] is True
+        assert store.load()["targets"]["systemd:nginx.service"]["ack_seq"] == 1
+
+
+class TestP22AckNormalizationAndSkipVerifyEscalation:
+    def test_ack_systemd_short_name_normalizes_service_suffix(self, tmp_path):
+        state_path = tmp_path / "state.json"
+        store = StateStore(state_path)
+        store.save(
+            {
+                "version": 1,
+                "mode": "enforce",
+                "targets": {
+                    "systemd:nginx.service": {
+                        "domain": "systemd",
+                        "target": "nginx.service",
+                        "halted": True,
+                        "halt_reason": "exhausted",
+                        "halted_at": 100.0,
+                        "escalated_until": 5000.0,
+                        "last_action_ts": 100.0,
+                    }
+                },
+            }
+        )
+        ok, msg = store.ack("systemd:nginx")
+        assert ok is True
+        assert "systemd:nginx.service" in msg
+        entry = store.load()["targets"]["systemd:nginx.service"]
+        assert entry["halted"] is False
+        assert entry["last_action_ts"] == 0.0
+        assert entry["ack_seq"] == 1
+
+    def test_skip_verify_escalates_on_repeated_failed_executions(self, tmp_path):
+        audit_path = tmp_path / "audit.jsonl"
+        audit = AuditLogger(str(audit_path), mode="enforce")
+        exe = SecureExecutor(audit, dry_run=False, allowed_services=["nginx.service"], automated=True)
+        plugin = _StubServicePlugin(verify_recovered=False, logs="segfault")
+
+        clock = [1000.0]
+        orch = MultiDomainOrchestrator(
+            plugins=[plugin],
+            executor=exe,
+            audit=audit,
+            diagnoser=MagicMock(
+                return_value=DiagnosisResult(issue_detected=True, issue_type="service_crash", severity="critical")
+            ),
+            cooldown=0.0,
+            post_reset_sleep=0.0,
+            max_escalation_attempts=2,
+            skip_verify=True,
+            dry_run=False,
+            clock=lambda: clock[0],
+        )
+
+        # Simulate non-permission execution failure (rc=1) twice -> must escalate on attempt #2
+        with (
+            patch(
+                "sysadmin.clients.executor.subprocess.run",
+                return_value=subprocess.CompletedProcess(["sudo"], 1, stdout="", stderr="Job for nginx.service failed"),
+            ),
+            patch("sysadmin.clients.notifier.EscalationNotifier.send_detailed") as mock_alert,
+        ):
+            mock_alert.return_value = SimpleNamespace(notified=True, webhook_notified=True, desktop_notified=False)
+            assert orch.handle_event(plugin.poll()[0]) == "unrecovered"
+            clock[0] += 10.0
+            assert orch.handle_event(plugin.poll()[0]) == "escalated"
+
+        tr = orch._get_tracker("systemd", "nginx.service")
+        assert tr.halted is True
+        records = [json.loads(ln) for ln in audit_path.read_text(encoding="utf-8").splitlines()]
+        assert any(r["event"] == "escalation" and "--skip-verify" in r["reason"] for r in records)
+
+
+class TestP23SystemdNotifyAndHeartbeatSafeExecutor:
+    def test_sd_notify_sends_ready_and_watchdog_datagrams_and_handles_abstract_sockets(
+        self, tmp_path, monkeypatch
+    ):
+        import socket
+
+        from sysadmin.services.orchestrator import sd_notify
+
+        # 1. Unset NOTIFY_SOCKET returns False cleanly
+        monkeypatch.delenv("NOTIFY_SOCKET", raising=False)
+        assert sd_notify("READY=1") is False
+
+        # 2. Real AF_UNIX SOCK_DGRAM round-trip when supported by OS (Linux/macOS)
+        if hasattr(socket, "AF_UNIX"):
+            sock_path = tmp_path / "notify.sock"
+            srv = None
+            try:
+                srv = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+                srv.bind(str(sock_path))
+                srv.settimeout(1.0)
+                monkeypatch.setenv("NOTIFY_SOCKET", str(sock_path))
+                assert sd_notify("READY=1") is True
+                assert sd_notify("WATCHDOG=1") is True
+                assert srv.recv(64) == b"READY=1"
+                assert srv.recv(64) == b"WATCHDOG=1"
+            except OSError:
+                # Windows AF_UNIX does not support SOCK_DGRAM; covered by mocked AF_UNIX test below
+                pass
+            finally:
+                if srv is not None:
+                    srv.close()
+
+        # 3. Cross-platform verification of AF_UNIX SOCK_DGRAM + abstract @socket translation
+        sent_packets: list[tuple[bytes, str]] = []
+
+        class _FakeUnixSock:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def sendto(self, data: bytes, addr: str) -> int:
+                sent_packets.append((data, addr))
+                return len(data)
+
+        from sysadmin.services import orchestrator as orch_mod
+
+        fake_af_unix = getattr(socket, "AF_UNIX", 1)
+        monkeypatch.setattr(orch_mod.socket, "AF_UNIX", fake_af_unix, raising=False)
+        with patch("sysadmin.services.orchestrator.socket.socket", return_value=_FakeUnixSock()) as mock_sock:
+            monkeypatch.setenv("NOTIFY_SOCKET", "@/run/systemd/notify")
+            assert sd_notify("READY=1") is True
+            assert sd_notify("WATCHDOG=1") is True
+
+        assert mock_sock.call_args_list[0][0] == (fake_af_unix, socket.SOCK_DGRAM)
+        assert sent_packets == [
+            (b"READY=1", "\0/run/systemd/notify"),
+            (b"WATCHDOG=1", "\0/run/systemd/notify"),
+        ]
+
+    def test_orchestrator_run_loop_emits_ready_and_watchdog_during_idle_sleep_and_remediation(self, tmp_path):
+        audit_path = tmp_path / "audit.jsonl"
+        audit = AuditLogger(str(audit_path), mode="enforce")
+        exe = SecureExecutor(audit, dry_run=True, allowed_services=["nginx.service"], automated=True)
+
+        # Idle plugin: 2 cycles with chunked sleep (interval=0.18s, watchdog_slice_sec=0.05s)
+        class _IdlePlugin(DomainPlugin):
+            name = "systemd"
+            remediation_tiers = ("service_restart",)
+
+            def poll(self):
+                return []
+
+            def verify(self, target: str) -> PluginVerification:
+                return PluginVerification(recovered=True)
+
+            def reset_target(self, target: str) -> None:
+                pass
+
+        events: list[str] = []
+        orch = MultiDomainOrchestrator(
+            plugins=[_IdlePlugin()],
+            executor=exe,
+            audit=audit,
+            diagnoser=MagicMock(),
+            interval=0.18,
+            cooldown=0.0,
+            post_reset_sleep=0.0,
+            dry_run=True,
+            sd_notify_fn=lambda s: (events.append(s), True)[1],
+            watchdog_slice_sec=0.05,
+        )
+        orch.run_loop(max_cycles=2)
+        assert events[0] == "READY=1"
+        assert events.count("WATCHDOG=1") >= 5
+
+        # Remediation path emits WATCHDOG=1 around LLM, execute, chunked post_reset_sleep, and verify
+        rem_events: list[str] = []
+        plugin_fail = _StubServicePlugin(verify_recovered=True, logs="segfault")
+        orch_rem = MultiDomainOrchestrator(
+            plugins=[plugin_fail],
+            executor=exe,
+            audit=audit,
+            diagnoser=MagicMock(
+                return_value=DiagnosisResult(issue_detected=True, issue_type="service_crash", severity="critical")
+            ),
+            interval=0.0,
+            cooldown=0.0,
+            post_reset_sleep=0.14,
+            dry_run=True,
+            sd_notify_fn=lambda s: (rem_events.append(s), True)[1],
+            watchdog_slice_sec=0.05,
+        )
+        assert orch_rem.handle_event(plugin_fail.poll()[0]) == "recovered"
+        assert rem_events.count("WATCHDOG=1") >= 6
+
+    def test_executor_run_single_cmd_heartbeat_popen_drains_large_output_and_reaps_timeout(self, tmp_path):
+        audit = AuditLogger(str(tmp_path / "audit.jsonl"), mode="enforce")
+        exe = SecureExecutor(audit, dry_run=False, automated=True)
+
+        # 1. Slow subprocess emitting >64 KiB stdout -> completes cleanly without pipe deadlock + fires heartbeats
+        beats: list[float] = []
+        slow_script = (
+            "import sys, time; "
+            "sys.stdout.write('A' * 70000); sys.stdout.flush(); "
+            "time.sleep(0.25); "
+            "sys.stdout.write('DONE\\n')"
+        )
+        ok, rc, err = exe._run_single_cmd(
+            [sys.executable, "-c", slow_script],
+            timeout=5.0,
+            heartbeat_cb=lambda: beats.append(time.monotonic()),
+            heartbeat_interval=0.05,
+        )
+        assert ok is True
+        assert rc == 0
+        assert err == ""
+        assert len(beats) >= 2
+
+        # 2. Timeout in heartbeat Popen path kills and reaps process cleanly
+        timeout_beats: list[float] = []
+        ok_t, rc_t, err_t = exe._run_single_cmd(
+            [sys.executable, "-c", "import time; time.sleep(10)"],
+            timeout=0.18,
+            heartbeat_cb=lambda: timeout_beats.append(time.monotonic()),
+            heartbeat_interval=0.05,
+        )
+        assert ok_t is False
+        assert rc_t == -1
+        assert "timed out" in err_t.lower()
+        assert len(timeout_beats) >= 1
+
+        # 3. heartbeat_cb=None keeps subprocess.run path intact (preserving existing test mocks)
+        with patch(
+            "sysadmin.clients.executor.subprocess.run",
+            return_value=subprocess.CompletedProcess(["echo"], 0, stdout="ok", stderr=""),
+        ) as mock_run:
+            assert exe._run_single_cmd(["echo", "ok"], timeout=10) == (True, 0, "")
+            mock_run.assert_called_once()
+
+    def test_systemd_unit_files_set_type_notify_and_watchdog_180(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        for rel in (
+            "deploy/sysadmin.service",
+            "deploy/ansible/roles/sysadmin_agent/templates/sysadmin.service.j2",
+        ):
+            content = (repo_root / rel).read_text(encoding="utf-8")
+            assert "Type=notify" in content, f"Missing Type=notify in {rel}"
+            assert "WatchdogSec=180" in content, f"Missing WatchdogSec=180 in {rel}"
+            assert "Type=simple" not in content, f"Stale Type=simple in {rel}"
 
 

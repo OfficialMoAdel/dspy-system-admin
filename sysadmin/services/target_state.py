@@ -12,12 +12,14 @@ from ..config.constants import (
     DEFAULT_ESCALATION_WEBHOOK,
     DEFAULT_ESCALATION_WINDOW,
     DEFAULT_LLM_ALERT_COOLDOWN,
+    DEFAULT_LLM_BACKOFF_BASE,
+    DEFAULT_LLM_BACKOFF_MAX,
     DEFAULT_LLM_FAILURE_THRESHOLD,
     DEFAULT_MAX_ESCALATION_ATTEMPTS,
     DEFAULT_POLL_INTERVAL,
     DEFAULT_POST_RESET_SLEEP,
 )
-from ..shared.audit_io import parse_non_negative_float
+from ..shared.audit_io import parse_non_negative_float, parse_non_negative_int
 from ..storage.state import StateStore, make_target_key, parse_target_key
 from .escalation import RemediationTracker
 
@@ -48,6 +50,8 @@ class OrchestratorRuntimeConfig:
     halt_until_ack: bool = True
     llm_failure_threshold: int = DEFAULT_LLM_FAILURE_THRESHOLD
     llm_alert_cooldown: float = DEFAULT_LLM_ALERT_COOLDOWN
+    llm_backoff_base: float = DEFAULT_LLM_BACKOFF_BASE
+    llm_backoff_max: float = DEFAULT_LLM_BACKOFF_MAX
     deterministic_fallback: bool = False
     correlation_window: float = 0.0
     enable_correlation: bool = True
@@ -130,6 +134,39 @@ class TargetStateCoordinator:
         if self._chatops is not None and isinstance(data.get("chatops"), dict):
             self._chatops.load_state_dict(data["chatops"])
 
+    def _apply_external_ack_entry(
+        self,
+        domain: str,
+        target: str,
+        tracker: RemediationTracker,
+        entry: Any,
+    ) -> bool:
+        if not isinstance(entry, dict):
+            return False
+        disk_ack_seq = parse_non_negative_int(entry.get("ack_seq"), 0)
+        if disk_ack_seq > tracker.ack_seq:
+            log.info(
+                "Detected external ack/resolve (ack_seq %d -> %d) for %s:%s; clearing in-memory halt and cooldown",
+                tracker.ack_seq,
+                disk_ack_seq,
+                domain,
+                target,
+            )
+            tracker.ack_seq = disk_ack_seq
+            tracker.clear_halt()
+            self.clear_cooldown(domain, target)
+            return True
+        if tracker.halted and not entry.get("halted", False):
+            log.info(
+                "Detected external `sysadmin ack` for %s:%s; clearing in-memory halt and cooldown",
+                domain,
+                target,
+            )
+            tracker.clear_halt()
+            self.clear_cooldown(domain, target)
+            return True
+        return False
+
     def persist(self, now: float) -> None:
         if self._state_store is None:
             return
@@ -140,6 +177,22 @@ class TargetStateCoordinator:
             for domain, target in all_keys:
                 canonical = make_target_key(domain, target)
                 tracker = self.get_tracker(domain, target)
+                disk_entry = targets_map.get(canonical)
+                if isinstance(disk_entry, dict):
+                    disk_ack_seq = parse_non_negative_int(disk_entry.get("ack_seq"), 0)
+                    if disk_ack_seq > tracker.ack_seq:
+                        log.info(
+                            "Preserving external ack/resolve on disk (ack_seq %d -> %d) for %s:%s during persist",
+                            tracker.ack_seq,
+                            disk_ack_seq,
+                            domain,
+                            target,
+                        )
+                        tracker.ack_seq = disk_ack_seq
+                        tracker.clear_halt()
+                        self.clear_cooldown(domain, target)
+                        targets_map[canonical] = disk_entry
+                        continue
                 entry = tracker.to_state_dict(now)
                 entry["domain"] = domain
                 entry["target"] = target
@@ -165,26 +218,36 @@ class TargetStateCoordinator:
         data = self._state_store.load()
         self._chatops.merge_from_disk(data.get("chatops"))
 
-    def sync_external_ack(self, domain: str, target: str) -> None:
-        """If ``sysadmin ack`` cleared a halt in state.json from another process, honor it."""
+    def sync_external_ack(
+        self,
+        domain: str,
+        target: str,
+        *,
+        state_data: dict[str, Any] | None = None,
+    ) -> None:
+        """If ``sysadmin ack`` or ``sysadmin resolve`` cleared a halt/cooldown in state.json, honor it."""
         if self._state_store is None:
             return
         tracker = self.get_tracker(domain, target)
-        if not tracker.halted:
+        has_cooldown = self._last_action_ts.get((domain, target), 0.0) > 0.0
+        if not tracker.halted and not has_cooldown:
             return
-        data = self._state_store.load()
+        data = state_data if state_data is not None else self._state_store.load()
         entry = (data.get("targets") or {}).get(make_target_key(domain, target))
-        if isinstance(entry, dict) and not entry.get("halted", False):
-            log.info("Detected external `sysadmin ack` for %s:%s; clearing in-memory halt", domain, target)
-            tracker.clear_halt()
+        self._apply_external_ack_entry(domain, target, tracker, entry)
 
-    def sync_all_external_acks(self, domain: str) -> set[str]:
-        """Sync external acks for all trackers in ``domain`` and return still-halted targets."""
+    def sync_all_external_acks(self, domain: str | None = None) -> set[str]:
+        """Sync external acks for trackers in ``domain`` (or all domains when ``None``) and return still-halted targets."""
         halted_targets: set[str] = set()
-        for (dom, tgt), tracker in self.iter_trackers():
-            if dom != domain:
+        all_keys = set(self._trackers.keys()) | set(self._last_action_ts.keys())
+        data = self._state_store.load() if (self._state_store is not None and all_keys) else None
+        for dom, tgt in sorted(all_keys):
+            if domain is not None and dom != domain:
                 continue
-            self.sync_external_ack(dom, tgt)
+            tracker = self.get_tracker(dom, tgt)
+            if data is not None:
+                entry = (data.get("targets") or {}).get(make_target_key(dom, tgt))
+                self._apply_external_ack_entry(dom, tgt, tracker, entry)
             if tracker.halted:
                 halted_targets.add(tgt)
         return halted_targets
@@ -208,13 +271,18 @@ class TargetStateCoordinator:
                     dry_run=self._config.dry_run or self._config.shadow,
                     domain=domain,
                 )
+                chatops_notified = (
+                    self._chatops.send_reminder(domain, target, reminder_reason)
+                    if self._chatops is not None and self._chatops.enabled
+                    else False
+                )
                 self._audit.log_escalation(
                     iface=target,
                     reason=reminder_reason,
                     attempts=tracker.to_audit_list(now),
-                    notified=alert.notified,
+                    notified=alert.notified or chatops_notified,
                     domain=domain,
-                    webhook_notified=alert.webhook_notified,
+                    webhook_notified=alert.webhook_notified or chatops_notified,
                     desktop_notified=alert.desktop_notified,
                 )
                 self.persist(now)
@@ -235,12 +303,22 @@ class TargetStateCoordinator:
             return True
         return False
 
-    def check_halted_recovered(self, plugin: DomainPlugin, unhealthy_targets: set[str]) -> None:
+    def check_halted_recovered(
+        self,
+        plugin: DomainPlugin,
+        unhealthy_targets: set[str],
+        *,
+        poll_ok: bool = True,
+        failed_targets: set[str] | None = None,
+    ) -> None:
         """Auto-clear escalation halt when a previously halted target is observed healthy."""
+        if not poll_ok:
+            return
+        failed = failed_targets or set()
         for (domain, target), tracker in self.iter_trackers():
             if domain != plugin.name or not tracker.halted:
                 continue
-            if target in unhealthy_targets:
+            if target in unhealthy_targets or target in failed:
                 continue
             try:
                 ver = plugin.verify(target)

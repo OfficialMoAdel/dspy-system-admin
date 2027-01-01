@@ -17,6 +17,7 @@ from ..config.constants import (
 )
 from ..config.constants import DEFAULT_MIN_TX_MBPS as DEFAULT_MIN_TX_MBPS
 from ..shared.distro import resolve_binary
+from ..shared.validation import SAFE_IFACE_RE
 
 log = logging.getLogger(__name__)
 
@@ -64,7 +65,10 @@ class NetworkMonitor:
         max_failures: int = DEFAULT_MAX_FAILURES,
         min_tx_mbps: float = DEFAULT_MIN_TX_MBPS,
     ):
-        self.iface = iface
+        clean_iface = str(iface or "").strip()
+        if not SAFE_IFACE_RE.match(clean_iface):
+            raise ValueError(f"Invalid WiFi interface name: {iface!r}")
+        self.iface = clean_iface
         self.interval = interval
         self.rx_thresh = rx_threshold
         self.ratio_thresh = ratio_threshold
@@ -74,14 +78,23 @@ class NetworkMonitor:
         self._running = False
         self._stop_event = threading.Event()
 
-    def _get_state(self) -> str:
+    def _get_state_checked(self) -> tuple[str, bool]:
+        if not SAFE_IFACE_RE.match(self.iface):
+            log.warning("Refusing invalid WiFi interface name for operstate read: %r", self.iface)
+            return "unknown", False
         p = Path(f"/sys/class/net/{self.iface}/operstate")
         try:
-            return p.read_text(encoding="utf-8").strip()
-        except Exception:
-            return "unknown"
+            state = p.read_text(encoding="utf-8").strip()
+            return (state, True) if state else ("unknown", False)
+        except Exception as e:
+            log.warning("WiFi operstate read failed for %s: %s", self.iface, e)
+            return "unknown", False
 
-    def _get_link_info(self) -> tuple[float, float, int]:
+    def _get_state(self) -> str:
+        state, _ok = self._get_state_checked()
+        return state
+
+    def _get_link_info_checked(self) -> tuple[float, float, int, bool]:
         iw_bin = resolve_binary("iw", "/usr/sbin/iw")
         try:
             r = subprocess.run(
@@ -91,9 +104,13 @@ class NetworkMonitor:
                 text=True,
                 timeout=5,
             )
+            if r.returncode != 0:
+                log.warning("iw dev %s link exited with rc=%d", self.iface, r.returncode)
+                return 0.0, 0.0, -100, False
             out = r.stdout or ""
-        except Exception:
-            return 0.0, 0.0, -100
+        except Exception as e:
+            log.warning("iw dev %s link failed: %s", self.iface, e)
+            return 0.0, 0.0, -100, False
         rx = _parse_bitrate_mbps(out, "rx")
         tx = _parse_bitrate_mbps(out, "tx")
         sig = re.search(r"signal:\s+(-?\d+)", out)
@@ -101,12 +118,22 @@ class NetworkMonitor:
             rx,
             tx,
             int(sig.group(1)) if sig else -100,
+            True,
         )
 
+    def _get_link_info(self) -> tuple[float, float, int]:
+        rx, tx, sig, _ok = self._get_link_info_checked()
+        return rx, tx, sig
+
+    def collect_detailed(self) -> tuple[Metrics, bool]:
+        """Collect WiFi metrics alongside ``poll_ok`` indicating whether operstate and ``iw`` succeeded."""
+        state, state_ok = self._get_state_checked()
+        rx, tx, sig, link_ok = self._get_link_info_checked()
+        return Metrics(self.iface, state, rx, tx, sig), (state_ok and link_ok)
+
     def collect(self) -> Metrics:
-        state = self._get_state()
-        rx, tx, sig = self._get_link_info()
-        return Metrics(self.iface, state, rx, tx, sig)
+        m, _ok = self.collect_detailed()
+        return m
 
     def detect_anomaly(self, m: Metrics) -> bool:
         if m.state != "up":
@@ -125,8 +152,8 @@ class NetworkMonitor:
     def reset_failures(self):
         self._consecutive_failures = 0
 
-    def check_sample(self, m: Metrics) -> bool:
-        """Evaluate one sample and return True only when consecutive failures reach max_failures."""
+    def check_sample_detailed(self, m: Metrics) -> tuple[bool, bool]:
+        """Evaluate one sample and return ``(is_anomalous, triggered)``."""
         if self.detect_anomaly(m):
             self._consecutive_failures += 1
             log.warning(
@@ -135,12 +162,17 @@ class NetworkMonitor:
                 self.max_failures,
                 m.interface,
             )
-            return self._consecutive_failures >= self.max_failures
+            return True, self._consecutive_failures >= self.max_failures
 
         if self._consecutive_failures > 0:
             log.info("Interface %s returned to healthy state", m.interface)
         self._consecutive_failures = 0
-        return False
+        return False, False
+
+    def check_sample(self, m: Metrics) -> bool:
+        """Evaluate one sample and return True only when consecutive failures reach max_failures."""
+        _anomalous, triggered = self.check_sample_detailed(m)
+        return triggered
 
     def run_loop(
         self,
@@ -212,3 +244,6 @@ class SimulatedNetworkMonitor(NetworkMonitor):
         self._index += 1
         log.info("Simulated sample #%d: %s", self._index, m)
         return m
+
+    def collect_detailed(self) -> tuple[Metrics, bool]:
+        return self.collect(), True

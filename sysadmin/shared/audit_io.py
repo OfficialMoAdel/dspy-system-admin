@@ -61,16 +61,34 @@ def parse_iso_ts(raw: str | None) -> datetime | None:
 
 
 def infer_domain(rec: dict[str, Any], *, metrics: dict[str, Any] | None = None) -> str:
-    """Infer incident domain from an audit record and its metrics."""
+    """Infer incident domain from an audit record and its metrics without misclassifying errors/intents as wifi."""
     dom = rec.get("domain")
     if dom:
         return str(dom)
+
     m = _as_dict(rec.get("metrics") if metrics is None else metrics)
     if "unit" in m or "active_state" in m:
         return "systemd"
-    if "mount" in m or "space_pct" in m:
+    if "mount" in m or "space_pct" in m or "inode_pct" in m:
         return "disk"
-    return "wifi"
+    if any(k in m for k in ("interface", "rx_mbps", "tx_mbps", "signal")) or rec.get("interface"):
+        return "wifi"
+
+    stage = str(rec.get("stage") or "").strip().lower()
+    if ":" in stage:
+        stage_dom = stage.split(":", 1)[1].strip()
+        if stage_dom in ("systemd", "disk", "wifi"):
+            return stage_dom
+
+    params = _as_dict(rec.get("params"))
+    if "service" in params:
+        return "systemd"
+    if "mount" in params:
+        return "disk"
+    if "iface" in params or "interface" in params:
+        return "wifi"
+
+    return "unknown"
 
 
 def infer_target(
@@ -93,51 +111,83 @@ def infer_target(
     return str(m.get("interface", "unknown"))
 
 
+def list_audit_files(
+    path: str | Path,
+    *,
+    include_rotated: bool = True,
+) -> list[Path]:
+    """Return existing audit JSONL files in chronological order (oldest rotated ``.<N>..1`` -> active)."""
+    audit_path = Path(path).expanduser()
+    rotated: list[tuple[int, Path]] = []
+    if include_rotated:
+        parent = audit_path.parent
+        prefix = f"{audit_path.name}."
+        try:
+            if parent.is_dir():
+                for entry in parent.iterdir():
+                    name = entry.name
+                    if not name.startswith(prefix):
+                        continue
+                    suffix = name[len(prefix) :]
+                    if suffix.isdigit():
+                        idx = int(suffix)
+                        if idx >= 1 and entry.is_file():
+                            rotated.append((idx, entry))
+        except OSError:
+            pass
+    # Descending backup index: .5 -> .4 -> ... -> .1 (oldest first)
+    rotated.sort(key=lambda item: item[0], reverse=True)
+    files = [entry for _, entry in rotated]
+    if audit_path.is_file():
+        files.append(audit_path)
+    return files
+
+
 def iter_audit_records(
     path: str | Path,
     *,
     on_malformed: Callable[[int, str], None] | None = None,
+    include_rotated: bool = True,
 ) -> Iterator[tuple[int, dict[str, Any]]]:
-    """Stream ``(line_no, record)`` line-by-line for every valid JSON object line in ``audit.jsonl``.
+    """Stream ``(line_no, record)`` line-by-line across rotated backups and active ``audit.jsonl``.
 
-    ``line_no`` is 1-based physical file line numbering. Both ``JSONDecodeError``
+    ``line_no`` is 1-based physical line numbering within each file. Both ``JSONDecodeError``
     and valid non-dict JSON values trigger ``on_malformed(line_no, raw_line)``.
     Undecodable byte sequences are replaced so damaged lines degrade to malformed
     entries rather than crashing callers, and concurrent log rotation between
-    existence check and open terminates iteration cleanly.
+    existence check and open skips vanished files cleanly.
     """
-    audit_path = Path(path).expanduser()
-    if not audit_path.is_file():
-        return
-    try:
-        fh = audit_path.open("r", encoding="utf-8", errors="replace")
-    except FileNotFoundError:
-        return
-    with fh:
-        for line_no, raw_line in enumerate(fh, start=1):
-            raw_no_nl = raw_line.rstrip("\r\n")
-            line = raw_no_nl.strip()
-            if not line:
-                continue
-            try:
-                rec = json.loads(line)
-            except json.JSONDecodeError:
-                if on_malformed is not None:
-                    on_malformed(line_no, raw_no_nl)
-                continue
-            if not isinstance(rec, dict):
-                if on_malformed is not None:
-                    on_malformed(line_no, raw_no_nl)
-                continue
-            yield line_no, rec
+    for fpath in list_audit_files(path, include_rotated=include_rotated):
+        try:
+            fh = fpath.open("r", encoding="utf-8", errors="replace")
+        except FileNotFoundError:
+            continue
+        with fh:
+            for line_no, raw_line in enumerate(fh, start=1):
+                raw_no_nl = raw_line.rstrip("\r\n")
+                line = raw_no_nl.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    if on_malformed is not None:
+                        on_malformed(line_no, raw_no_nl)
+                    continue
+                if not isinstance(rec, dict):
+                    if on_malformed is not None:
+                        on_malformed(line_no, raw_no_nl)
+                    continue
+                yield line_no, rec
 
 
 def read_audit_records(
     path: str | Path,
     *,
     on_malformed: Callable[[int, str], None] | None = None,
+    include_rotated: bool = True,
 ) -> tuple[list[dict[str, Any]], int]:
-    """Read all valid dict JSONL records from ``path``, returning ``(records, malformed_count)``."""
+    """Read all valid dict JSONL records from ``path`` (and rotated backups), returning ``(records, malformed_count)``."""
     records: list[dict[str, Any]] = []
     malformed = 0
 
@@ -147,6 +197,10 @@ def read_audit_records(
         if on_malformed is not None:
             on_malformed(line_no, raw_line)
 
-    for _line_no, rec in iter_audit_records(path, on_malformed=_handle_malformed):
+    for _line_no, rec in iter_audit_records(
+        path,
+        on_malformed=_handle_malformed,
+        include_rotated=include_rotated,
+    ):
         records.append(rec)
     return records, malformed

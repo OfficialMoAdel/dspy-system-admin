@@ -5,6 +5,7 @@ import contextlib
 import json
 import logging
 import threading
+import weakref
 from collections.abc import Callable, Iterator
 from datetime import datetime, timezone
 from pathlib import Path
@@ -12,6 +13,7 @@ from typing import Any, TypeVar
 
 from ..shared.atomic_io import exclusive_file_lock, write_text_atomic
 from ..shared.audit_io import parse_non_negative_int
+from ..shared.units import normalize_unit_name
 
 log = logging.getLogger(__name__)
 
@@ -19,6 +21,27 @@ DEFAULT_STATE_PATH = "~/.local/share/sysadmin/state.json"
 STATE_SCHEMA_VERSION = 1
 
 _T = TypeVar("_T")
+
+
+class _StatePathLock:
+    """Weak-referenceable wrapper around ``threading.Lock`` for per-path state registries."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+
+
+_STATE_PATH_LOCKS_GUARD = threading.Lock()
+_STATE_PATH_LOCKS: weakref.WeakValueDictionary[Path, _StatePathLock] = weakref.WeakValueDictionary()
+
+
+def _get_state_path_lock(path: Path) -> _StatePathLock:
+    key = path.resolve(strict=False)
+    with _STATE_PATH_LOCKS_GUARD:
+        holder = _STATE_PATH_LOCKS.get(key)
+        if holder is None:
+            holder = _StatePathLock()
+            _STATE_PATH_LOCKS[key] = holder
+        return holder
 
 
 def make_target_key(domain: str, target: str) -> str:
@@ -63,7 +86,8 @@ class StateStore:
 
     def __init__(self, path: str | Path = DEFAULT_STATE_PATH):
         self.path = Path(path).expanduser()
-        self._lock = threading.Lock()
+        self._lock_holder = _get_state_path_lock(self.path)
+        self._lock = self._lock_holder.lock
         self._lock_warned = False
 
     def _warn_lock_unavailable(self, exc: OSError) -> None:
@@ -177,6 +201,8 @@ class StateStore:
         entry["escalated_until"] = 0.0
         entry["reminder_count"] = 0
         entry["attempts"] = []
+        entry["last_action_ts"] = 0.0
+        entry["ack_seq"] = parse_non_negative_int(entry.get("ack_seq"), 0) + 1
 
     @classmethod
     def _is_entry_halted(cls, entry: dict[str, Any]) -> bool:
@@ -211,9 +237,15 @@ class StateStore:
                 return False, "No active escalation halts to acknowledge.", False
             return True, f"Acknowledged and cleared {cleared} halted target(s).", True
 
-        domain, target = parse_target_key(target_key)
+        domain, raw_target = parse_target_key(target_key)
+        target = normalize_unit_name(raw_target) if domain == "systemd" else raw_target
         canonical = make_target_key(domain, target)
         entry = targets.get(canonical)
+        if not isinstance(entry, dict) and target != raw_target:
+            legacy_key = make_target_key(domain, raw_target)
+            entry = targets.get(legacy_key)
+            if isinstance(entry, dict):
+                canonical = legacy_key
         if not isinstance(entry, dict):
             suffix = f" in {state_path}" if state_path is not None else ""
             return False, f"Target '{canonical}' not found{suffix}.", False

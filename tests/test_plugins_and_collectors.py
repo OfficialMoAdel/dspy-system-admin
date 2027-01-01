@@ -440,16 +440,22 @@ class TestDiskPluginImprovements:
             assert "error" in ver.details
 
     def test_collect_disk_context_bounded_and_resilient_to_permission_denied(self):
-        plugin = DiskPlugin(mounts=["/"], max_log_chars=400, simulate=False)
+        plugin = DiskPlugin(mounts=["/"], max_log_chars=400, simulate=False, du_timeout=12)
+        seen_timeouts: list[int | None] = []
 
-        def fake_run(cmd, **_kw):
+        def fake_run(cmd, **kw):
+            if cmd[0] == "du":
+                seen_timeouts.append(kw.get("timeout"))
             if cmd[0] == "journalctl":
                 return subprocess.CompletedProcess(
                     cmd, 0, stdout="Archived and active journals take up 150.0M in the file system.\n", stderr=""
                 )
             if cmd[:2] == ["du", "-sh"]:
                 return subprocess.CompletedProcess(
-                    cmd, 1, stdout="150M\t/var/log/journal\n", stderr="du: cannot read: Permission denied\n"
+                    cmd,
+                    1,
+                    stdout="150M\t/var/log/journal\n",
+                    stderr="du: cannot read directory '/var/lib/docker': Permission denied\n",
                 )
             if "--max-depth=1" in cmd:
                 return subprocess.CompletedProcess(
@@ -461,7 +467,7 @@ class TestDiskPluginImprovements:
                         "320\t/var/log\n"
                         "12\t/tmp\n"
                     ),
-                    stderr="Permission denied",
+                    stderr="du: cannot read directory '/var/lib/postgresql/16/main': Permission denied\n",
                 )
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
@@ -470,4 +476,51 @@ class TestDiskPluginImprovements:
 
         assert len(ctx) <= 400
         assert "42000M\t/var/lib/postgresql" in ctx
+        assert "[unreadable-dirs (likely root/service data)]" in ctx
+        assert "/var/lib/postgresql/16/main" in ctx
+        assert "/var/lib/private" in ctx
+        assert "/var/lib/docker" in ctx
         assert "Permission denied" not in ctx
+        assert "du: cannot read" not in ctx
+        assert seen_timeouts == [12, 12]
+
+    def test_p19_forensics_preserves_du_stderr_and_executor_uses_action_spec_timeouts(self, tmp_path):
+        from sysadmin.storage.forensics import ForensicCollector
+
+        collector = ForensicCollector(output_dir=tmp_path / "forensics", simulate=False)
+
+        def fake_probe_run(cmd, **_kw):
+            if cmd[0] == "du":
+                return subprocess.CompletedProcess(
+                    cmd,
+                    1,
+                    stdout="320\t/var/log\n",
+                    stderr="du: cannot read directory '/var/lib/postgresql': Permission denied\n",
+                )
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+
+        with patch("sysadmin.storage.forensics.subprocess.run", side_effect=fake_probe_run):
+            probes = collector._collect_probes("disk", "/")
+        assert "320\t/var/log" in probes["top_dirs"]
+        assert "[unreadable-dirs (likely root/service data)]" in probes["top_dirs"]
+        assert "/var/lib/postgresql" in probes["top_dirs"]
+
+        # SecureExecutor forwards per-ActionSpec timeouts (90s restart/pkg_cache, 60s journal_vacuum, 30s wifi)
+        audit = AuditLogger(str(tmp_path / "audit.jsonl"))
+        exe = SecureExecutor(audit, dry_run=False, allowed_services=["postgresql.service"], automated=True)
+        recorded_timeouts: list[tuple[str, int | None]] = []
+
+        def fake_exec_run(cmd, **kw):
+            recorded_timeouts.append((cmd[-1], kw.get("timeout")))
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with patch("sysadmin.clients.executor.subprocess.run", side_effect=fake_exec_run):
+            assert exe.execute_for_target("service_restart", "postgresql.service", "test") is True
+            assert exe.execute_for_target("journal_vacuum", "/", "test") is True
+            assert exe.execute_for_target("pkg_cache_clean", "/", "test") is True
+            assert exe.execute_for_target("wifi_up", "wlP9s9", "test") is True
+
+        assert recorded_timeouts[0][1] == 90
+        assert recorded_timeouts[1][1] == 60
+        assert recorded_timeouts[2][1] == 90
+        assert recorded_timeouts[3][1] == 30

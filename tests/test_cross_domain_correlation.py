@@ -1,7 +1,8 @@
-"""Tests for P3-2: Cross-Domain Event Correlation (aggregation window, causal priority, root-cause holding)."""
+"""Tests for P3-2 / P2-5: Cross-Domain Event Correlation using real DiskPlugin & SystemdPlugin."""
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,7 +11,10 @@ from unittest.mock import MagicMock, patch
 from sysadmin import cli
 from sysadmin.clients.executor import SecureExecutor
 from sysadmin.config import AppConfig
-from sysadmin.plugins.base import DomainPlugin, HealthCandidate, IncidentEvent, PluginVerification
+from sysadmin.plugins.base import HealthCandidate
+from sysadmin.plugins.disk_plugin import DiskPlugin
+from sysadmin.plugins.systemd_plugin import SystemdPlugin
+from sysadmin.plugins.wifi_plugin import WiFiPlugin
 from sysadmin.services.correlation import DEFAULT_CORRELATION_WINDOW, EventCorrelator
 from sysadmin.services.incidents import query_incidents
 from sysadmin.services.orchestrator import MultiDomainOrchestrator
@@ -20,69 +24,67 @@ from sysadmin.storage.audit import AuditLogger
 from sysadmin.storage.state import StateStore
 
 
-class _ControllablePlugin(DomainPlugin):
-    """Test plugin with controllable health/verification state and lazy-collection counters."""
+class _RealHostSim:
+    """Mutable fake subprocess responder for real DiskPlugin(max_failures=3) & SystemdPlugin(max_failures=3)."""
 
     def __init__(
         self,
-        domain: str,
-        target: str,
         *,
-        tiers: tuple[str, ...],
-        actions: tuple[str, ...],
-        unhealthy: bool = True,
-        verify_recovered: bool = True,
-        metrics: dict | None = None,
-        logs: str = "sample log",
-    ):
-        self.name = domain
-        self.target = target
-        self.known_issues = f"{domain}_issues"
-        self.remediation_tiers = tiers
-        self.allowed_action_names = actions
-        self.unhealthy = unhealthy
-        self.verify_recovered = verify_recovered
-        self.metrics = metrics or (
-            {"mount": target, "space_pct": 96.0, "inode_pct": 20.0}
-            if domain == "disk"
-            else {"unit": target, "active_state": "failed"}
-        )
-        self.logs = logs
-        self.collect_calls = 0
-        self.reset_calls = 0
+        disk_pct: dict[str, int] | None = None,
+        failed_services: set[str] | None = None,
+        disk_errors: set[str] | None = None,
+        systemd_error: bool = False,
+    ) -> None:
+        self.disk_pct: dict[str, int] = dict(disk_pct or {"/": 40})
+        self.failed_services: set[str] = set(failed_services or ())
+        self.disk_errors: set[str] = set(disk_errors or ())
+        self.systemd_error: bool = bool(systemd_error)
 
-    def check_health(self) -> list[HealthCandidate]:
-        if not self.unhealthy:
-            return []
-        return [
-            HealthCandidate(
-                domain=self.name,
-                target=self.target,
-                metrics=dict(self.metrics),
-                auto_remediate_allowed=True,
+    def run(self, cmd: list[str], **_kw) -> subprocess.CompletedProcess[str]:
+        exe = cmd[0]
+        if exe == "df":
+            mount = cmd[-1]
+            if mount in self.disk_errors:
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=f"df: {mount}: stale mount")
+            pct = self.disk_pct.get(mount, 40)
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=(
+                    "Filesystem 1024-blocks Used Available Capacity Mounted on\n"
+                    f"/dev/sda1 100000 {pct * 1000} {(100 - pct) * 1000} {pct}% {mount}\n"
+                ),
+                stderr="",
             )
-        ]
-
-    def collect_context(self, candidate: HealthCandidate) -> IncidentEvent:
-        self.collect_calls += 1
-        return IncidentEvent(
-            domain=candidate.domain,
-            target=candidate.target,
-            metrics=dict(candidate.metrics),
-            recent_logs=self.logs,
-            auto_remediate_allowed=candidate.auto_remediate_allowed,
-        )
-
-    def poll(self) -> list[IncidentEvent]:
-        return [self.collect_context(c) for c in self.check_health()]
-
-    def verify(self, target: str) -> PluginVerification:
-        if self.verify_recovered:
-            self.unhealthy = False
-        return PluginVerification(recovered=self.verify_recovered, details={"target": target})
-
-    def reset_target(self, target: str) -> None:
-        self.reset_calls += 1
+        if exe == "du":
+            return subprocess.CompletedProcess(cmd, 0, stdout="4200\t/var/log/journal\n", stderr="")
+        if exe == "systemctl":
+            if self.systemd_error:
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="dbus timeout")
+            if "--state=failed" in cmd:
+                lines = [f"{svc} loaded failed failed {svc}" for svc in sorted(self.failed_services)]
+                return subprocess.CompletedProcess(cmd, 0, stdout=("\n".join(lines) + "\n") if lines else "", stderr="")
+            if "--state=activating" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            if "is-active" in cmd:
+                unit = cmd[-1]
+                if unit in self.failed_services:
+                    return subprocess.CompletedProcess(cmd, 3, stdout="failed\n", stderr="")
+                return subprocess.CompletedProcess(cmd, 0, stdout="active\n", stderr="")
+            if "show" in cmd:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout="ActiveState=failed\nSubState=failed\nResult=exit-code\nExecMainStatus=1\nNRestarts=1\n",
+                    stderr="",
+                )
+        if exe == "journalctl":
+            if "--disk-usage" in cmd:
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout="Archived and active journals take up 4.2G in the file system.\n", stderr=""
+                )
+            return subprocess.CompletedProcess(cmd, 0, stdout="worker exited on signal 11\n", stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
 
 def _read_audit(path: Path) -> list[dict]:
@@ -97,23 +99,20 @@ class TestCrossDomainCausalPriorityAndHolding:
         audit = AuditLogger(str(audit_path), mode="dry_run")
         exe = SecureExecutor(audit, dry_run=True, allowed_services=["nginx.service"], automated=True)
 
-        # Register systemd FIRST (matching production DEFAULT_DOMAINS=["systemd", "disk"])
-        systemd_plugin = _ControllablePlugin(
-            "systemd",
-            "nginx.service",
-            tiers=("service_restart",),
-            actions=("service_restart",),
-            unhealthy=True,
-            verify_recovered=True,
-        )
-        disk_plugin = _ControllablePlugin(
-            "disk",
-            "/",
-            tiers=("journal_vacuum", "pkg_cache_clean"),
-            actions=("journal_vacuum", "pkg_cache_clean"),
-            unhealthy=True,
-            verify_recovered=True,
-        )
+        # Real DiskPlugin(max_failures=3) & SystemdPlugin(max_failures=3), registering systemd FIRST
+        host = _RealHostSim(disk_pct={"/": 96}, failed_services={"nginx.service"})
+        systemd_plugin = SystemdPlugin(allowed_services=["nginx.service"], max_failures=3, simulate=False)
+        disk_plugin = DiskPlugin(mounts=["/"], space_threshold=85.0, max_failures=3, simulate=False)
+
+        orig_exec = exe.execute_detailed
+
+        def exec_and_recover(action, target, reason="", **kw):
+            res = orig_exec(action, target, reason, **kw)
+            if action == "journal_vacuum":
+                host.disk_pct["/"] = 45
+            elif action == "service_restart":
+                host.failed_services.discard(target)
+            return res
 
         call_order: list[str] = []
 
@@ -136,9 +135,19 @@ class TestCrossDomainCausalPriorityAndHolding:
             clock=lambda: clock[0],
         )
 
-        handled = orch.run_once()
+        with (
+            patch("subprocess.run", side_effect=host.run),
+            patch.object(exe, "execute_detailed", side_effect=exec_and_recover),
+        ):
+            # Ticks 1 & 2 build consecutive failure counters (1/3, 2/3)
+            assert orch.run_once() == 0
+            clock[0] += 10.0
+            assert orch.run_once() == 0
+            clock[0] += 10.0
+            # Tick 3 (3/3): disk remediates & recovers first, then systemd restarts!
+            handled = orch.run_once()
+
         assert handled == 2
-        # Causal order strictly enforced: disk:/ BEFORE systemd:nginx.service
         assert call_order == ["disk:/", "systemd:nginx.service"]
 
         records = _read_audit(audit_path)
@@ -147,7 +156,6 @@ class TestCrossDomainCausalPriorityAndHolding:
             ("disk", "journal_vacuum"),
             ("systemd", "service_restart"),
         ]
-        # Both decisions share the exact same correlation_id
         decisions = [r for r in records if r["event"] == "decision"]
         assert len(decisions) == 2
         assert decisions[0].get("correlation_id") is not None
@@ -158,26 +166,12 @@ class TestCrossDomainCausalPriorityAndHolding:
         audit = AuditLogger(str(audit_path), mode="enforce")
         exe = SecureExecutor(audit, dry_run=True, allowed_services=["nginx.service"], automated=True)
 
-        systemd_plugin = _ControllablePlugin(
-            "systemd",
-            "nginx.service",
-            tiers=("service_restart",),
-            actions=("service_restart",),
-            unhealthy=True,
-            verify_recovered=True,
-        )
-        disk_plugin = _ControllablePlugin(
-            "disk",
-            "/",
-            tiers=("journal_vacuum", "pkg_cache_clean"),
-            actions=("journal_vacuum", "pkg_cache_clean"),
-            unhealthy=True,
-            verify_recovered=False,
-        )
+        host = _RealHostSim(disk_pct={"/": 96}, failed_services={"nginx.service"})
+        systemd_plugin = SystemdPlugin(allowed_services=["nginx.service"], max_failures=3, simulate=False)
+        disk_plugin = DiskPlugin(mounts=["/"], space_threshold=85.0, max_failures=3, simulate=False)
 
         def fake_diagnoser(*, domain: str, **_kw) -> DiagnosisResult:
             if domain == "disk":
-                # Escalate-only root cause -> disk remains active & halted
                 return DiagnosisResult(issue_detected=True, issue_type="disk_data_growth", severity="critical")
             return DiagnosisResult(issue_detected=True, issue_type="service_crash", severity="critical")
 
@@ -194,14 +188,23 @@ class TestCrossDomainCausalPriorityAndHolding:
             clock=lambda: clock[0],
         )
 
-        with patch("sysadmin.clients.notifier.EscalationNotifier.send_detailed") as mock_alert:
+        with (
+            patch("subprocess.run", side_effect=host.run),
+            patch.object(systemd_plugin, "collect_context", wraps=systemd_plugin.collect_context) as spy_sys_collect,
+            patch("sysadmin.clients.notifier.EscalationNotifier.send_detailed") as mock_alert,
+        ):
             mock_alert.return_value = SimpleNamespace(notified=True, webhook_notified=True, desktop_notified=False)
 
-            # Tick 1: disk escalates -> nginx.service is HELD (no collect_context, no restart!)
-            handled1 = orch.run_once()
-            assert handled1 == 1
-            assert systemd_plugin.collect_calls == 0
-            assert systemd_plugin.reset_calls == 0
+            # Ticks 1 & 2: below max_failures=3
+            assert orch.run_once() == 0
+            clock[0] += 10.0
+            assert orch.run_once() == 0
+            clock[0] += 10.0
+
+            # Tick 3 (3/3): disk escalates -> nginx.service is HELD (zero collect_context, zero restart!)
+            handled3 = orch.run_once()
+            assert handled3 == 1
+            assert spy_sys_collect.call_count == 0
 
             records1 = _read_audit(audit_path)
             holds1 = [r for r in records1 if r["event"] == "correlated_hold"]
@@ -212,21 +215,20 @@ class TestCrossDomainCausalPriorityAndHolding:
             disk_esc = next(r for r in records1 if r["event"] == "escalation")
             assert holds1[0]["correlation_id"] == disk_esc["correlation_id"]
 
-            # Tick 2 (10s later): disk still unhealthy/halted -> nginx stays HELD without audit spam
+            # Tick 4 (10s later): disk still full/halted -> nginx stays HELD without audit spam
             clock[0] += 10.0
-            handled2 = orch.run_once()
-            assert handled2 == 0
-            assert systemd_plugin.collect_calls == 0
+            handled4 = orch.run_once()
+            assert handled4 == 0
+            assert spy_sys_collect.call_count == 0
             holds2 = [r for r in _read_audit(audit_path) if r["event"] == "correlated_hold"]
-            assert len(holds2) == 1  # rate-limited (no duplicate hold spam)
+            assert len(holds2) == 1
 
-            # Tick 3: operator frees disk space -> disk becomes healthy -> halt clears -> nginx released & restarts!
+            # Tick 5: operator frees disk space -> disk healthy -> halt clears -> nginx released & restarts!
             clock[0] += 10.0
-            disk_plugin.unhealthy = False
-            disk_plugin.verify_recovered = True
-            handled3 = orch.run_once()
-            assert handled3 == 1
-            assert systemd_plugin.collect_calls == 1
+            host.disk_pct["/"] = 45
+            handled5 = orch.run_once()
+            assert handled5 == 1
+            assert spy_sys_collect.call_count == 1
 
         records_final = _read_audit(audit_path)
         actions = [r for r in records_final if r["event"] == "action"]
@@ -234,7 +236,6 @@ class TestCrossDomainCausalPriorityAndHolding:
         assert actions[0]["domain"] == "systemd"
         assert actions[0]["action"] == "service_restart"
 
-        # Verify report.py & incidents.py handle correlated_hold and correlation_id
         rep = generate_report(audit_path, days=0)
         assert rep["correlated_holds"] == 1
         assert "Correlated holds: 1" in format_report(rep)
@@ -250,15 +251,13 @@ class TestCrossDomainCausalPriorityAndHolding:
         store = StateStore(state_path)
         clock = [2000.0]
 
-        # Run 1: disk:/ escalates and persists halt into state.json
+        host = _RealHostSim(disk_pct={"/": 96}, failed_services=set())
+
+        # Run 1: disk:/ reaches max_failures=3, escalates, and persists halt into state.json
         audit1 = AuditLogger(str(audit_path), mode="enforce")
         exe1 = SecureExecutor(audit1, dry_run=True, allowed_services=["nginx.service"], automated=True)
-        disk1 = _ControllablePlugin(
-            "disk", "/", tiers=("journal_vacuum",), actions=("journal_vacuum",), unhealthy=True, verify_recovered=False
-        )
-        systemd1 = _ControllablePlugin(
-            "systemd", "nginx.service", tiers=("service_restart",), actions=("service_restart",), unhealthy=False
-        )
+        disk1 = DiskPlugin(mounts=["/"], space_threshold=85.0, max_failures=3, simulate=False)
+        systemd1 = SystemdPlugin(allowed_services=["nginx.service"], max_failures=3, simulate=False)
         orch1 = MultiDomainOrchestrator(
             plugins=[systemd1, disk1],
             executor=exe1,
@@ -272,20 +271,22 @@ class TestCrossDomainCausalPriorityAndHolding:
             dry_run=True,
             clock=lambda: clock[0],
         )
-        with patch("sysadmin.clients.notifier.EscalationNotifier.send_detailed") as mock_alert:
+        with (
+            patch("subprocess.run", side_effect=host.run),
+            patch("sysadmin.clients.notifier.EscalationNotifier.send_detailed") as mock_alert,
+        ):
             mock_alert.return_value = SimpleNamespace(notified=True, webhook_notified=True, desktop_notified=False)
-            orch1.run_once()
+            for _ in range(3):
+                orch1.run_once()
+                clock[0] += 10.0
 
-        # Run 2 (simulated daemon restart): nginx fails while disk:/ is still halted in state.json
+        # Run 2 (simulated daemon restart): nginx fails while disk:/ stays 96% full and halted in state.json
         clock[0] += 30.0
+        host.failed_services.add("nginx.service")
         audit2 = AuditLogger(str(audit_path), mode="enforce")
         exe2 = SecureExecutor(audit2, dry_run=True, allowed_services=["nginx.service"], automated=True)
-        disk2 = _ControllablePlugin(
-            "disk", "/", tiers=("journal_vacuum",), actions=("journal_vacuum",), unhealthy=True, verify_recovered=False
-        )
-        systemd2 = _ControllablePlugin(
-            "systemd", "nginx.service", tiers=("service_restart",), actions=("service_restart",), unhealthy=True
-        )
+        disk2 = DiskPlugin(mounts=["/"], space_threshold=85.0, max_failures=3, simulate=False)
+        systemd2 = SystemdPlugin(allowed_services=["nginx.service"], max_failures=3, simulate=False)
         orch2 = MultiDomainOrchestrator(
             plugins=[systemd2, disk2],
             executor=exe2,
@@ -299,9 +300,16 @@ class TestCrossDomainCausalPriorityAndHolding:
             dry_run=True,
             clock=lambda: clock[0],
         )
-        handled = orch2.run_once()
-        assert handled == 0
-        assert systemd2.collect_calls == 0
+        with (
+            patch("subprocess.run", side_effect=host.run),
+            patch.object(systemd2, "collect_context", wraps=systemd2.collect_context) as spy_sys2,
+        ):
+            for _ in range(3):
+                handled = orch2.run_once()
+                assert handled == 0
+                clock[0] += 10.0
+            assert spy_sys2.call_count == 0
+
         holds = [r for r in _read_audit(audit_path) if r["event"] == "correlated_hold"]
         assert len(holds) == 1
         assert holds[0]["held_by"] == ["disk:/"]
@@ -313,22 +321,9 @@ class TestAggregationWindow:
         audit = AuditLogger(str(audit_path), mode="enforce")
         exe = SecureExecutor(audit, dry_run=True, allowed_services=["postgresql.service"], automated=True)
 
-        systemd_plugin = _ControllablePlugin(
-            "systemd",
-            "postgresql.service",
-            tiers=("service_restart",),
-            actions=("service_restart",),
-            unhealthy=True,
-            verify_recovered=True,
-        )
-        disk_plugin = _ControllablePlugin(
-            "disk",
-            "/var",
-            tiers=("journal_vacuum",),
-            actions=("journal_vacuum",),
-            unhealthy=False,  # Quiet on tick 1; fires 5s later!
-            verify_recovered=False,
-        )
+        host = _RealHostSim(disk_pct={"/var": 40}, failed_services={"postgresql.service"})
+        systemd_plugin = SystemdPlugin(allowed_services=["postgresql.service"], max_failures=3, simulate=False)
+        disk_plugin = DiskPlugin(mounts=["/var"], space_threshold=85.0, max_failures=3, simulate=False)
 
         def fake_diagnoser(*, domain: str, **_kw) -> DiagnosisResult:
             if domain == "disk":
@@ -348,19 +343,29 @@ class TestAggregationWindow:
             clock=lambda: clock[0],
         )
 
-        with patch("sysadmin.clients.notifier.EscalationNotifier.send_detailed") as mock_alert:
+        with (
+            patch("subprocess.run", side_effect=host.run),
+            patch.object(systemd_plugin, "collect_context", wraps=systemd_plugin.collect_context) as spy_sys,
+            patch("sysadmin.clients.notifier.EscalationNotifier.send_detailed") as mock_alert,
+        ):
             mock_alert.return_value = SimpleNamespace(notified=True, webhook_notified=True, desktop_notified=False)
 
-            # t=5000: postgresql fails, disk quiet -> buffered inside 12s window
+            # Ticks 1 & 2: postgresql 1/3, 2/3; disk starts failing on tick 2 (1/3)
+            assert orch.run_once() == 0
+            clock[0] = 5002.0
+            host.disk_pct["/var"] = 96
+            assert orch.run_once() == 0
+
+            # Tick 3 (t=5004): postgresql hits 3/3 -> buffered in 12s window; disk is 2/3
+            clock[0] = 5004.0
             assert orch.run_once() == 0
             assert orch.correlator.pending_count == 1
-            assert systemd_plugin.collect_calls == 0
+            assert spy_sys.call_count == 0
 
-            # t=5005 (within 12s window): disk:/var fires and escalates -> postgresql transitions to HELD!
-            clock[0] = 5005.0
-            disk_plugin.unhealthy = True
+            # Tick 4 (t=5008, within 12s window): disk:/var hits 3/3 and escalates -> postgresql transitions to HELD!
+            clock[0] = 5008.0
             assert orch.run_once() == 1
-            assert systemd_plugin.collect_calls == 0
+            assert spy_sys.call_count == 0
 
         records = _read_audit(audit_path)
         assert any(r["event"] == "escalation" and r["domain"] == "disk" for r in records)
@@ -377,12 +382,9 @@ class TestAggregationWindow:
         audit = AuditLogger(str(audit_path), mode="dry_run")
         exe = SecureExecutor(audit, dry_run=True, allowed_services=["nginx.service"], automated=True)
 
-        systemd_plugin = _ControllablePlugin(
-            "systemd", "nginx.service", tiers=("service_restart",), actions=("service_restart",), unhealthy=True
-        )
-        disk_plugin = _ControllablePlugin(
-            "disk", "/", tiers=("journal_vacuum",), actions=("journal_vacuum",), unhealthy=False
-        )
+        host = _RealHostSim(disk_pct={"/": 40}, failed_services={"nginx.service"})
+        systemd_plugin = SystemdPlugin(allowed_services=["nginx.service"], max_failures=3, simulate=False)
+        disk_plugin = DiskPlugin(mounts=["/"], space_threshold=85.0, max_failures=3, simulate=False)
 
         clock = [6000.0]
         orch = MultiDomainOrchestrator(
@@ -399,30 +401,36 @@ class TestAggregationWindow:
             clock=lambda: clock[0],
         )
 
-        # t=6000 -> buffered
-        assert orch.run_once() == 0
-        # t=6008 (8s < 12s) -> still buffered
-        clock[0] = 6008.0
-        assert orch.run_once() == 0
-        assert systemd_plugin.collect_calls == 0
+        with (
+            patch("subprocess.run", side_effect=host.run),
+            patch.object(systemd_plugin, "collect_context", wraps=systemd_plugin.collect_context) as spy_sys,
+        ):
+            # Build 3/3 failures -> buffered at t=6000
+            assert orch.run_once() == 0
+            assert orch.run_once() == 0
+            assert orch.run_once() == 0
+            assert orch.correlator.pending_count == 1
+            assert spy_sys.call_count == 0
 
-        # t=6012 (12s >= 12s) -> flushed and restarted normally
-        clock[0] = 6012.0
-        assert orch.run_once() == 1
-        assert systemd_plugin.collect_calls == 1
-        assert orch.correlator.pending_count == 0
+            # t=6008 (8s < 12s) -> still buffered
+            clock[0] = 6008.0
+            assert orch.run_once() == 0
+            assert spy_sys.call_count == 0
+
+            # t=6012 (12s >= 12s) -> flushed and restarted normally
+            clock[0] = 6012.0
+            assert orch.run_once() == 1
+            assert spy_sys.call_count == 1
+            assert orch.correlator.pending_count == 0
 
     def test_buffered_systemd_drops_silently_if_service_self_recovers_before_window_expires(self, tmp_path):
         audit_path = tmp_path / "audit.jsonl"
         audit = AuditLogger(str(audit_path), mode="dry_run")
         exe = SecureExecutor(audit, dry_run=True, allowed_services=["nginx.service"], automated=True)
 
-        systemd_plugin = _ControllablePlugin(
-            "systemd", "nginx.service", tiers=("service_restart",), actions=("service_restart",), unhealthy=True
-        )
-        disk_plugin = _ControllablePlugin(
-            "disk", "/", tiers=("journal_vacuum",), actions=("journal_vacuum",), unhealthy=False
-        )
+        host = _RealHostSim(disk_pct={"/": 40}, failed_services={"nginx.service"})
+        systemd_plugin = SystemdPlugin(allowed_services=["nginx.service"], max_failures=3, simulate=False)
+        disk_plugin = DiskPlugin(mounts=["/"], space_threshold=85.0, max_failures=3, simulate=False)
 
         clock = [7000.0]
         orch = MultiDomainOrchestrator(
@@ -437,23 +445,28 @@ class TestAggregationWindow:
             clock=lambda: clock[0],
         )
 
-        assert orch.run_once() == 0
-        assert orch.correlator.pending_count == 1
+        with (
+            patch("subprocess.run", side_effect=host.run),
+            patch.object(systemd_plugin, "collect_context", wraps=systemd_plugin.collect_context) as spy_sys,
+        ):
+            for _ in range(3):
+                assert orch.run_once() == 0
+            assert orch.correlator.pending_count == 1
 
-        # Service recovers on its own at t=7005 -> pending entry cleared, zero actions
-        clock[0] = 7005.0
-        systemd_plugin.unhealthy = False
-        assert orch.run_once() == 0
-        assert orch.correlator.pending_count == 0
-        assert systemd_plugin.collect_calls == 0
+            # Service recovers on its own at t=7005 -> pending entry cleared, zero actions
+            clock[0] = 7005.0
+            host.failed_services.clear()
+            assert orch.run_once() == 0
+            assert orch.correlator.pending_count == 0
+            assert spy_sys.call_count == 0
 
     def test_single_domain_systemd_never_buffers_even_with_positive_correlation_window(self, tmp_path):
         audit_path = tmp_path / "audit.jsonl"
         audit = AuditLogger(str(audit_path), mode="dry_run")
         exe = SecureExecutor(audit, dry_run=True, allowed_services=["nginx.service"], automated=True)
-        systemd_plugin = _ControllablePlugin(
-            "systemd", "nginx.service", tiers=("service_restart",), actions=("service_restart",), unhealthy=True
-        )
+
+        host = _RealHostSim(failed_services={"nginx.service"})
+        systemd_plugin = SystemdPlugin(allowed_services=["nginx.service"], max_failures=3, simulate=False)
 
         orch = MultiDomainOrchestrator(
             plugins=[systemd_plugin],  # No disk plugin enabled
@@ -467,9 +480,15 @@ class TestAggregationWindow:
             dry_run=True,
             correlation_window=15.0,
         )
-        # Executes immediately on first tick without waiting 15s
-        assert orch.run_once() == 1
-        assert systemd_plugin.collect_calls == 1
+        with (
+            patch("subprocess.run", side_effect=host.run),
+            patch.object(systemd_plugin, "collect_context", wraps=systemd_plugin.collect_context) as spy_sys,
+        ):
+            assert orch.run_once() == 0
+            assert orch.run_once() == 0
+            # Executes immediately on 3/3 threshold tick without waiting 15s
+            assert orch.run_once() == 1
+            assert spy_sys.call_count == 1
 
 
 class TestShadowModeAndConfigCliCorrelation:
@@ -478,12 +497,9 @@ class TestShadowModeAndConfigCliCorrelation:
         audit = AuditLogger(str(audit_path), mode="shadow")
         exe = SecureExecutor(audit, dry_run=True, allowed_services=["nginx.service"], automated=True)
 
-        systemd_plugin = _ControllablePlugin(
-            "systemd", "nginx.service", tiers=("service_restart",), actions=("service_restart",), unhealthy=True
-        )
-        disk_plugin = _ControllablePlugin(
-            "disk", "/", tiers=("journal_vacuum",), actions=("journal_vacuum",), unhealthy=True
-        )
+        host = _RealHostSim(disk_pct={"/": 96}, failed_services={"nginx.service"})
+        systemd_plugin = SystemdPlugin(allowed_services=["nginx.service"], max_failures=3, simulate=False)
+        disk_plugin = DiskPlugin(mounts=["/"], space_threshold=85.0, max_failures=3, simulate=False)
 
         def fake_diagnoser(*, domain: str, **_kw) -> DiagnosisResult:
             if domain == "disk":
@@ -500,9 +516,15 @@ class TestShadowModeAndConfigCliCorrelation:
             shadow=True,
             correlation_window=0.0,
         )
-        handled = orch.run_once()
-        assert handled == 1
-        assert systemd_plugin.collect_calls == 0
+        with (
+            patch("subprocess.run", side_effect=host.run),
+            patch.object(systemd_plugin, "collect_context", wraps=systemd_plugin.collect_context) as spy_sys,
+        ):
+            assert orch.run_once() == 0
+            assert orch.run_once() == 0
+            handled = orch.run_once()
+            assert handled == 1
+            assert spy_sys.call_count == 0
 
         records = _read_audit(audit_path)
         assert any(r["event"] == "shadow_action" and r["would_execute"] == "journal_vacuum" for r in records)
@@ -564,8 +586,8 @@ class TestShadowModeAndConfigCliCorrelation:
             ),
         ):
             cli.main()
-        assert captured["kwargs"]["correlation_window"] == 14.0
-        assert captured["kwargs"]["enable_correlation"] is True
+        assert captured["kwargs"]["runtime_config"].correlation_window == 14.0
+        assert captured["kwargs"]["runtime_config"].enable_correlation is True
 
         with (
             patch("sysadmin.services.agent.configure_lm"),
@@ -588,5 +610,143 @@ class TestShadowModeAndConfigCliCorrelation:
             ),
         ):
             cli.main()
-        assert captured["kwargs"]["correlation_window"] == 0.0
-        assert captured["kwargs"]["enable_correlation"] is False
+        assert captured["kwargs"]["runtime_config"].correlation_window == 0.0
+        assert captured["kwargs"]["runtime_config"].enable_correlation is False
+
+
+class TestP02RealPluginCorrelationAndCollectorErrors:
+    def test_real_disk_and_systemd_plugins_keep_postgresql_held_across_ticks_3_to_6(self, tmp_path):
+        audit_path = tmp_path / "audit.jsonl"
+        audit = AuditLogger(str(audit_path), mode="enforce")
+        exe = SecureExecutor(
+            audit,
+            dry_run=True,
+            allowed_services=["postgresql.service"],
+            automated=True,
+        )
+
+        host = _RealHostSim(disk_pct={"/": 95}, failed_services={"postgresql.service"})
+        disk_plugin = DiskPlugin(mounts=["/"], space_threshold=85.0, max_failures=3, simulate=False)
+        systemd_plugin = SystemdPlugin(
+            allowed_services=["postgresql.service"], max_failures=3, simulate=False
+        )
+
+        def fake_diagnoser(*, domain: str, **_kw):
+            if domain == "disk":
+                return DiagnosisResult(issue_detected=True, issue_type="disk_journal_bloat", severity="critical")
+            return DiagnosisResult(issue_detected=True, issue_type="service_crash", severity="critical")
+
+        clock = [1000.0]
+        orch = MultiDomainOrchestrator(
+            plugins=[systemd_plugin, disk_plugin],
+            executor=exe,
+            audit=audit,
+            diagnoser=fake_diagnoser,
+            cooldown=0.0,
+            post_reset_sleep=0.0,
+            dry_run=True,
+            correlation_window=0.0,
+            clock=lambda: clock[0],
+        )
+
+        with patch("subprocess.run", side_effect=host.run):
+            for _tick in range(1, 7):
+                clock[0] += 10.0
+                orch.run_once()
+
+        records = _read_audit(audit_path)
+        restarted_pg = [
+            r for r in records if r["event"] == "action" and r["action"] == "service_restart"
+        ]
+        assert restarted_pg == [], "postgresql.service must remain held while disk:/ stays 95% full"
+        assert any(r["event"] == "correlated_hold" and r["target"] == "postgresql.service" for r in records)
+        assert ("disk", "/") in orch.correlator._active_roots
+
+    def test_collector_errors_preserve_root_causes_holds_and_counters(self, tmp_path):
+        audit_path = tmp_path / "audit.jsonl"
+        audit = AuditLogger(str(audit_path), mode="enforce")
+        exe = SecureExecutor(audit, dry_run=True, allowed_services=["nginx.service"], automated=True)
+
+        host = _RealHostSim(disk_pct={"/": 95, "/data": 40}, failed_services={"nginx.service"})
+        disk_plugin = DiskPlugin(mounts=["/", "/data"], space_threshold=85.0, max_failures=2, simulate=False)
+        systemd_plugin = SystemdPlugin(allowed_services=["nginx.service"], max_failures=2, simulate=False)
+
+        clock = [2000.0]
+        orch = MultiDomainOrchestrator(
+            plugins=[systemd_plugin, disk_plugin],
+            executor=exe,
+            audit=audit,
+            diagnoser=MagicMock(
+                return_value=DiagnosisResult(issue_detected=True, issue_type="disk_journal_bloat", severity="critical")
+            ),
+            cooldown=0.0,
+            post_reset_sleep=0.0,
+            dry_run=True,
+            correlation_window=0.0,
+            clock=lambda: clock[0],
+        )
+
+        with patch("subprocess.run", side_effect=host.run):
+            # Tick 1 & 2: disk:/ hits max_failures=2 and stays active; nginx.service is held
+            orch.run_once()
+            clock[0] += 10.0
+            orch.run_once()
+            assert ("disk", "/") in orch.correlator._active_roots
+            assert ("systemd", "nginx.service") in orch.correlator._pending
+
+            # Tick 3: transient df error on / AND systemctl rc=1 -> root cause, hold, and counters survive!
+            host.disk_errors.add("/")
+            host.systemd_error = True
+            prev_systemd_count = systemd_plugin._failure_counts.get("nginx.service", 0)
+            clock[0] += 10.0
+            orch.run_once()
+
+            assert ("disk", "/") in orch.correlator._active_roots
+            assert ("systemd", "nginx.service") in orch.correlator._pending
+            assert systemd_plugin._failure_counts.get("nginx.service", 0) == prev_systemd_count
+
+            # Tick 4: /data df error must NOT block / recovery when / returns healthy
+            host.disk_errors.discard("/")
+            host.disk_pct["/"] = 40
+            host.disk_errors.add("/data")
+            host.systemd_error = False
+            clock[0] += 10.0
+            orch.run_once()
+            assert ("disk", "/") not in orch.correlator._active_roots
+
+    def test_wifi_collector_errors_do_not_trigger_false_wifi_reset(self):
+        plugin = WiFiPlugin(iface="wlP9s9", max_failures=1, simulate=False)
+
+        # 1. Unreadable operstate -> poll_ok=False, zero triggered candidates
+        with (
+            patch("sysadmin.plugins.monitor.Path.read_text", side_effect=OSError("ENODEV")),
+            patch(
+                "sysadmin.plugins.monitor.subprocess.run",
+                return_value=subprocess.CompletedProcess(
+                    ["iw"],
+                    0,
+                    stdout="signal: -50 dBm\nrx bitrate: 300 MBit/s\ntx bitrate: 300 MBit/s\n",
+                    stderr="",
+                ),
+            ),
+        ):
+            res = plugin.check_health_detailed()
+            assert res.poll_ok is False
+            assert res.triggered_candidates == []
+            assert res.anomalous_targets == set()
+            assert res.failed_targets == {"wlP9s9"}
+            assert plugin.monitor._consecutive_failures == 0
+
+        # 2. iw timeout -> poll_ok=False, zero triggered candidates
+        with (
+            patch("sysadmin.plugins.monitor.Path.read_text", return_value="up\n"),
+            patch(
+                "sysadmin.plugins.monitor.subprocess.run",
+                side_effect=subprocess.TimeoutExpired(["iw"], 5),
+            ),
+        ):
+            res2 = plugin.check_health_detailed()
+            assert res2.poll_ok is False
+            assert res2.triggered_candidates == []
+            assert res2.failed_targets == {"wlP9s9"}
+            assert plugin.monitor._consecutive_failures == 0

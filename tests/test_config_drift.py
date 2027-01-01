@@ -1,12 +1,17 @@
 """Tests for P3-1: Deterministic Config-Drift Gate (mtime + SHA-256 checksum tracking)."""
 from __future__ import annotations
 
+import errno
 import json
+import logging
 import os
+import stat
 import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
+
+import pytest
 
 from sysadmin import cli
 from sysadmin.clients.executor import SecureExecutor
@@ -535,3 +540,330 @@ class TestAppConfigAndCliConfigDrift:
         assert "config_drift" in events
         assert "action" not in events
         assert "escalation" in events
+
+
+class TestP03ConfigDriftHardening:
+    def test_aged_edit_and_addition_expire_by_mtime_while_preserved_old_mtime_package_deploy_triggers_drift(
+        self, tmp_path
+    ):
+        cfg_dir = tmp_path / "nginx"
+        cfg_dir.mkdir()
+        conf = cfg_dir / "nginx.conf"
+        conf.write_text("worker_processes 1;", encoding="utf-8")
+
+        clock = [1_700_000_000.0]
+        _set_mtime(conf, clock[0] - 7200.0)
+
+        gate = ConfigDriftGate(
+            {"nginx.service": [str(cfg_dir)]},
+            window_sec=900.0,
+            include_defaults=False,
+            clock=lambda: clock[0],
+        )
+        gate.prime(["nginx.service"])
+        assert gate.check("nginx.service").drifted is False
+
+        # Edit on Day 10 (t0 + 100s) + add new file at t0 + 100s, then crash at t0 + 100s + window + 120s
+        edit_ts = clock[0] + 100.0
+        conf.write_text("worker_processes 2;", encoding="utf-8")
+        _set_mtime(conf, edit_ts)
+        added = cfg_dir / "site.conf"
+        added.write_text("server {}", encoding="utf-8")
+        _set_mtime(added, edit_ts)
+
+        clock[0] = edit_ts + 900.0 + 120.0
+        res_aged = gate.check("nginx.service")
+        assert res_aged.drifted is False
+
+        # Brand-new file dropped with a 6-month-old preserved mtime (dpkg/tar/cp -p deploy) -> MUST trigger drift!
+        clock[0] += 30.0
+        pkg_file = cfg_dir / "pkg_dropin.conf"
+        pkg_file.write_text("gzip on;", encoding="utf-8")
+        _set_mtime(pkg_file, clock[0] - 180 * 86400.0)
+        res_pkg = gate.check("nginx.service")
+        assert res_pkg.drifted is True
+        assert res_pkg.changed_files[0].change_type == "added"
+        assert res_pkg.changed_files[0].path == str(pkg_file)
+
+        # Expires cleanly after window_sec elapses from detection time
+        clock[0] += 901.0
+        assert gate.check("nginx.service").drifted is False
+
+    def test_periodic_refresh_is_stat_first_while_check_still_catches_mtime_preserved_edits(self, tmp_path):
+        cfg_dir = tmp_path / "nginx"
+        cfg_dir.mkdir()
+        conf = cfg_dir / "nginx.conf"
+        conf.write_text("worker_processes 1;", encoding="utf-8")
+
+        clock = [1_700_000_000.0]
+        old_mtime = clock[0] - 3600.0
+        _set_mtime(conf, old_mtime)
+
+        gate = ConfigDriftGate(
+            {"nginx.service": [str(cfg_dir)]},
+            window_sec=900.0,
+            include_defaults=False,
+            clock=lambda: clock[0],
+        )
+        gate.prime(["nginx.service"])
+
+        # Advance 60s with unchanged metadata -> stat-first refresh performs ZERO SHA-256 file reads
+        clock[0] += 60.0
+        with patch("sysadmin.services.config_drift._hash_file_sha256") as mock_hash:
+            assert gate.refresh_if_due(clock[0], interval=60.0) is True
+            mock_hash.assert_not_called()
+
+        # Within interval -> no-op
+        clock[0] += 10.0
+        assert gate.refresh_if_due(clock[0], interval=60.0) is False
+
+        # Mtime-preserved byte edit -> on-failure check() runs full SHA-256 and catches it!
+        clock[0] += 10.0
+        conf.write_text("worker_processes 9;", encoding="utf-8")
+        _set_mtime(conf, old_mtime)
+        res = gate.check("nginx.service")
+        assert res.drifted is True
+        assert res.changed_files[0].change_type == "modified"
+
+    def test_symlinks_dangling_loops_and_non_regular_targets_safe_mocked(self, tmp_path):
+        cfg_dir = tmp_path / "sites-enabled"
+        cfg_dir.mkdir()
+        link_file = cfg_dir / "app.conf"
+        link_file.write_text("placeholder", encoding="utf-8")
+
+        clock = [1_700_000_000.0]
+        old_ns = int((clock[0] - 7200.0) * 1e9)
+        link_lstat = SimpleNamespace(st_mode=stat.S_IFLNK | 0o777, st_mtime_ns=old_ns, st_size=16, st_ino=101)
+        fifo_stat = SimpleNamespace(st_mode=stat.S_IFIFO | 0o600, st_mtime_ns=old_ns, st_size=0, st_ino=202)
+        real_lstat = os.lstat
+
+        def fake_lstat(p):
+            if str(p) == str(link_file):
+                return link_lstat
+            return real_lstat(p)
+
+        # 1. Dangling symlink (FileNotFoundError on target stat) -> tracked cleanly, no crash
+        with (
+            patch("sysadmin.services.config_drift.os.lstat", side_effect=fake_lstat),
+            patch("sysadmin.services.config_drift.os.readlink", return_value="../sites-available/missing.conf"),
+            patch.object(Path, "stat", side_effect=FileNotFoundError("dangling")),
+            patch("sysadmin.services.config_drift._hash_file_sha256") as mock_hash,
+        ):
+            gate = ConfigDriftGate(
+                {"nginx.service": [str(cfg_dir)]},
+                window_sec=900.0,
+                include_defaults=False,
+                clock=lambda: clock[0],
+            )
+            gate.prime(["nginx.service"])
+            mock_hash.assert_not_called()
+
+            # Retarget symlink -> triggers drift
+            clock[0] += 30.0
+            with patch("sysadmin.services.config_drift.os.readlink", return_value="../sites-available/v2.conf"):
+                res = gate.check("nginx.service")
+                assert res.drifted is True
+                assert res.changed_files[0].change_type == "modified"
+
+        # 2. Symlink loop (ELOOP) -> handled cleanly, no crash
+        with (
+            patch("sysadmin.services.config_drift.os.lstat", side_effect=fake_lstat),
+            patch("sysadmin.services.config_drift.os.readlink", return_value="self.conf"),
+            patch.object(Path, "stat", side_effect=OSError(errno.ELOOP, "Too many symbolic links")),
+        ):
+            gate_loop = ConfigDriftGate(
+                {"nginx.service": [str(cfg_dir)]},
+                window_sec=900.0,
+                include_defaults=False,
+                clock=lambda: clock[0],
+            )
+            gate_loop.prime(["nginx.service"])
+            assert gate_loop.check("nginx.service").drifted is False
+
+        # 3. Symlink to FIFO/special file -> NEVER opened or hashed
+        with (
+            patch("sysadmin.services.config_drift.os.lstat", side_effect=fake_lstat),
+            patch("sysadmin.services.config_drift.os.readlink", return_value="/tmp/pipe"),
+            patch.object(Path, "stat", return_value=fifo_stat),
+            patch("sysadmin.services.config_drift._hash_file_sha256") as mock_hash_fifo,
+        ):
+            gate_fifo = ConfigDriftGate(
+                {"nginx.service": [str(cfg_dir)]},
+                window_sec=900.0,
+                include_defaults=False,
+                clock=lambda: clock[0],
+            )
+            gate_fifo.prime(["nginx.service"])
+            mock_hash_fifo.assert_not_called()
+
+    def test_real_symlink_toggle_retarget_edit_remove_and_no_dir_recursion(self, tmp_path):
+        avail = tmp_path / "sites-available"
+        enabled = tmp_path / "sites-enabled"
+        outside_dir = tmp_path / "outside_dir"
+        avail.mkdir()
+        enabled.mkdir()
+        outside_dir.mkdir()
+
+        site_a = avail / "a.conf"
+        site_b = avail / "b.conf"
+        site_a.write_text("server { listen 80; }", encoding="utf-8")
+        site_b.write_text("server { listen 443; }", encoding="utf-8")
+        nested = outside_dir / "nested.conf"
+        nested.write_text("should never be walked", encoding="utf-8")
+
+        clock = [1_700_000_000.0]
+        old_ts = clock[0] - 7200.0
+        for p in (site_a, site_b, nested):
+            _set_mtime(p, old_ts)
+
+        dir_link = enabled / "linked_dir"
+        try:
+            os.symlink(outside_dir, dir_link, target_is_directory=True)
+        except OSError:
+            pytest.skip("OS does not permit unprivileged symlink creation (e.g. Windows without Developer Mode)")
+
+        gate = ConfigDriftGate(
+            {"nginx.service": [str(enabled)]},
+            window_sec=900.0,
+            include_defaults=False,
+            clock=lambda: clock[0],
+        )
+        gate.prime(["nginx.service"])
+        # Symlinked directory must NOT be recursed
+        assert str(nested) not in gate._root_files[str(enabled)]
+
+        # 1. Add symlink -> drift ("added")
+        clock[0] += 10.0
+        site_link = enabled / "app.conf"
+        os.symlink(site_a, site_link)
+        res_add = gate.check("nginx.service")
+        assert res_add.drifted is True
+        assert any(f.path == str(site_link) and f.change_type == "added" for f in res_add.changed_files)
+
+        # Expire drift
+        clock[0] += 905.0
+        assert gate.check("nginx.service").drifted is False
+
+        # 2. Edit target contents -> drift ("modified")
+        clock[0] += 10.0
+        site_a.write_text("server { listen 8080; }", encoding="utf-8")
+        res_edit = gate.check("nginx.service")
+        assert res_edit.drifted is True
+        assert any(f.path == str(site_link) and f.change_type == "modified" for f in res_edit.changed_files)
+
+        clock[0] += 905.0
+        assert gate.check("nginx.service").drifted is False
+
+        # 3. Retarget symlink to site_b -> drift ("modified")
+        clock[0] += 10.0
+        site_link.unlink()
+        os.symlink(site_b, site_link)
+        res_retarget = gate.check("nginx.service")
+        assert res_retarget.drifted is True
+        assert any(f.path == str(site_link) and f.change_type == "modified" for f in res_retarget.changed_files)
+
+        clock[0] += 905.0
+        assert gate.check("nginx.service").drifted is False
+
+        # 4. Remove symlink -> drift ("deleted")
+        clock[0] += 10.0
+        site_link.unlink()
+        res_del = gate.check("nginx.service")
+        assert res_del.drifted is True
+        assert any(f.path == str(site_link) and f.change_type == "deleted" for f in res_del.changed_files)
+
+    def test_permission_error_warns_at_startup_and_doctor_while_missing_paths_are_silent(
+        self, tmp_path, caplog
+    ):
+        from sysadmin.services.doctor import run_doctor
+
+        missing_root = tmp_path / "does_not_exist"
+        secret_file = tmp_path / "redis.conf"
+        secret_file.write_text("requirepass secret", encoding="utf-8")
+        real_open = Path.open
+
+        def deny_secret_open(self, *args, **kwargs):
+            if str(self) == str(secret_file):
+                raise PermissionError(errno.EACCES, "Permission denied", str(self))
+            return real_open(self, *args, **kwargs)
+
+        gate = ConfigDriftGate(
+            {"redis.service": [str(secret_file), str(missing_root)]},
+            window_sec=900.0,
+            include_defaults=False,
+        )
+        with (
+            patch.object(Path, "open", deny_secret_open),
+            caplog.at_level(logging.WARNING, logger="sysadmin.services.config_drift"),
+        ):
+            gate.prime(["redis.service"])
+
+        assert str(secret_file) in gate.unreadable_paths
+        assert str(missing_root) not in gate.unreadable_paths
+        assert any("PermissionError" in m and str(secret_file) in m for m in caplog.messages)
+
+        # Missing paths alone produce ZERO warnings
+        caplog.clear()
+        gate_missing = ConfigDriftGate(
+            {"nginx.service": [str(missing_root)]},
+            window_sec=900.0,
+            include_defaults=False,
+        )
+        with caplog.at_level(logging.WARNING, logger="sysadmin.services.config_drift"):
+            gate_missing.prime(["nginx.service"])
+        assert gate_missing.unreadable_paths == ()
+        assert caplog.messages == []
+
+        # sysadmin doctor reports [WARN] when probe returns unreadable paths
+        cfg = AppConfig(domains=["systemd"], allowed_services=["redis.service"])
+        results = run_doctor(
+            cfg,
+            service_user="sysadmin-agent",
+            run_cmd=lambda _c, _t: (0, "(root) NOPASSWD: /usr/bin/systemctl restart redis.service\n", ""),
+            which_fn=lambda name: f"/usr/bin/{name}",
+            http_get=lambda _u, _t: (200, json.dumps({"models": [{"name": "qwen3:1.7b"}]})),
+            get_groups_fn=lambda _u: {"systemd-journal"},
+            platform_name="Linux",
+            config_drift_probe=lambda _c: [str(secret_file)],
+        )
+        by_name = {r.name: r for r in results}
+        assert by_name["config_drift_readability"].status == "WARN"
+        assert str(secret_file) in by_name["config_drift_readability"].detail
+
+    def test_orchestrator_primes_union_of_allowed_services_custom_paths_and_wildcard(self, tmp_path):
+        custom_dir = tmp_path / "custom_app"
+        wild_dir = tmp_path / "shared_cfg"
+        custom_dir.mkdir()
+        wild_dir.mkdir()
+        (custom_dir / "app.conf").write_text("v=1", encoding="utf-8")
+        (wild_dir / "global.conf").write_text("g=1", encoding="utf-8")
+
+        clock = [1_700_000_000.0]
+        _set_mtime(custom_dir / "app.conf", clock[0] - 7200.0)
+        _set_mtime(wild_dir / "global.conf", clock[0] - 7200.0)
+
+        gate = ConfigDriftGate(
+            {"custom-app.service": [str(custom_dir)], "*": [str(wild_dir)]},
+            window_sec=900.0,
+            include_defaults=False,
+            clock=lambda: clock[0],
+        )
+
+        class _AllowListSystemdPlugin(_StubSystemdPlugin):
+            allowed_services = ("nginx.service",)
+
+        audit = AuditLogger(str(tmp_path / "audit.jsonl"))
+        exe = SecureExecutor(audit, dry_run=True, allowed_services=["nginx.service"], automated=True)
+        MultiDomainOrchestrator(
+            plugins=[_AllowListSystemdPlugin("nginx.service")],
+            executor=exe,
+            audit=audit,
+            diagnoser=MagicMock(),
+            config_drift_gate=gate,
+            cooldown=0.0,
+            post_reset_sleep=0.0,
+            dry_run=True,
+            clock=lambda: clock[0],
+        )
+        assert str(custom_dir) in gate._initialized_roots
+        assert str(wild_dir) in gate._initialized_roots
