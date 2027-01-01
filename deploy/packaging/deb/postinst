@@ -49,9 +49,10 @@ if [ ! -f /etc/sudoers.d/sysadmin ]; then
     install -m 0440 -o root -g root "${TMP_SUDOERS}" /etc/sudoers.d/sysadmin
 fi
 
-if command -v systemctl >/dev/null 2>&1; then
+if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
     systemctl daemon-reload || true
-    systemctl try-restart sysadmin.service || true
+    systemctl try-restart --no-block sysadmin.service || \
+        echo "Warning: failed to restart sysadmin.service; check 'systemctl status sysadmin.service'." >&2
 fi
 
 cat <<'EOF'

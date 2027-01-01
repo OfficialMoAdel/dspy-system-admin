@@ -2,8 +2,13 @@
 set -euo pipefail
 
 if command -v systemctl >/dev/null 2>&1; then
-    if [ "${1:-}" = "remove" ]; then
-        systemctl stop sysadmin.service >/dev/null 2>&1 || true
-        systemctl disable sysadmin.service >/dev/null 2>&1 || true
-    fi
+    case "${1:-}" in
+        remove)
+            systemctl stop sysadmin.service >/dev/null 2>&1 || true
+            systemctl disable sysadmin.service >/dev/null 2>&1 || true
+            ;;
+        deconfigure)
+            systemctl stop sysadmin.service >/dev/null 2>&1 || true
+            ;;
+    esac
 fi

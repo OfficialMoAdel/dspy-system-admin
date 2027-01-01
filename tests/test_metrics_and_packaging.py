@@ -338,9 +338,12 @@ class TestP07DeploymentAndPackagingHardening:
         prerm = (pkg_dir / "prerm").read_text(encoding="utf-8")
         postinst = (pkg_dir / "postinst").read_text(encoding="utf-8")
 
-        assert '[ "${1:-}" = "remove" ]' in prerm
+        assert 'case "${1:-}" in' in prerm
+        assert "remove)" in prerm
+        assert "deconfigure)" in prerm
         assert "systemctl disable sysadmin.service" in prerm
-        assert "systemctl try-restart sysadmin.service || true" in postinst
+        assert "[ -d /run/systemd/system ]" in postinst
+        assert "systemctl try-restart --no-block sysadmin.service" in postinst
 
     def test_build_packages_sh_reads_repo_root_pyproject_not_cwd(self, tmp_path):
         import re
@@ -514,14 +517,31 @@ class TestP14PrometheusCacheCooldownsAndCliSiblingPaths:
             clock=lambda: clock[0],
         )
         prom1 = exporter.render()
-        assert "# TYPE sysadmin_errors_total gauge" in prom1
-        assert "sysadmin_errors_total 1" in prom1
+        assert "# TYPE sysadmin_metrics_window_days gauge" in prom1
+        assert "sysadmin_metrics_window_days 1" in prom1
+        assert "# TYPE sysadmin_window_errors gauge" in prom1
+        assert "sysadmin_window_errors 1" in prom1
+        # OpenMetrics compliance: _total suffix is NEVER emitted with gauge type
+        assert "_total gauge" not in prom1
 
         # Advance 2 days past window -> TTL expired -> rolling gauge ages out to 0 even though audit file did not change
         clock[0] = t0.timestamp() + (2 * 86400.0) + 120.0
         prom2 = exporter.render()
-        assert "# TYPE sysadmin_errors_total gauge" in prom2
-        assert "sysadmin_errors_total 0" in prom2
+        assert "# TYPE sysadmin_window_errors gauge" in prom2
+        assert "sysadmin_window_errors 0" in prom2
+        assert "_total gauge" not in prom2
+
+        # All-time exporter (window_days=0) preserves counter families with _total suffix
+        all_time_exporter = PrometheusTextfileExporter(
+            output_path=tmp_path / "all_time.prom",
+            audit_path=audit_path,
+            window_days=0.0,
+            clock=lambda: clock[0],
+        )
+        prom_all = all_time_exporter.render()
+        assert "# TYPE sysadmin_errors_total counter" in prom_all
+        assert "sysadmin_errors_total 1" in prom_all
+        assert "sysadmin_window_errors" not in prom_all
 
     def test_active_cooldowns_supports_last_action_ts_and_corrupt_state_safely(self):
         now_ts = 5000.0
@@ -667,16 +687,37 @@ class TestP25LinuxCIHardeningAndStateContention:
         ):
             assert key in ci_text, f"CI doctor assertion missing check key: {key}"
 
-        # Ansible syntax check & native packaging / EL9-EL10-Fedora macro verification
+        # Workflow-level least-privilege permissions and per-job timeout-minutes
+        assert "permissions:\n  contents: read" in ci_text
+        assert ci_text.count("timeout-minutes:") >= 3
+
+        # Ansible syntax check & native packaging / EL9-EL10-Fedora macro verification (SIGPIPE-safe)
         assert "ansible-playbook --syntax-check" in ci_text
         assert "build-packages.sh" in ci_text
         assert "dpkg-deb --info" in ci_text
+        assert "dpkg-deb --contents \"${DEB_FILE}\" | grep -q" not in ci_text
+        assert "rpmspec -P --define 'rhel 9' \"${SPEC}\" | grep -q" not in ci_text
         assert "rpmspec -P --define 'rhel 9'" in ci_text
         assert "rpmspec -P --define 'rhel 10'" in ci_text
         assert "rpmspec -P --define 'fedora 41'" in ci_text
-        # Multi-process state.json contention test in Linux containers
-        assert "resolve_incident_manually" in ci_text
-        assert "multiprocessing" in ci_text
+
+        # Multi-process state.json contention test extracted to checked-in, deadlock-safe script
+        assert "scripts/verify_linux_flock_contention.py" in ci_text
+        script_path = REPO_ROOT / "scripts" / "verify_linux_flock_contention.py"
+        assert script_path.is_file()
+        script_text = script_path.read_text(encoding="utf-8")
+        assert "resolve_incident_manually" in script_text
+        assert "multiprocessing" in script_text
+        assert "p.terminate()" in script_text
+        assert "p.kill()" in script_text
+
+        # Ansible env.j2 coerces all boolean vars explicitly with `| bool`
+        env_j2 = (
+            REPO_ROOT / "deploy" / "ansible" / "roles" / "sysadmin_agent" / "templates" / "env.j2"
+        ).read_text(encoding="utf-8")
+        assert "(sysadmin_agent_deterministic_fallback | bool)" in env_j2
+        assert "(sysadmin_agent_telegram_poll | bool)" in env_j2
+        assert "(sysadmin_agent_slack_interactive | bool)" in env_j2
 
     def test_concurrent_state_json_ack_and_resolve_contention_preserves_all_updates(self, tmp_path):
         import concurrent.futures

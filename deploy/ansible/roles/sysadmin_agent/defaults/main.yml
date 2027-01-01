@@ -62,6 +62,7 @@ sysadmin_agent_slack_webhook_url: ""
 sysadmin_agent_slack_bot_token: ""
 sysadmin_agent_slack_channel: ""
 sysadmin_agent_slack_signing_secret: ""
+sysadmin_agent_slack_interactive: false
 
 # Optional Prometheus node_exporter textfile collector (.prom, zero open ports)
 sysadmin_agent_prometheus_enabled: false
